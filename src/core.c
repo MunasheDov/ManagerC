@@ -173,7 +173,15 @@ int core_write_index(const char *path, const CodebaseIndex *idx, char *errmsg, s
        The C-text parser path caps TEXT vectors at 256 and mis-declares
        pointer members without a typed pointee, so we build the schema
        through the API instead. See include/schema.h. */
-    h = marshal_handle_create_root(1 << 20, "CodebaseIndex", 0, "ManagerC codebase index v1");
+    {
+        /* Size the handle generously up front: Marshall handles that must
+           grow mid-write can fail member adds (observed rc=7 at 1MiB for
+           a ~2.4k-edge index). Estimate ~2KB/row + slack, min 64MiB. */
+        size_t est = ((size_t)idx->file_count + idx->struct_count + idx->field_count +
+                      idx->function_count + idx->edge_count + idx->source_count) * 2048u + (1u << 20);
+        if (est < (64u << 20)) est = 64u << 20;
+        h = marshal_handle_create_root(est, "CodebaseIndex", 0, "ManagerC codebase index v1");
+    }
     CHK(h != NULL, "marshal create_root failed");
 
     {
@@ -271,12 +279,17 @@ int core_write_index(const char *path, const CodebaseIndex *idx, char *errmsg, s
     if (idx->source_count)
         CHK(marshal_allocation_allocate(h, idx->source_count, t_src, &srcs_id, NULL, 0, TRUE) != NULL, "alloc sources failed");
 
-    if (files_id)   CHKRC(marshal_pointer_root_set_create(h, "files", files_id), "set files ptr");
-    if (structs_id) CHKRC(marshal_pointer_root_set_create(h, "structs", structs_id), "set structs ptr");
-    if (fields_id)  CHKRC(marshal_pointer_root_set_create(h, "fields", fields_id), "set fields ptr");
-    if (funcs_id)   CHKRC(marshal_pointer_root_set_create(h, "functions", funcs_id), "set functions ptr");
-    if (edges_id)   CHKRC(marshal_pointer_root_set_create(h, "edges", edges_id), "set edges ptr");
-    if (srcs_id)    CHKRC(marshal_pointer_root_set_create(h, "sources", srcs_id), "set sources ptr");
+    {
+        struct { const char *name; MarshalAllocationID id; } ps[6] = {
+            {"files", files_id}, {"structs", structs_id}, {"fields", fields_id},
+            {"functions", funcs_id}, {"edges", edges_id}, {"sources", srcs_id}
+        };
+        for (int pi = 0; pi < 6; pi++) {
+            if (!ps[pi].id) continue;
+            MarshalAccessReturnCode prc = marshal_pointer_root_set_create(h, (char *)ps[pi].name, ps[pi].id);
+            CHKRC(prc, "set row ptr");
+        }
+    }
 
     CHKRC(marshal_uint32_root_set_create(h, "version", INDEX_VERSION), "set version");
     CHKRC(marshal_uint32_root_set_create(h, "file_count", idx->file_count), "set file_count");

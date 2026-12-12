@@ -30,7 +30,7 @@
 /* Tiny embedded 5x7 bitmap font (column-major, LSB top). Generated    */
 /* characters: printable ASCII 32..126. Unknown glyphs render as '?'.  */
 /* ------------------------------------------------------------------ */
-typedef struct { uint8_t cols[5]; } Glyph;
+typedef struct { unsigned char cols[5]; } Glyph; /* NOT uint8_t: Marshall/forge.h typedefs uint8 as something else in this TU */
 static const Glyph FONT5x7[95] = {
 #include "font5x7.inc"
 };
@@ -83,7 +83,7 @@ static void fb_circle(FB *fb, int cx, int cy, int r, uint32_t c) {
     }
 }
 static void fb_text(FB *fb, int x, int y, const char *s, uint32_t c, int scale) {
-    if (scale < 1) scale = 1;
+    if (scale < 2) scale = 2; /* 1x 5x7 is illegible at this resolution */
     for (int i = 0; s && s[i]; i++) {
         unsigned char ch = (unsigned char)s[i];
         int gi = (ch >= 32 && ch <= 126) ? ch - 32 : ('?' - 32);
@@ -250,6 +250,23 @@ static uint32_t edge_color(uint32_t kind, int selected) {
     }
 }
 
+/* Write the framebuffer as a binary PPM (P6). Used by --screenshot
+   so the viewer can dump a frame without a window/display. */
+static int fb_write_ppm(FB *fb, const char *path) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return 0;
+    fprintf(f, "P6\n%d %d\n255\n", fb->w, fb->h);
+    for (int i = 0; i < fb->w * fb->h; i++) {
+        uint32_t c = fb->px[i];
+        unsigned char rgb[3] = { (unsigned char)((c >> 16) & 0xFF),
+                                 (unsigned char)((c >> 8) & 0xFF),
+                                 (unsigned char)(c & 0xFF) };
+        fwrite(rgb, 1, 3, f);
+    }
+    fclose(f);
+    return 1;
+}
+
 static void draw_viewer(Viewer *v, FB *fb) {
     const CodebaseIndex *idx = &v->idx;
     fb_rect(fb, 0, 0, fb->w, fb->h, COL_BG);
@@ -284,32 +301,32 @@ static void draw_viewer(Viewer *v, FB *fb) {
         int sx, sy; world_to_screen(v, n->x, n->y, &sx, &sy);
         const char *label;
         uint32_t fill, border = COL_TEXT;
-        int bw = 26, bh = 16;
+        int bw = 52, bh = 32;
         if (n->is_struct) {
             const StructRow *sr = &idx->structs[n->idx];
             label = sr->name;
             fill = COL_STRUCT;
-            bw = 30 + (int)strlen(label) * 3;
+            bw = 60 + (int)strlen(label) * 6;
             if (v->zoom_level >= 2) {
                 /* gravity-well box showing field count */
                 char extra[64];
                 snprintf(extra, sizeof(extra), "%u fields", sr->field_count);
-                fb_rect(fb, sx - bw / 2 - 4, sy - 14, bw + 8, 30, fill);
-                fb_border(fb, sx - bw / 2 - 4, sy - 14, bw + 8, 30, border);
-                fb_text(fb, sx - text_width(label, 1) / 2, sy - 10, label, COL_TEXT, 1);
-                fb_text(fb, sx - text_width(extra, 1) / 2, sy + 2, extra, COL_DIM, 1);
+                fb_rect(fb, sx - bw / 2 - 4, sy - 20, bw + 8, 44, fill);
+                fb_border(fb, sx - bw / 2 - 4, sy - 20, bw + 8, 44, border);
+                fb_text(fb, sx - text_width(label, 2) / 2, sy - 16, label, COL_TEXT, 2);
+                fb_text(fb, sx - text_width(extra, 2) / 2, sy + 2, extra, COL_DIM, 2);
                 continue;
             }
         } else {
             const FuncRow *fr = &idx->funcs[n->idx];
             label = fr->name;
             fill = fr->is_public ? COL_FUNC_PUB : COL_FUNC;
-            bw = 22 + (int)strlen(label) * 3;
+            bw = 44 + (int)strlen(label) * 6;
         }
         if (i == v->sel_node) border = COL_ACCENT;
         fb_rect(fb, sx - bw / 2, sy - bh / 2, bw, bh, fill);
         fb_border(fb, sx - bw / 2, sy - bh / 2, bw, bh, border);
-        fb_text(fb, sx - text_width(label, 1) / 2, sy - 3, label, COL_TEXT, 1);
+        fb_text(fb, sx - text_width(label, 2) / 2, sy - 7, label, COL_TEXT, 2);
         if (v->zoom_level >= 3 && !n->is_struct) {
             const FuncRow *fr = &idx->funcs[n->idx];
             /* Port-row skeleton peek under the node. */
@@ -334,8 +351,8 @@ static void draw_viewer(Viewer *v, FB *fb) {
     snprintf(hdr, sizeof(hdr), "ManagerC viewer  L%d  %u structs  %u funcs  %u edges  annots=%d  tokens~%ld",
              v->zoom_level, idx->struct_count, idx->function_count, idx->edge_count,
              v->nannots, core_estimate_tokens(v->prompt_buf));
-    fb_text(fb, 10, 12, hdr, COL_TEXT, 1);
-    fb_text(fb, fb->w - 260, 12, "[1/2/3 zoom] [click annotate] [Ctrl+C pack+copy] [Esc quit]", COL_DIM, 1);
+    fb_text(fb, 10, 10, hdr, COL_TEXT, 2);
+    fb_text(fb, fb->w - 520, 10, "[1/2/3 zoom] [click annotate] [Ctrl+C pack+copy] [Esc quit]", COL_DIM, 2);
 
     /* Selection detail (bottom-left panel). */
     if (v->sel_node >= 0 && v->sel_node < v->nnodes) {
@@ -348,10 +365,10 @@ static void draw_viewer(Viewer *v, FB *fb) {
             const FuncRow *fr = &idx->funcs[n->idx];
             snprintf(detail, sizeof(detail), "%s  %s", fr->signature, fr->file_sid);
         }
-        int dw = text_width(detail, 1) + 20;
+        int dw = text_width(detail, 2) + 20;
         fb_rect(fb, 8, fb->h - 40, dw, 32, COL_PANEL);
         fb_border(fb, 8, fb->h - 40, dw, 32, COL_DIM);
-        fb_text(fb, 16, fb->h - 30, detail, COL_TEXT, 1);
+        fb_text(fb, 16, fb->h - 32, detail, COL_TEXT, 2);
     }
 
     /* Note typing box. */
@@ -400,7 +417,7 @@ static int hit_node(Viewer *v, int sx, int sy) {
     for (int i = v->nnodes - 1; i >= 0; i--) {
         VNode *n = &v->nodes[i];
         int cx, cy; world_to_screen(v, n->x, n->y, &cx, &cy);
-        int bw = n->is_struct ? 90 : 70, bh = n->is_struct ? 40 : 24;
+        int bw = n->is_struct ? 220 : 170, bh = n->is_struct ? 56 : 40;
         if (sx >= cx - bw / 2 && sx <= cx + bw / 2 && sy >= cy - bh / 2 && sy <= cy + bh / 2)
             return i;
     }
@@ -458,7 +475,12 @@ static void add_annotation(Viewer *v, int node_i, int edge_i) {
 }
 
 int main(int argc, char **argv) {
-    const char *path = argc > 1 ? argv[1] : "codebase_index.marshal";
+    const char *path = "codebase_index.marshal";
+    const char *screenshot = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--screenshot") && i + 1 < argc) screenshot = argv[++i];
+        else if (argv[i][0] != '-') path = argv[i];
+    }
     Viewer *v = calloc(1, sizeof(Viewer));
     if (!v) { fprintf(stderr, "out of memory\n"); return 1; }
     char err[256];
@@ -472,6 +494,22 @@ int main(int argc, char **argv) {
     v->sel_node = -1; v->sel_edge = -1; v->drag_node = -1;
     layout_graph(v);
     rebuild_prompt(v);
+
+    if (screenshot) {
+        /* Headless one-frame dump: render to a software FB and write PPM.
+           No window, no display needed. */
+        FB fb2; memset(&fb2, 0, sizeof(fb2));
+        fb2.w = 1280; fb2.h = 800;
+        fb2.px = calloc((size_t)fb2.w * fb2.h, sizeof(uint32_t));
+        if (!fb2.px) { fprintf(stderr, "viewer: out of memory\n"); return 1; }
+        draw_viewer(v, &fb2);
+        int ok = fb_write_ppm(&fb2, screenshot);
+        free(fb2.px);
+        if (!ok) { fprintf(stderr, "viewer: cannot write %s\n", screenshot); return 1; }
+        printf("viewer: screenshot -> %s (%u structs, %u funcs, %d nodes)\n",
+               screenshot, v->idx.struct_count, v->idx.function_count, v->nnodes);
+        return 0;
+    }
 
     if (SDL_Init(SDL_INIT_VIDEO) != 0) {
         fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());

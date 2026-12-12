@@ -860,7 +860,16 @@ static int is_system_path(const char *path) {
     if (!strncmp(path, "/usr/lib/clang/", 15)) return 1;
     if (strstr(path, "/clang/14.") != NULL) return 1;
     if (strstr(path, "/11.4.0/include/") != NULL) return 1;
+    /* Compiler-versioned glibc: /usr/lib/gcc/x86_64-linux-gnu/11/include/... */
+    if (!strncmp(path, "/usr/lib/gcc/", 13)) return 1;
+    if (strstr(path, "/x86_64-linux-gnu/bits/") != NULL) return 1;
     return 0;
+}
+
+/* Vendored third-party code is not the codebase being indexed. */
+static int is_vendored_path(const char *path) {
+    if (!path) return 0;
+    return strstr(path, "/third_party/") != NULL || strstr(path, "third_party/") == path;
 }
 
 /* Find `typedef struct {...} Name` spelling for an anonymous record. */
@@ -948,7 +957,7 @@ static uint32_t register_struct(AstCtx *ac, CXCursor cur) {
     }
 
     LocInfo li; loc_of(cur, &li);
-    if (is_system_path(li.file)) { free(li.file); return INDEX_INVALID_IDX; }
+    if (is_system_path(li.file) || is_vendored_path(li.file)) { free(li.file); return INDEX_INVALID_IDX; }
     uint32_t fidx = file_idx_for(b, li.file);
 
     /* Anonymous structs: still register with a synthetic name keyed by
@@ -1249,7 +1258,7 @@ static enum CXChildVisitResult decl_visitor(CXCursor cur, CXCursor parent, void 
     case CXCursor_StructDecl:
     case CXCursor_UnionDecl: {
         LocInfo sli; loc_of(cur, &sli);
-        int sys = is_system_path(sli.file);
+        int sys = is_system_path(sli.file) || is_vendored_path(sli.file);
         free(sli.file);
         if (sys) return CXChildVisit_Recurse;
         uint32_t si = register_struct(ac, cur);
@@ -1268,7 +1277,7 @@ static enum CXChildVisitResult decl_visitor(CXCursor cur, CXCursor parent, void 
         enum CXCursorKind uk = clang_getCursorKind(underlying);
         if (uk == CXCursor_StructDecl || uk == CXCursor_UnionDecl) {
             LocInfo tli; loc_of(underlying, &tli);
-            int sys = is_system_path(tli.file);
+            int sys = is_system_path(tli.file) || is_vendored_path(tli.file);
             free(tli.file);
             if (!sys) {
                 uint32_t si = register_struct(ac, underlying);
@@ -1286,7 +1295,7 @@ static enum CXChildVisitResult decl_visitor(CXCursor cur, CXCursor parent, void 
            file_idx rows would pollute the index; heuristic: skip files
            under /usr/include). */
         LocInfo li; loc_of(cur, &li);
-        int sys = is_system_path(li.file);
+        int sys = is_system_path(li.file) || is_vendored_path(li.file);
         int mainf = 0;
         {
             CXFile mf; unsigned l, c;
