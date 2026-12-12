@@ -1,0 +1,81 @@
+# ManagerC — C codebase introspection & spatial prompting (design doc:
+# docs/c_codebase_introspection_spatial_prompting_design_doc.md)
+#
+#   make            -> bin/introspect, bin/viewer, bin/mc_dump
+#   make test       -> introspect on samples/packet_demo + dump check
+#
+# Vendored deps (see third_party/VENDORED.md):
+#   Marshall  — third_party/marshal (FastC's libunravel source set)
+#   libclang  — system runtime /usr/lib/llvm-14/lib/libclang.so.1,
+#               vendored header third_party/clang-c/Index.h (override
+#               with LIBCLANG_INC=/path/to/clang-c if you install libclang-dev)
+
+CC      ?= clang
+CFLAGS  ?= -O0 -g -Wall -Wextra -Wno-unused-parameter
+INC     := -Iinclude -Ithird_party/marshal -Ithird_party
+SDL_CFLAGS := $(shell pkg-config --cflags sdl2 2>/dev/null)
+SDL_LIBS   := $(shell pkg-config --libs sdl2 2>/dev/null || echo -lSDL2)
+# Link the system libclang runtime directly (only libclang.so.1 is
+# installed here, no -dev symlink). LIBCLANG_PATH overridable.
+LIBCLANG_PATH ?= /usr/lib/llvm-14/lib
+LIBCLANG := $(LIBCLANG_PATH)/libclang.so.1
+ifeq ($(wildcard $(LIBCLANG)),)
+LIBCLANG := -lclang
+endif
+LIBCLANG_INC :=
+ifeq ($(wildcard third_party/clang-c/Index.h),)
+LIBCLANG_INC := -I/usr/lib/llvm-14/include
+endif
+
+MARSHAL_SRCS := $(shell ls third_party/marshal/marshal_*.c | grep -vE '(deprecated|old|orderd)') \
+                third_party/marshal/marshal_code_gen_test.c \
+                third_party/marshal/f_text.c
+# The vendored set above already excludes test/demo/main/micro sources
+# (we copied FastC's libunravel build set); filtering is belt-and-braces.
+MARSHAL_SRCS := $(filter-out %_demo.c %_main.c %_micro.c, $(MARSHAL_SRCS))
+# marshal_code_gen_test.c is required: marshal_pack_struct's test helper
+# references marshal_code_gen_rand{i,f} (same reason FastC links it).
+
+BUILD  := build
+BIN    := bin
+CORE_OBJ := $(BUILD)/core.o
+MARS_OBJ := $(patsubst third_party/marshal/%.c,$(BUILD)/marshal/%.o,$(MARSHAL_SRCS))
+LIBMARS := $(BUILD)/libmarshal.a
+
+.PHONY: all clean test distclean
+all: $(BIN)/introspect $(BIN)/viewer $(BIN)/mc_dump
+
+$(BUILD)/marshal/%.o: third_party/marshal/%.c
+	@mkdir -p $(BUILD)/marshal
+	$(CC) $(CFLAGS) -w -Ithird_party/marshal -c $< -o $@
+
+$(LIBMARS): $(MARS_OBJ)
+	@mkdir -p $(BUILD)
+	ar rcs $@ $^
+
+$(CORE_OBJ): src/core.c include/core.h include/schema.h third_party/marshal/marshal.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(INC) -c $< -o $@
+
+$(BIN)/introspect: src/introspect.c $(CORE_OBJ) $(LIBMARS)
+	@mkdir -p $(BIN)
+	$(CC) $(CFLAGS) $(INC) $(LIBCLANG_INC) -o $@ src/introspect.c $(CORE_OBJ) $(LIBMARS) $(LIBCLANG) -lm -lpthread -ldl
+
+$(BIN)/viewer: src/viewer.c $(CORE_OBJ) $(LIBMARS)
+	@mkdir -p $(BIN)
+	$(CC) $(CFLAGS) $(INC) $(SDL_CFLAGS) -o $@ src/viewer.c $(CORE_OBJ) $(LIBMARS) $(SDL_LIBS) -lm -lpthread -ldl
+
+$(BIN)/mc_dump: src/mc_dump.c $(CORE_OBJ) $(LIBMARS)
+	@mkdir -p $(BIN)
+	$(CC) $(CFLAGS) $(INC) -o $@ src/mc_dump.c $(CORE_OBJ) $(LIBMARS) -lm -lpthread -ldl
+
+test: all
+	./bin/introspect --files samples/packet_demo/sim.c samples/packet_demo/ui.c --out /tmp/prospero-1000/20261212-195435-6da7/packet_demo.marshal
+	./bin/mc_dump /tmp/prospero-1000/20261212-195435-6da7/packet_demo.marshal --fn sim_step
+	./bin/mc_dump /tmp/prospero-1000/20261212-195435-6da7/packet_demo.marshal --fn ui_render
+
+clean:
+	rm -rf $(BUILD) $(BIN)
+
+distclean: clean
+	rm -f codebase_index.marshal

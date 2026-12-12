@@ -1,0 +1,549 @@
+/*
+ * core.c — Marshall load/write of codebase_index.marshal + prompt packing.
+ * See include/schema.h for the on-disk contract and include/core.h.
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdarg.h>
+#include <unistd.h>
+#include "core.h"
+#include "marshal.h"
+
+#define CHK(cond, msg) do { if (!(cond)) { if (errmsg && ecap) snprintf(errmsg, ecap, "%s", (msg)); goto fail; } } while (0)
+#define CHKRC(rc, msg) do { if ((rc) != MARSHAL_ARC_SUCCESS && (rc) != MARSHAL_ARC_SUCCESS_CREATED) { if (errmsg && ecap) snprintf(errmsg, ecap, "%s (marshal rc=%d)", (msg), (int)(rc)); goto fail; } } while (0)
+
+static char *xstrdup(const char *s) { return s ? strdup(s) : strdup(""); }
+
+static void copy_str(char *dst, size_t cap, const char *src) {
+    if (!src) src = "";
+    size_t n = strlen(src);
+    if (n >= cap) n = cap - 1;
+    memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+/* ------------------------------------------------------------------ */
+/* Load                                                                */
+/* ------------------------------------------------------------------ */
+
+int core_load_index(const char *path, CodebaseIndex *out, char *errmsg, size_t ecap) {
+    MarshalHandleHeader *h = NULL;
+    int ok = 0;
+    memset(out, 0, sizeof(*out));
+    h = marshal_handle_read_file((char *)path, 0, MARSHAL_VL_VERIFY);
+    CHK(h != NULL, "cannot read marshal file");
+
+    MarshalAccessReturnCode rc;
+    uint32_t version = marshal_uint32_root_get(h, "version", 0, &rc);
+    CHK(rc == MARSHAL_ARC_SUCCESS && version == INDEX_VERSION, "bad or unsupported index version");
+
+    uint32_t nfiles   = marshal_uint32_root_get(h, "file_count", 0, &rc);
+    uint32_t nstructs = marshal_uint32_root_get(h, "struct_count", 0, &rc);
+    uint32_t nfields  = marshal_uint32_root_get(h, "field_count", 0, &rc);
+    uint32_t nfuncs   = marshal_uint32_root_get(h, "function_count", 0, &rc);
+    uint32_t nedges   = marshal_uint32_root_get(h, "edge_count", 0, &rc);
+    uint32_t nsrcs    = marshal_uint32_root_get(h, "source_count", 0, &rc);
+    out->generated_at = marshal_uint32_root_get(h, "generated_at", 0, &rc);
+
+    out->files   = calloc(nfiles   ? nfiles   : 1, sizeof(FileRow));
+    out->structs = calloc(nstructs ? nstructs : 1, sizeof(StructRow));
+    out->fields  = calloc(nfields  ? nfields  : 1, sizeof(FieldRow));
+    out->funcs   = calloc(nfuncs   ? nfuncs   : 1, sizeof(FuncRow));
+    out->edges   = calloc(nedges   ? nedges   : 1, sizeof(EdgeRow));
+    out->sources = calloc(nsrcs    ? nsrcs    : 1, sizeof(SourceRow));
+    CHK(out->files && out->structs && out->fields && out->funcs && out->edges && out->sources,
+        "out of memory (load arrays)");
+    out->file_count = nfiles; out->struct_count = nstructs; out->field_count = nfields;
+    out->function_count = nfuncs; out->edge_count = nedges; out->source_count = nsrcs;
+
+    MarshalAllocationID files_id   = marshal_pointer_root_get(h, "files", &rc);
+    MarshalAllocationID structs_id = marshal_pointer_root_get(h, "structs", &rc);
+    MarshalAllocationID fields_id  = marshal_pointer_root_get(h, "fields", &rc);
+    MarshalAllocationID funcs_id   = marshal_pointer_root_get(h, "functions", &rc);
+    MarshalAllocationID edges_id   = marshal_pointer_root_get(h, "edges", &rc);
+    MarshalAllocationID srcs_id    = marshal_pointer_root_get(h, "sources", &rc);
+
+    uint32_t i;
+    for (i = 0; i < nfiles && files_id; i++) {
+        FileRow *r = &out->files[i];
+        copy_str(r->sid, sizeof(r->sid), marshal_text_index_get(h, files_id, i, "sid", "", &rc));
+        copy_str(r->path, sizeof(r->path), marshal_text_index_get(h, files_id, i, "path", "", &rc)); /* marshal truncates to its 256 buffer */
+        r->is_header = marshal_uint32_index_get(h, files_id, i, "is_header", 0, &rc);
+        r->tu_count  = marshal_uint32_index_get(h, files_id, i, "tu_count", 0, &rc);
+    }
+    for (i = 0; i < nstructs && structs_id; i++) {
+        StructRow *r = &out->structs[i];
+        copy_str(r->sid, sizeof(r->sid), marshal_text_index_get(h, structs_id, i, "sid", "", &rc));
+        copy_str(r->name, sizeof(r->name), marshal_text_index_get(h, structs_id, i, "name", "", &rc));
+        copy_str(r->file_sid, sizeof(r->file_sid), marshal_text_index_get(h, structs_id, i, "file_sid", "", &rc));
+        r->file_idx     = marshal_uint32_index_get(h, structs_id, i, "file_idx", 0, &rc);
+        r->line         = marshal_uint32_index_get(h, structs_id, i, "line", 0, &rc);
+        r->col          = marshal_uint32_index_get(h, structs_id, i, "col", 0, &rc);
+        r->is_public    = marshal_uint32_index_get(h, structs_id, i, "is_public", 0, &rc);
+        r->is_opaque    = marshal_uint32_index_get(h, structs_id, i, "is_opaque", 0, &rc);
+        r->size_bytes   = marshal_uint32_index_get(h, structs_id, i, "size_bytes", 0, &rc);
+        r->align_bytes  = marshal_uint32_index_get(h, structs_id, i, "align_bytes", 0, &rc);
+        r->field_count  = marshal_uint32_index_get(h, structs_id, i, "field_count", 0, &rc);
+        r->field_start  = marshal_uint32_index_get(h, structs_id, i, "field_start", 0, &rc);
+    }
+    for (i = 0; i < nfields && fields_id; i++) {
+        FieldRow *r = &out->fields[i];
+        copy_str(r->sid, sizeof(r->sid), marshal_text_index_get(h, fields_id, i, "sid", "", &rc));
+        copy_str(r->name, sizeof(r->name), marshal_text_index_get(h, fields_id, i, "name", "", &rc));
+        copy_str(r->type_spelling, sizeof(r->type_spelling), marshal_text_index_get(h, fields_id, i, "type_spelling", "", &rc));
+        r->offset          = marshal_uint32_index_get(h, fields_id, i, "offset", 0, &rc);
+        r->size_bytes      = marshal_uint32_index_get(h, fields_id, i, "size_bytes", 0, &rc);
+        r->is_bitfield     = marshal_uint32_index_get(h, fields_id, i, "is_bitfield", 0, &rc);
+        r->bitfield_width  = marshal_uint32_index_get(h, fields_id, i, "bitfield_width", 0, &rc);
+    }
+    for (i = 0; i < nfuncs && funcs_id; i++) {
+        FuncRow *r = &out->funcs[i];
+        copy_str(r->sid, sizeof(r->sid), marshal_text_index_get(h, funcs_id, i, "sid", "", &rc));
+        copy_str(r->name, sizeof(r->name), marshal_text_index_get(h, funcs_id, i, "name", "", &rc));
+        copy_str(r->file_sid, sizeof(r->file_sid), marshal_text_index_get(h, funcs_id, i, "file_sid", "", &rc));
+        r->file_idx       = marshal_uint32_index_get(h, funcs_id, i, "file_idx", 0, &rc);
+        r->line           = marshal_uint32_index_get(h, funcs_id, i, "line", 0, &rc);
+        r->col            = marshal_uint32_index_get(h, funcs_id, i, "col", 0, &rc);
+        r->end_line       = marshal_uint32_index_get(h, funcs_id, i, "end_line", 0, &rc);
+        r->is_public      = marshal_uint32_index_get(h, funcs_id, i, "is_public", 0, &rc);
+        r->is_static      = marshal_uint32_index_get(h, funcs_id, i, "is_static", 0, &rc);
+        r->is_definition  = marshal_uint32_index_get(h, funcs_id, i, "is_definition", 0, &rc);
+        copy_str(r->return_spelling, sizeof(r->return_spelling), marshal_text_index_get(h, funcs_id, i, "return_spelling", "", &rc));
+        copy_str(r->signature, sizeof(r->signature), marshal_text_index_get(h, funcs_id, i, "signature", "", &rc));
+        r->src_start      = marshal_uint32_index_get(h, funcs_id, i, "src_start", 0, &rc);
+        r->src_count      = marshal_uint32_index_get(h, funcs_id, i, "src_count", 0, &rc);
+    }
+    for (i = 0; i < nedges && edges_id; i++) {
+        EdgeRow *r = &out->edges[i];
+        copy_str(r->sid, sizeof(r->sid), marshal_text_index_get(h, edges_id, i, "sid", "", &rc));
+        r->kind        = marshal_uint32_index_get(h, edges_id, i, "kind", 0, &rc);
+        r->from_fn     = marshal_uint32_index_get(h, edges_id, i, "from_fn", 0, &rc);
+        r->to_fn       = marshal_uint32_index_get(h, edges_id, i, "to_fn", 0, &rc);
+        r->struct_idx  = marshal_uint32_index_get(h, edges_id, i, "struct_idx", 0, &rc);
+        r->field_idx   = marshal_uint32_index_get(h, edges_id, i, "field_idx", 0, &rc);
+        r->line        = marshal_uint32_index_get(h, edges_id, i, "line", 0, &rc);
+        r->col         = marshal_uint32_index_get(h, edges_id, i, "col", 0, &rc);
+        copy_str(r->target_name, sizeof(r->target_name), marshal_text_index_get(h, edges_id, i, "target_name", "", &rc));
+    }
+    for (i = 0; i < nsrcs && srcs_id; i++) {
+        SourceRow *r = &out->sources[i];
+        copy_str(r->sid, sizeof(r->sid), marshal_text_index_get(h, srcs_id, i, "sid", "", &rc));
+        r->fn_idx        = marshal_uint32_index_get(h, srcs_id, i, "fn_idx", 0, &rc);
+        r->kind          = marshal_uint32_index_get(h, srcs_id, i, "kind", 0, &rc);
+        r->line          = marshal_uint32_index_get(h, srcs_id, i, "line", 0, &rc);
+        r->col           = marshal_uint32_index_get(h, srcs_id, i, "col", 0, &rc);
+        r->in_loop       = marshal_uint32_index_get(h, srcs_id, i, "in_loop", 0, &rc);
+        r->in_branch     = marshal_uint32_index_get(h, srcs_id, i, "in_branch", 0, &rc);
+        r->grouped_count = marshal_uint32_index_get(h, srcs_id, i, "grouped_count", 1, &rc);
+        copy_str(r->text, sizeof(r->text), marshal_text_index_get(h, srcs_id, i, "text", "", &rc));
+    }
+
+    ok = 1;
+fail:
+    if (h) marshal_handle_free(h);
+    if (!ok) core_free(out);
+    return ok;
+}
+
+/* ------------------------------------------------------------------ */
+/* Write                                                               */
+/* ------------------------------------------------------------------ */
+
+/* Build one row struct type with the given members. */
+static MarshalTypeID make_row_type(MarshalHandleHeader *h, const char *name,
+                                   MarshalStructMember *mem, uint count) {
+    return marshal_struct_allocate(h, (char *)name, "ManagerC index row", 0, count, mem);
+}
+static void row_mem(MarshalStructMember *m, MarshalTypeID type, uint32_t vector, const char *name) {
+    memset(m, 0, sizeof(*m));
+    m->type = type; m->vector = vector; m->name = (char *)name; m->comment = NULL;
+    m->has_default = FALSE; m->has_range = FALSE;
+}
+
+int core_write_index(const char *path, const CodebaseIndex *idx, char *errmsg, size_t ecap) {
+    MarshalHandleHeader *h = NULL;
+    int ok = 0;
+    MarshalAccessReturnCode rc;
+    MarshalAllocationID files_id, structs_id, fields_id, funcs_id, edges_id, srcs_id;
+    MarshalTypeID t_file, t_struct, t_field, t_func, t_edge, t_src;
+
+    /* Programmatic schema (FastC weather-demo pattern):
+       create_root + marshal_struct_allocate + *_root_set_create.
+       The C-text parser path caps TEXT vectors at 256 and mis-declares
+       pointer members without a typed pointee, so we build the schema
+       through the API instead. See include/schema.h. */
+    h = marshal_handle_create_root(1 << 20, "CodebaseIndex", 0, "ManagerC codebase index v1");
+    CHK(h != NULL, "marshal create_root failed");
+
+    {
+        MarshalStructMember m[4];
+        row_mem(&m[0], MARSHAL_TYPE_TEXT, 256, "sid");
+        row_mem(&m[1], MARSHAL_TYPE_TEXT, 256, "path");
+        row_mem(&m[2], MARSHAL_TYPE_UINT32, 1, "is_header");
+        row_mem(&m[3], MARSHAL_TYPE_UINT32, 1, "tu_count");
+        t_file = make_row_type(h, "FileRow", m, 4);
+    }
+    {
+        MarshalStructMember m[12];
+        row_mem(&m[0], MARSHAL_TYPE_TEXT, 256, "sid");
+        row_mem(&m[1], MARSHAL_TYPE_TEXT, 128, "name");
+        row_mem(&m[2], MARSHAL_TYPE_TEXT, 256, "file_sid");
+        row_mem(&m[3], MARSHAL_TYPE_UINT32, 1, "file_idx");
+        row_mem(&m[4], MARSHAL_TYPE_UINT32, 1, "line");
+        row_mem(&m[5], MARSHAL_TYPE_UINT32, 1, "col");
+        row_mem(&m[6], MARSHAL_TYPE_UINT32, 1, "is_public");
+        row_mem(&m[7], MARSHAL_TYPE_UINT32, 1, "is_opaque");
+        row_mem(&m[8], MARSHAL_TYPE_UINT32, 1, "size_bytes");
+        row_mem(&m[9], MARSHAL_TYPE_UINT32, 1, "align_bytes");
+        row_mem(&m[10], MARSHAL_TYPE_UINT32, 1, "field_count");
+        row_mem(&m[11], MARSHAL_TYPE_UINT32, 1, "field_start");
+        t_struct = make_row_type(h, "StructRow", m, 12);
+    }
+    {
+        MarshalStructMember m[7];
+        row_mem(&m[0], MARSHAL_TYPE_TEXT, 256, "sid");
+        row_mem(&m[1], MARSHAL_TYPE_TEXT, 128, "name");
+        row_mem(&m[2], MARSHAL_TYPE_TEXT, 128, "type_spelling");
+        row_mem(&m[3], MARSHAL_TYPE_UINT32, 1, "offset");
+        row_mem(&m[4], MARSHAL_TYPE_UINT32, 1, "size_bytes");
+        row_mem(&m[5], MARSHAL_TYPE_UINT32, 1, "is_bitfield");
+        row_mem(&m[6], MARSHAL_TYPE_UINT32, 1, "bitfield_width");
+        t_field = make_row_type(h, "FieldRow", m, 7);
+    }
+    {
+        MarshalStructMember m[14];
+        row_mem(&m[0], MARSHAL_TYPE_TEXT, 256, "sid");
+        row_mem(&m[1], MARSHAL_TYPE_TEXT, 128, "name");
+        row_mem(&m[2], MARSHAL_TYPE_TEXT, 256, "file_sid");
+        row_mem(&m[3], MARSHAL_TYPE_UINT32, 1, "file_idx");
+        row_mem(&m[4], MARSHAL_TYPE_UINT32, 1, "line");
+        row_mem(&m[5], MARSHAL_TYPE_UINT32, 1, "col");
+        row_mem(&m[6], MARSHAL_TYPE_UINT32, 1, "end_line");
+        row_mem(&m[7], MARSHAL_TYPE_UINT32, 1, "is_public");
+        row_mem(&m[8], MARSHAL_TYPE_UINT32, 1, "is_static");
+        row_mem(&m[9], MARSHAL_TYPE_UINT32, 1, "is_definition");
+        row_mem(&m[10], MARSHAL_TYPE_TEXT, 128, "return_spelling");
+        row_mem(&m[11], MARSHAL_TYPE_TEXT, 256, "signature");
+        row_mem(&m[12], MARSHAL_TYPE_UINT32, 1, "src_start");
+        row_mem(&m[13], MARSHAL_TYPE_UINT32, 1, "src_count");
+        t_func = make_row_type(h, "FuncRow", m, 14);
+    }
+    {
+        MarshalStructMember m[9];
+        row_mem(&m[0], MARSHAL_TYPE_TEXT, 256, "sid");
+        row_mem(&m[1], MARSHAL_TYPE_UINT32, 1, "kind");
+        row_mem(&m[2], MARSHAL_TYPE_UINT32, 1, "from_fn");
+        row_mem(&m[3], MARSHAL_TYPE_UINT32, 1, "to_fn");
+        row_mem(&m[4], MARSHAL_TYPE_UINT32, 1, "struct_idx");
+        row_mem(&m[5], MARSHAL_TYPE_UINT32, 1, "field_idx");
+        row_mem(&m[6], MARSHAL_TYPE_UINT32, 1, "line");
+        row_mem(&m[7], MARSHAL_TYPE_UINT32, 1, "col");
+        row_mem(&m[8], MARSHAL_TYPE_TEXT, 128, "target_name");
+        t_edge = make_row_type(h, "EdgeRow", m, 9);
+    }
+    {
+        MarshalStructMember m[9];
+        row_mem(&m[0], MARSHAL_TYPE_TEXT, 256, "sid");
+        row_mem(&m[1], MARSHAL_TYPE_UINT32, 1, "fn_idx");
+        row_mem(&m[2], MARSHAL_TYPE_UINT32, 1, "kind");
+        row_mem(&m[3], MARSHAL_TYPE_UINT32, 1, "line");
+        row_mem(&m[4], MARSHAL_TYPE_UINT32, 1, "col");
+        row_mem(&m[5], MARSHAL_TYPE_UINT32, 1, "in_loop");
+        row_mem(&m[6], MARSHAL_TYPE_UINT32, 1, "in_branch");
+        row_mem(&m[7], MARSHAL_TYPE_UINT32, 1, "grouped_count");
+        row_mem(&m[8], MARSHAL_TYPE_TEXT, 256, "text");
+        t_src = make_row_type(h, "SourceRow", m, 9);
+    }
+    CHK(t_file && t_struct && t_field && t_func && t_edge && t_src, "marshal row type alloc failed");
+
+    files_id = structs_id = fields_id = funcs_id = edges_id = srcs_id = MARSHAL_ALLOCATION_NULL;
+    if (idx->file_count)
+        CHK(marshal_allocation_allocate(h, idx->file_count, t_file, &files_id, NULL, 0, TRUE) != NULL, "alloc files failed");
+    if (idx->struct_count)
+        CHK(marshal_allocation_allocate(h, idx->struct_count, t_struct, &structs_id, NULL, 0, TRUE) != NULL, "alloc structs failed");
+    if (idx->field_count)
+        CHK(marshal_allocation_allocate(h, idx->field_count, t_field, &fields_id, NULL, 0, TRUE) != NULL, "alloc fields failed");
+    if (idx->function_count)
+        CHK(marshal_allocation_allocate(h, idx->function_count, t_func, &funcs_id, NULL, 0, TRUE) != NULL, "alloc functions failed");
+    if (idx->edge_count)
+        CHK(marshal_allocation_allocate(h, idx->edge_count, t_edge, &edges_id, NULL, 0, TRUE) != NULL, "alloc edges failed");
+    if (idx->source_count)
+        CHK(marshal_allocation_allocate(h, idx->source_count, t_src, &srcs_id, NULL, 0, TRUE) != NULL, "alloc sources failed");
+
+    if (files_id)   CHKRC(marshal_pointer_root_set_create(h, "files", files_id), "set files ptr");
+    if (structs_id) CHKRC(marshal_pointer_root_set_create(h, "structs", structs_id), "set structs ptr");
+    if (fields_id)  CHKRC(marshal_pointer_root_set_create(h, "fields", fields_id), "set fields ptr");
+    if (funcs_id)   CHKRC(marshal_pointer_root_set_create(h, "functions", funcs_id), "set functions ptr");
+    if (edges_id)   CHKRC(marshal_pointer_root_set_create(h, "edges", edges_id), "set edges ptr");
+    if (srcs_id)    CHKRC(marshal_pointer_root_set_create(h, "sources", srcs_id), "set sources ptr");
+
+    CHKRC(marshal_uint32_root_set_create(h, "version", INDEX_VERSION), "set version");
+    CHKRC(marshal_uint32_root_set_create(h, "file_count", idx->file_count), "set file_count");
+    CHKRC(marshal_uint32_root_set_create(h, "struct_count", idx->struct_count), "set struct_count");
+    CHKRC(marshal_uint32_root_set_create(h, "field_count", idx->field_count), "set field_count");
+    CHKRC(marshal_uint32_root_set_create(h, "function_count", idx->function_count), "set function_count");
+    CHKRC(marshal_uint32_root_set_create(h, "edge_count", idx->edge_count), "set edge_count");
+    CHKRC(marshal_uint32_root_set_create(h, "source_count", idx->source_count), "set source_count");
+    CHKRC(marshal_uint32_root_set_create(h, "generated_at", idx->generated_at), "set generated_at");
+
+    uint32_t i;
+    for (i = 0; i < idx->file_count; i++) {
+        const FileRow *r = &idx->files[i];
+        CHKRC(marshal_text_index_set(h, files_id, i, "sid", r->sid), "file sid");
+        CHKRC(marshal_text_index_set(h, files_id, i, "path", r->path), "file path");
+        CHKRC(marshal_uint32_index_set(h, files_id, i, "is_header", r->is_header), "file is_header");
+        CHKRC(marshal_uint32_index_set(h, files_id, i, "tu_count", r->tu_count), "file tu_count");
+    }
+    for (i = 0; i < idx->struct_count; i++) {
+        const StructRow *r = &idx->structs[i];
+        CHKRC(marshal_text_index_set(h, structs_id, i, "sid", r->sid), "struct sid");
+        CHKRC(marshal_text_index_set(h, structs_id, i, "name", r->name), "struct name");
+        CHKRC(marshal_text_index_set(h, structs_id, i, "file_sid", r->file_sid), "struct file_sid");
+        CHKRC(marshal_uint32_index_set(h, structs_id, i, "file_idx", r->file_idx), "struct file_idx");
+        CHKRC(marshal_uint32_index_set(h, structs_id, i, "line", r->line), "struct line");
+        CHKRC(marshal_uint32_index_set(h, structs_id, i, "col", r->col), "struct col");
+        CHKRC(marshal_uint32_index_set(h, structs_id, i, "is_public", r->is_public), "struct is_public");
+        CHKRC(marshal_uint32_index_set(h, structs_id, i, "is_opaque", r->is_opaque), "struct is_opaque");
+        CHKRC(marshal_uint32_index_set(h, structs_id, i, "size_bytes", r->size_bytes), "struct size");
+        CHKRC(marshal_uint32_index_set(h, structs_id, i, "align_bytes", r->align_bytes), "struct align");
+        CHKRC(marshal_uint32_index_set(h, structs_id, i, "field_count", r->field_count), "struct field_count");
+        CHKRC(marshal_uint32_index_set(h, structs_id, i, "field_start", r->field_start), "struct field_start");
+    }
+    for (i = 0; i < idx->field_count; i++) {
+        const FieldRow *r = &idx->fields[i];
+        CHKRC(marshal_text_index_set(h, fields_id, i, "sid", r->sid), "field sid");
+        CHKRC(marshal_text_index_set(h, fields_id, i, "name", r->name), "field name");
+        CHKRC(marshal_text_index_set(h, fields_id, i, "type_spelling", r->type_spelling), "field type");
+        CHKRC(marshal_uint32_index_set(h, fields_id, i, "offset", r->offset), "field offset");
+        CHKRC(marshal_uint32_index_set(h, fields_id, i, "size_bytes", r->size_bytes), "field size");
+        CHKRC(marshal_uint32_index_set(h, fields_id, i, "is_bitfield", r->is_bitfield), "field bitfield");
+        CHKRC(marshal_uint32_index_set(h, fields_id, i, "bitfield_width", r->bitfield_width), "field bitfield width");
+    }
+    for (i = 0; i < idx->function_count; i++) {
+        const FuncRow *r = &idx->funcs[i];
+        CHKRC(marshal_text_index_set(h, funcs_id, i, "sid", r->sid), "func sid");
+        CHKRC(marshal_text_index_set(h, funcs_id, i, "name", r->name), "func name");
+        CHKRC(marshal_text_index_set(h, funcs_id, i, "file_sid", r->file_sid), "func file_sid");
+        CHKRC(marshal_uint32_index_set(h, funcs_id, i, "file_idx", r->file_idx), "func file_idx");
+        CHKRC(marshal_uint32_index_set(h, funcs_id, i, "line", r->line), "func line");
+        CHKRC(marshal_uint32_index_set(h, funcs_id, i, "col", r->col), "func col");
+        CHKRC(marshal_uint32_index_set(h, funcs_id, i, "end_line", r->end_line), "func end_line");
+        CHKRC(marshal_uint32_index_set(h, funcs_id, i, "is_public", r->is_public), "func is_public");
+        CHKRC(marshal_uint32_index_set(h, funcs_id, i, "is_static", r->is_static), "func is_static");
+        CHKRC(marshal_uint32_index_set(h, funcs_id, i, "is_definition", r->is_definition), "func is_definition");
+        CHKRC(marshal_text_index_set(h, funcs_id, i, "return_spelling", r->return_spelling), "func return");
+        CHKRC(marshal_text_index_set(h, funcs_id, i, "signature", r->signature), "func signature");
+        CHKRC(marshal_uint32_index_set(h, funcs_id, i, "src_start", r->src_start), "func src_start");
+        CHKRC(marshal_uint32_index_set(h, funcs_id, i, "src_count", r->src_count), "func src_count");
+    }
+    for (i = 0; i < idx->edge_count; i++) {
+        const EdgeRow *r = &idx->edges[i];
+        CHKRC(marshal_text_index_set(h, edges_id, i, "sid", r->sid), "edge sid");
+        CHKRC(marshal_uint32_index_set(h, edges_id, i, "kind", r->kind), "edge kind");
+        CHKRC(marshal_uint32_index_set(h, edges_id, i, "from_fn", r->from_fn), "edge from_fn");
+        CHKRC(marshal_uint32_index_set(h, edges_id, i, "to_fn", r->to_fn), "edge to_fn");
+        CHKRC(marshal_uint32_index_set(h, edges_id, i, "struct_idx", r->struct_idx), "edge struct_idx");
+        CHKRC(marshal_uint32_index_set(h, edges_id, i, "field_idx", r->field_idx), "edge field_idx");
+        CHKRC(marshal_uint32_index_set(h, edges_id, i, "line", r->line), "edge line");
+        CHKRC(marshal_uint32_index_set(h, edges_id, i, "col", r->col), "edge col");
+        CHKRC(marshal_text_index_set(h, edges_id, i, "target_name", r->target_name), "edge target_name");
+    }
+    for (i = 0; i < idx->source_count; i++) {
+        const SourceRow *r = &idx->sources[i];
+        CHKRC(marshal_text_index_set(h, srcs_id, i, "sid", r->sid), "src sid");
+        CHKRC(marshal_uint32_index_set(h, srcs_id, i, "fn_idx", r->fn_idx), "src fn_idx");
+        CHKRC(marshal_uint32_index_set(h, srcs_id, i, "kind", r->kind), "src kind");
+        CHKRC(marshal_uint32_index_set(h, srcs_id, i, "line", r->line), "src line");
+        CHKRC(marshal_uint32_index_set(h, srcs_id, i, "col", r->col), "src col");
+        CHKRC(marshal_uint32_index_set(h, srcs_id, i, "in_loop", r->in_loop), "src in_loop");
+        CHKRC(marshal_uint32_index_set(h, srcs_id, i, "in_branch", r->in_branch), "src in_branch");
+        CHKRC(marshal_uint32_index_set(h, srcs_id, i, "grouped_count", r->grouped_count ? r->grouped_count : 1), "src grouped_count");
+        CHKRC(marshal_text_index_set(h, srcs_id, i, "text", r->text), "src text");
+    }
+
+    CHK(marshal_handle_write_to_file(h, (char *)path) == TRUE, "marshal write to file failed");
+    ok = 1;
+fail:
+    if (h) marshal_handle_free(h);
+    return ok;
+}
+
+/* ------------------------------------------------------------------ */
+/* Lookup helpers + labels                                             */
+/* ------------------------------------------------------------------ */
+
+uint32_t core_find_func(const CodebaseIndex *idx, const char *name) {
+    for (uint32_t i = 0; i < idx->function_count; i++)
+        if (!strcmp(idx->funcs[i].name, name)) return i;
+    return INDEX_INVALID_IDX;
+}
+
+uint32_t core_find_struct(const CodebaseIndex *idx, const char *name) {
+    for (uint32_t i = 0; i < idx->struct_count; i++)
+        if (!strcmp(idx->structs[i].name, name)) return i;
+    return INDEX_INVALID_IDX;
+}
+
+uint32_t core_find_field(const CodebaseIndex *idx, const char *name, uint32_t struct_idx) {
+    /* name may be "Struct.field" or plain "field" */
+    const char *dot = strchr(name, '.');
+    if (struct_idx == INDEX_INVALID_IDX && dot) {
+        char sname[128];
+        size_t n = (size_t)(dot - name);
+        if (n >= sizeof(sname)) n = sizeof(sname) - 1;
+        memcpy(sname, name, n); sname[n] = '\0';
+        struct_idx = core_find_struct(idx, sname);
+        if (struct_idx == INDEX_INVALID_IDX) return INDEX_INVALID_IDX;
+        name = dot + 1;
+    }
+    if (struct_idx != INDEX_INVALID_IDX && struct_idx < idx->struct_count) {
+        const StructRow *s = &idx->structs[struct_idx];
+        for (uint32_t k = 0; k < s->field_count; k++) {
+            uint32_t fi = s->field_start + k;
+            if (fi < idx->field_count && !strcmp(idx->fields[fi].name, name)) return fi;
+        }
+        return INDEX_INVALID_IDX;
+    }
+    for (uint32_t i = 0; i < idx->field_count; i++)
+        if (!strcmp(idx->fields[i].name, name)) return i;
+    return INDEX_INVALID_IDX;
+}
+
+const char *edge_kind_name(uint32_t kind) {
+    static const char *names[] = {"CALL", "READ", "MUTATE", "INIT", "DESTROY", "OUT", "CALLBACK", "INDIRECT"};
+    return kind < 8 ? names[kind] : "?";
+}
+
+const char *source_kind_name(uint32_t kind) {
+    static const char *names[] = {"PARAM", "READ", "WRITE", "CALL", "RETURN",
+                                  "ASSERT", "BRANCH", "LOOP", "OTHER", "FIELDWRITE"};
+    return kind < 10 ? names[kind] : "?";
+}
+
+void core_free(CodebaseIndex *idx) {
+    if (!idx) return;
+    free(idx->files); free(idx->structs); free(idx->fields);
+    free(idx->funcs); free(idx->edges); free(idx->sources);
+    memset(idx, 0, sizeof(*idx));
+}
+
+/* ------------------------------------------------------------------ */
+/* Prompt packing                                                      */
+/* ------------------------------------------------------------------ */
+
+typedef struct { char *buf; size_t cap, len; } StrBuf;
+static void sb_puts(StrBuf *b, const char *s) {
+    if (!s) return;
+    size_t n = strlen(s);
+    if (b->len + n >= b->cap) n = (b->cap > b->len + 1) ? b->cap - b->len - 1 : 0;
+    memcpy(b->buf + b->len, s, n);
+    b->len += n;
+    b->buf[b->len] = '\0';
+}
+static void sb_printf(StrBuf *b, const char *fmt, ...) {
+    char tmp[2048];
+    va_list ap; va_start(ap, fmt);
+    vsnprintf(tmp, sizeof(tmp), fmt, ap);
+    va_end(ap);
+    sb_puts(b, tmp);
+}
+
+long core_pack_prompt(const CodebaseIndex *idx, const Annotation *annots, int n_annots,
+                      char *out_buf, size_t out_cap) {
+    if (!idx || !annots || n_annots <= 0 || !out_buf || out_cap == 0) return -1;
+    StrBuf sb = { out_buf, out_cap, 0 };
+    out_buf[0] = '\0';
+    sb_puts(&sb, "# Codebase context\n\n");
+
+    for (int a = 0; a < n_annots; a++) {
+        const Annotation *an = &annots[a];
+        if (an->field_idx != INDEX_INVALID_IDX && an->field_idx < idx->field_count) {
+            const FieldRow *f = &idx->fields[an->field_idx];
+            sb_printf(&sb, "## Field `%s` (%s)\n", f->sid, f->type_spelling);
+            sb_printf(&sb, "- offset %u, size %u\n", f->offset, f->size_bytes);
+            sb_puts(&sb, "- Mutators/readers:\n");
+            for (uint32_t e = 0; e < idx->edge_count; e++) {
+                const EdgeRow *ed = &idx->edges[e];
+                if (ed->field_idx == an->field_idx && ed->from_fn < idx->function_count) {
+                    sb_printf(&sb, "  - %s `%s` (%s, line %u)\n",
+                              edge_kind_name(ed->kind), idx->funcs[ed->from_fn].name,
+                              idx->funcs[ed->from_fn].signature, ed->line);
+                }
+            }
+        } else if (an->struct_idx != INDEX_INVALID_IDX && an->struct_idx < idx->struct_count) {
+            const StructRow *s = &idx->structs[an->struct_idx];
+            sb_printf(&sb, "## Struct `%s` (%s, %u bytes)\n", s->sid, s->file_sid, s->size_bytes);
+            sb_puts(&sb, "```c\nstruct {\n");
+            for (uint32_t k = 0; k < s->field_count; k++) {
+                uint32_t fi = s->field_start + k;
+                if (fi < idx->field_count)
+                    sb_printf(&sb, "  %s %s; /* +%u */\n", idx->fields[fi].type_spelling,
+                              idx->fields[fi].name, idx->fields[fi].offset);
+            }
+            sb_puts(&sb, "}\n```\n");
+        } else if (an->fn_idx != INDEX_INVALID_IDX && an->fn_idx < idx->function_count) {
+            const FuncRow *fn = &idx->funcs[an->fn_idx];
+            sb_printf(&sb, "## Function `%s` (%s)\n", fn->sid, fn->signature);
+            if (an->level >= 1) {
+                sb_puts(&sb, "Port skeleton:\n```c\n");
+                for (uint32_t k = 0; k < fn->src_count; k++) {
+                    uint32_t si = fn->src_start + k;
+                    if (si >= idx->source_count) break;
+                    const SourceRow *sr = &idx->sources[si];
+                    sb_printf(&sb, "%u: %s%s%s\n", sr->line,
+                              sr->in_loop ? "↻ " : (sr->in_branch ? "? " : ""),
+                              source_kind_name(sr->kind), sr->text);
+                }
+                sb_puts(&sb, "```\n");
+            }
+            /* Neighbours: 1-hop callees/callers (Phase 1 stand-in for PageRank). */
+            sb_puts(&sb, "Neighbours:\n");
+            for (uint32_t e = 0; e < idx->edge_count; e++) {
+                const EdgeRow *ed = &idx->edges[e];
+                if (ed->kind != EDGE_CALL) continue;
+                if (ed->from_fn == an->fn_idx && ed->to_fn < idx->function_count)
+                    sb_printf(&sb, "  - calls `%s` (%s)\n", idx->funcs[ed->to_fn].name,
+                              idx->funcs[ed->to_fn].signature);
+                else if (ed->to_fn == an->fn_idx && ed->from_fn < idx->function_count)
+                    sb_printf(&sb, "  - called by `%s` (%s)\n", idx->funcs[ed->from_fn].name,
+                              idx->funcs[ed->from_fn].signature);
+            }
+        } else if (an->edge_idx >= 0 && (uint32_t)an->edge_idx < idx->edge_count) {
+            const EdgeRow *ed = &idx->edges[an->edge_idx];
+            sb_printf(&sb, "## Edge `%s`\n- %s at line %u\n", ed->sid, edge_kind_name(ed->kind), ed->line);
+            if (ed->from_fn < idx->function_count)
+                sb_printf(&sb, "- from `%s` (%s)\n", idx->funcs[ed->from_fn].name, idx->funcs[ed->from_fn].signature);
+            if (ed->to_fn < idx->function_count)
+                sb_printf(&sb, "- to `%s` (%s)\n", idx->funcs[ed->to_fn].name, idx->funcs[ed->to_fn].signature);
+        }
+        if (an->note[0]) sb_printf(&sb, "Note: %s\n", an->note);
+        sb_puts(&sb, "\n");
+    }
+    return (long)sb.len;
+}
+
+long core_estimate_tokens(const char *text) {
+    return text ? (long)(strlen(text) / 4) : 0;
+}
+
+int core_clipboard_copy(const char *text) {
+    /* Try common clipboard tools in order; first success wins. */
+    static const char *cmds[] = {
+        "wl-copy", "xclip -selection clipboard", "xsel --clipboard --input", "pbcopy", NULL
+    };
+    char tmpl[] = "/tmp/managerc_clip_XXXXXX";
+    int fd = mkstemp(tmpl);
+    if (fd < 0) return 0;
+    FILE *f = fdopen(fd, "w");
+    if (!f) { unlink(tmpl); return 0; }
+    fputs(text, f);
+    fclose(f);
+    for (int i = 0; cmds[i]; i++) {
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "%s < %s >/dev/null 2>&1", cmds[i], tmpl);
+        if (system(cmd) == 0) { unlink(tmpl); return 1; }
+    }
+    unlink(tmpl);
+    return 0;
+}
