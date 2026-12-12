@@ -73,6 +73,7 @@ test: all
 	./bin/introspect --files samples/packet_demo/sim.c samples/packet_demo/ui.c --out /tmp/prospero-1000/20261212-195435-6da7/packet_demo.marshal
 	./bin/mc_dump /tmp/prospero-1000/20261212-195435-6da7/packet_demo.marshal --fn sim_step
 	./bin/mc_dump /tmp/prospero-1000/20261212-195435-6da7/packet_demo.marshal --fn ui_render
+	SDL_VIDEODRIVER=dummy ./bin/viewer /tmp/prospero-1000/20261212-195435-6da7/packet_demo.marshal --test /tmp/prospero-1000/20261212-195435-6da7/viewertest
 
 clean:
 	rm -rf $(BUILD) $(BIN)
