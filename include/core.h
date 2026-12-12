@@ -18,6 +18,7 @@ typedef struct {
     FuncRow   *funcs;      uint32_t function_count;
     EdgeRow   *edges;      uint32_t edge_count;
     SourceRow *sources;    uint32_t source_count;
+    ClusterRow *clusters;  uint32_t cluster_count; /* v2; 0 for v1 files */
     uint32_t   generated_at;
 } CodebaseIndex;
 
@@ -27,6 +28,11 @@ int core_load_index(const char *path, CodebaseIndex *out, char *errmsg, size_t e
 
 /* Write an in-memory index to `path` as .marshal. Returns 1 on success. */
 int core_write_index(const char *path, const CodebaseIndex *idx, char *errmsg, size_t ecap);
+
+/* ---- Clustering helpers (Louvain results live in the index) ---- */
+
+/* Cluster id for a file row (INDEX_INVALID_IDX if unclustered/v1). */
+uint32_t core_file_cluster(const CodebaseIndex *idx, uint32_t file_idx);
 
 /* Find a function row by name (first match). INDEX_INVALID_IDX if none. */
 uint32_t core_find_func(const CodebaseIndex *idx, const char *name);

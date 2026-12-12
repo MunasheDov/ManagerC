@@ -36,7 +36,8 @@ int core_load_index(const char *path, CodebaseIndex *out, char *errmsg, size_t e
 
     MarshalAccessReturnCode rc;
     uint32_t version = marshal_uint32_root_get(h, "version", 0, &rc);
-    CHK(rc == MARSHAL_ARC_SUCCESS && version == INDEX_VERSION, "bad or unsupported index version");
+    CHK(rc == MARSHAL_ARC_SUCCESS && version >= INDEX_VERSION_MIN && version <= INDEX_VERSION,
+        "bad or unsupported index version");
 
     uint32_t nfiles   = marshal_uint32_root_get(h, "file_count", 0, &rc);
     uint32_t nstructs = marshal_uint32_root_get(h, "struct_count", 0, &rc);
@@ -44,6 +45,8 @@ int core_load_index(const char *path, CodebaseIndex *out, char *errmsg, size_t e
     uint32_t nfuncs   = marshal_uint32_root_get(h, "function_count", 0, &rc);
     uint32_t nedges   = marshal_uint32_root_get(h, "edge_count", 0, &rc);
     uint32_t nsrcs    = marshal_uint32_root_get(h, "source_count", 0, &rc);
+    uint32_t nclusters = 0;
+    if (version >= 2) nclusters = marshal_uint32_root_get(h, "cluster_count", 0, &rc);
     out->generated_at = marshal_uint32_root_get(h, "generated_at", 0, &rc);
 
     out->files   = calloc(nfiles   ? nfiles   : 1, sizeof(FileRow));
@@ -52,10 +55,13 @@ int core_load_index(const char *path, CodebaseIndex *out, char *errmsg, size_t e
     out->funcs   = calloc(nfuncs   ? nfuncs   : 1, sizeof(FuncRow));
     out->edges   = calloc(nedges   ? nedges   : 1, sizeof(EdgeRow));
     out->sources = calloc(nsrcs    ? nsrcs    : 1, sizeof(SourceRow));
-    CHK(out->files && out->structs && out->fields && out->funcs && out->edges && out->sources,
+    out->clusters = calloc(nclusters ? nclusters : 1, sizeof(ClusterRow));
+    CHK(out->files && out->structs && out->fields && out->funcs && out->edges && out->sources && out->clusters,
         "out of memory (load arrays)");
     out->file_count = nfiles; out->struct_count = nstructs; out->field_count = nfields;
     out->function_count = nfuncs; out->edge_count = nedges; out->source_count = nsrcs;
+    out->cluster_count = nclusters;
+    for (uint32_t ci = 0; ci < nfiles; ci++) out->files[ci].cluster = INDEX_INVALID_IDX;
 
     MarshalAllocationID files_id   = marshal_pointer_root_get(h, "files", &rc);
     MarshalAllocationID structs_id = marshal_pointer_root_get(h, "structs", &rc);
@@ -63,6 +69,8 @@ int core_load_index(const char *path, CodebaseIndex *out, char *errmsg, size_t e
     MarshalAllocationID funcs_id   = marshal_pointer_root_get(h, "functions", &rc);
     MarshalAllocationID edges_id   = marshal_pointer_root_get(h, "edges", &rc);
     MarshalAllocationID srcs_id    = marshal_pointer_root_get(h, "sources", &rc);
+    MarshalAllocationID clusters_id = MARSHAL_ALLOCATION_NULL;
+    if (version >= 2) clusters_id = marshal_pointer_root_get(h, "clusters", &rc);
 
     uint32_t i;
     for (i = 0; i < nfiles && files_id; i++) {
@@ -71,6 +79,7 @@ int core_load_index(const char *path, CodebaseIndex *out, char *errmsg, size_t e
         copy_str(r->path, sizeof(r->path), marshal_text_index_get(h, files_id, i, "path", "", &rc)); /* marshal truncates to its 256 buffer */
         r->is_header = marshal_uint32_index_get(h, files_id, i, "is_header", 0, &rc);
         r->tu_count  = marshal_uint32_index_get(h, files_id, i, "tu_count", 0, &rc);
+        if (version >= 2) r->cluster = marshal_uint32_index_get(h, files_id, i, "cluster", INDEX_INVALID_IDX, &rc);
     }
     for (i = 0; i < nstructs && structs_id; i++) {
         StructRow *r = &out->structs[i];
@@ -138,6 +147,15 @@ int core_load_index(const char *path, CodebaseIndex *out, char *errmsg, size_t e
         r->grouped_count = marshal_uint32_index_get(h, srcs_id, i, "grouped_count", 1, &rc);
         copy_str(r->text, sizeof(r->text), marshal_text_index_get(h, srcs_id, i, "text", "", &rc));
     }
+    for (i = 0; i < nclusters && clusters_id; i++) {
+        ClusterRow *r = &out->clusters[i];
+        copy_str(r->sid, sizeof(r->sid), marshal_text_index_get(h, clusters_id, i, "sid", "", &rc));
+        copy_str(r->name, sizeof(r->name), marshal_text_index_get(h, clusters_id, i, "name", "", &rc));
+        r->file_count        = marshal_uint32_index_get(h, clusters_id, i, "file_count", 0, &rc);
+        r->internal_weight   = marshal_uint32_index_get(h, clusters_id, i, "internal_weight", 0, &rc);
+        r->external_weight   = marshal_uint32_index_get(h, clusters_id, i, "external_weight", 0, &rc);
+        r->modularity_x1000  = marshal_uint32_index_get(h, clusters_id, i, "modularity_x1000", 0, &rc);
+    }
 
     ok = 1;
 fail:
@@ -165,8 +183,8 @@ int core_write_index(const char *path, const CodebaseIndex *idx, char *errmsg, s
     MarshalHandleHeader *h = NULL;
     int ok = 0;
     MarshalAccessReturnCode rc;
-    MarshalAllocationID files_id, structs_id, fields_id, funcs_id, edges_id, srcs_id;
-    MarshalTypeID t_file, t_struct, t_field, t_func, t_edge, t_src;
+    MarshalAllocationID files_id, structs_id, fields_id, funcs_id, edges_id, srcs_id, clusters_id;
+    MarshalTypeID t_file, t_struct, t_field, t_func, t_edge, t_src, t_cluster;
 
     /* Programmatic schema (FastC weather-demo pattern):
        create_root + marshal_struct_allocate + *_root_set_create.
@@ -178,19 +196,21 @@ int core_write_index(const char *path, const CodebaseIndex *idx, char *errmsg, s
            grow mid-write can fail member adds (observed rc=7 at 1MiB for
            a ~2.4k-edge index). Estimate ~2KB/row + slack, min 64MiB. */
         size_t est = ((size_t)idx->file_count + idx->struct_count + idx->field_count +
-                      idx->function_count + idx->edge_count + idx->source_count) * 2048u + (1u << 20);
+                      idx->function_count + idx->edge_count + idx->source_count +
+                      idx->cluster_count) * 2048u + (1u << 20);
         if (est < (64u << 20)) est = 64u << 20;
-        h = marshal_handle_create_root(est, "CodebaseIndex", 0, "ManagerC codebase index v1");
+        h = marshal_handle_create_root(est, "CodebaseIndex", 0, "ManagerC codebase index v2");
     }
     CHK(h != NULL, "marshal create_root failed");
 
     {
-        MarshalStructMember m[4];
+        MarshalStructMember m[5];
         row_mem(&m[0], MARSHAL_TYPE_TEXT, 256, "sid");
         row_mem(&m[1], MARSHAL_TYPE_TEXT, 256, "path");
         row_mem(&m[2], MARSHAL_TYPE_UINT32, 1, "is_header");
         row_mem(&m[3], MARSHAL_TYPE_UINT32, 1, "tu_count");
-        t_file = make_row_type(h, "FileRow", m, 4);
+        row_mem(&m[4], MARSHAL_TYPE_UINT32, 1, "cluster");
+        t_file = make_row_type(h, "FileRow", m, 5);
     }
     {
         MarshalStructMember m[12];
@@ -263,9 +283,19 @@ int core_write_index(const char *path, const CodebaseIndex *idx, char *errmsg, s
         row_mem(&m[8], MARSHAL_TYPE_TEXT, 256, "text");
         t_src = make_row_type(h, "SourceRow", m, 9);
     }
-    CHK(t_file && t_struct && t_field && t_func && t_edge && t_src, "marshal row type alloc failed");
+    {
+        MarshalStructMember m[6];
+        row_mem(&m[0], MARSHAL_TYPE_TEXT, 256, "sid");
+        row_mem(&m[1], MARSHAL_TYPE_TEXT, 128, "name");
+        row_mem(&m[2], MARSHAL_TYPE_UINT32, 1, "file_count");
+        row_mem(&m[3], MARSHAL_TYPE_UINT32, 1, "internal_weight");
+        row_mem(&m[4], MARSHAL_TYPE_UINT32, 1, "external_weight");
+        row_mem(&m[5], MARSHAL_TYPE_UINT32, 1, "modularity_x1000");
+        t_cluster = make_row_type(h, "ClusterRow", m, 6);
+    }
+    CHK(t_file && t_struct && t_field && t_func && t_edge && t_src && t_cluster, "marshal row type alloc failed");
 
-    files_id = structs_id = fields_id = funcs_id = edges_id = srcs_id = MARSHAL_ALLOCATION_NULL;
+    files_id = structs_id = fields_id = funcs_id = edges_id = srcs_id = clusters_id = MARSHAL_ALLOCATION_NULL;
     if (idx->file_count)
         CHK(marshal_allocation_allocate(h, idx->file_count, t_file, &files_id, NULL, 0, TRUE) != NULL, "alloc files failed");
     if (idx->struct_count)
@@ -278,13 +308,16 @@ int core_write_index(const char *path, const CodebaseIndex *idx, char *errmsg, s
         CHK(marshal_allocation_allocate(h, idx->edge_count, t_edge, &edges_id, NULL, 0, TRUE) != NULL, "alloc edges failed");
     if (idx->source_count)
         CHK(marshal_allocation_allocate(h, idx->source_count, t_src, &srcs_id, NULL, 0, TRUE) != NULL, "alloc sources failed");
+    if (idx->cluster_count)
+        CHK(marshal_allocation_allocate(h, idx->cluster_count, t_cluster, &clusters_id, NULL, 0, TRUE) != NULL, "alloc clusters failed");
 
     {
-        struct { const char *name; MarshalAllocationID id; } ps[6] = {
+        struct { const char *name; MarshalAllocationID id; } ps[7] = {
             {"files", files_id}, {"structs", structs_id}, {"fields", fields_id},
-            {"functions", funcs_id}, {"edges", edges_id}, {"sources", srcs_id}
+            {"functions", funcs_id}, {"edges", edges_id}, {"sources", srcs_id},
+            {"clusters", clusters_id}
         };
-        for (int pi = 0; pi < 6; pi++) {
+        for (int pi = 0; pi < 7; pi++) {
             if (!ps[pi].id) continue;
             MarshalAccessReturnCode prc = marshal_pointer_root_set_create(h, (char *)ps[pi].name, ps[pi].id);
             CHKRC(prc, "set row ptr");
@@ -298,6 +331,7 @@ int core_write_index(const char *path, const CodebaseIndex *idx, char *errmsg, s
     CHKRC(marshal_uint32_root_set_create(h, "function_count", idx->function_count), "set function_count");
     CHKRC(marshal_uint32_root_set_create(h, "edge_count", idx->edge_count), "set edge_count");
     CHKRC(marshal_uint32_root_set_create(h, "source_count", idx->source_count), "set source_count");
+    CHKRC(marshal_uint32_root_set_create(h, "cluster_count", idx->cluster_count), "set cluster_count");
     CHKRC(marshal_uint32_root_set_create(h, "generated_at", idx->generated_at), "set generated_at");
 
     uint32_t i;
@@ -307,6 +341,7 @@ int core_write_index(const char *path, const CodebaseIndex *idx, char *errmsg, s
         CHKRC(marshal_text_index_set(h, files_id, i, "path", r->path), "file path");
         CHKRC(marshal_uint32_index_set(h, files_id, i, "is_header", r->is_header), "file is_header");
         CHKRC(marshal_uint32_index_set(h, files_id, i, "tu_count", r->tu_count), "file tu_count");
+        CHKRC(marshal_uint32_index_set(h, files_id, i, "cluster", r->cluster), "file cluster");
     }
     for (i = 0; i < idx->struct_count; i++) {
         const StructRow *r = &idx->structs[i];
@@ -375,6 +410,16 @@ int core_write_index(const char *path, const CodebaseIndex *idx, char *errmsg, s
         CHKRC(marshal_text_index_set(h, srcs_id, i, "text", r->text), "src text");
     }
 
+    for (i = 0; i < idx->cluster_count; i++) {
+        const ClusterRow *r = &idx->clusters[i];
+        CHKRC(marshal_text_index_set(h, clusters_id, i, "sid", r->sid), "cluster sid");
+        CHKRC(marshal_text_index_set(h, clusters_id, i, "name", r->name), "cluster name");
+        CHKRC(marshal_uint32_index_set(h, clusters_id, i, "file_count", r->file_count), "cluster file_count");
+        CHKRC(marshal_uint32_index_set(h, clusters_id, i, "internal_weight", r->internal_weight), "cluster internal_weight");
+        CHKRC(marshal_uint32_index_set(h, clusters_id, i, "external_weight", r->external_weight), "cluster external_weight");
+        CHKRC(marshal_uint32_index_set(h, clusters_id, i, "modularity_x1000", r->modularity_x1000), "cluster modularity");
+    }
+
     CHK(marshal_handle_write_to_file(h, (char *)path) == TRUE, "marshal write to file failed");
     ok = 1;
 fail:
@@ -385,6 +430,11 @@ fail:
 /* ------------------------------------------------------------------ */
 /* Lookup helpers + labels                                             */
 /* ------------------------------------------------------------------ */
+
+uint32_t core_file_cluster(const CodebaseIndex *idx, uint32_t file_idx) {
+    if (file_idx >= idx->file_count) return INDEX_INVALID_IDX;
+    return idx->files[file_idx].cluster;
+}
 
 uint32_t core_find_func(const CodebaseIndex *idx, const char *name) {
     for (uint32_t i = 0; i < idx->function_count; i++)
@@ -437,7 +487,7 @@ const char *source_kind_name(uint32_t kind) {
 void core_free(CodebaseIndex *idx) {
     if (!idx) return;
     free(idx->files); free(idx->structs); free(idx->fields);
-    free(idx->funcs); free(idx->edges); free(idx->sources);
+    free(idx->funcs); free(idx->edges); free(idx->sources); free(idx->clusters);
     memset(idx, 0, sizeof(*idx));
 }
 

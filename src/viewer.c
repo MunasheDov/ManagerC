@@ -179,6 +179,12 @@ typedef struct {
     uint32_t *file_of_node;   /* nnodes parallel: file_idx */
     int *cluster_file;        /* unique file idxs in clusters */
     int nclusters;
+    /* Visible-edge cache: draw and hit-test MUST share this list so
+       invisible connections can never be clicked. Rebuilt whenever
+       selection/focus/mode/filter changes (see refresh_visible_edges). */
+    uint32_t *vis_edges;      /* edge indices currently drawn */
+    int nvis_edges;
+    int vis_state_hash;       /* fingerprint of state the list was built for */
 } Viewer;
 
 static int viewer_node_for_struct(Viewer *v, uint32_t si) {
@@ -188,6 +194,15 @@ static int viewer_node_for_struct(Viewer *v, uint32_t si) {
 static int viewer_node_for_func(Viewer *v, uint32_t fi) {
     if (fi >= v->idx.function_count) return -1;
     return v->func_node[fi];
+}
+
+/* Louvain cluster of a node via its defining file (structs/funcs).
+   INDEX_INVALID_IDX for v1 indexes / unclustered files. */
+static uint32_t node_cluster(Viewer *v, int node) {
+    if (node < 0 || node >= v->nnodes) return INDEX_INVALID_IDX;
+    VNode *n = &v->nodes[node];
+    if (n->is_struct) return core_file_cluster(&v->idx, v->idx.structs[n->idx].file_idx);
+    return core_file_cluster(&v->idx, v->idx.funcs[n->idx].file_idx);
 }
 
 /* Deterministic layout: structs on a grid in file order; each function
@@ -238,6 +253,7 @@ static void fit_view(Viewer *v, int fbw, int fbh) {
     if (v->nnodes == 0) { v->zoom = 1.0f; v->pan_x = v->pan_y = 0; return; }
     float minx = 1e30f, miny = 1e30f, maxx = -1e30f, maxy = -1e30f;
     for (int i = 0; i < v->nnodes; i++) {
+        if (v->mode == 0 && !v->nodes[i].is_struct) continue;
         int bw, bh; node_size(v, &v->nodes[i], &bw, &bh);
         float hw = bw / 2.0f, hh = bh / 2.0f;
         if (v->nodes[i].x - hw < minx) minx = v->nodes[i].x - hw;
@@ -250,6 +266,16 @@ static void fit_view(Viewer *v, int fbw, int fbh) {
     float zx = (fbw - 24) / gw;
     float zy = (fbh - 88) / gh;
     v->zoom = zx < zy ? zx : zy;
+    if (v->mode == 0) {
+        /* L1 overview: readable floor, top-anchored (hulls readable,
+           bundles still visible via pan). Values capped. */
+        if (v->zoom > 0.8f) v->zoom = 0.8f;
+        if (v->zoom < 0.30f) v->zoom = 0.30f;
+        v->pan_x = (fbw - gw * v->zoom) / 2.0f - minx * v->zoom;
+        v->pan_y = 64.0f - miny * v->zoom;
+        v->zoom_level = 1;
+        return;
+    }
     if (v->zoom > 1.0f) v->zoom = 1.0f;
     if (v->zoom < 0.10f) v->zoom = 0.10f;
     /* Center horizontally; vertically bias to the top (structs) when the
@@ -336,24 +362,42 @@ static void layout_graph(Viewer *v) {
     const float CELLW = 306.0f, CELLH = 56.0f, WELL_GAP = 22.0f;
     const float CANVAS_W = 2520.0f;
 
+    /* Cluster list: persisted Louvain clusters when present (v2),
+       else one synthetic cluster per file (v1 fallback). Wells are
+       laid out per CLUSTER (all its files' structs together). */
+    int use_persisted = idx->cluster_count > 0;
     uint32_t *cfiles = xmalloc(sizeof(uint32_t) * (idx->file_count ? idx->file_count : 1));
+    int *cids = xmalloc(sizeof(int) * ((idx->cluster_count ? idx->cluster_count : idx->file_count) + 1));
     int ncf = 0;
-    for (uint32_t i = 0; i < idx->struct_count; i++) {
-        uint32_t f = idx->structs[i].file_idx;
-        if (f == INDEX_INVALID_IDX) continue;
-        int seen = 0;
-        for (int k = 0; k < ncf; k++) if (cfiles[k] == f) { seen = 1; break; }
-        if (!seen) cfiles[ncf++] = f;
-    }
-    for (int i = 1; i < ncf; i++) {
-        uint32_t key = cfiles[i]; int j = i;
-        while (j > 0 && strcmp(idx->files[cfiles[j-1]].path, idx->files[key].path) > 0) {
-            cfiles[j] = cfiles[j-1]; j--;
+    if (use_persisted) {
+        for (uint32_t c = 0; c < idx->cluster_count; c++) cids[ncf++] = (int)c;
+        /* order clusters by descending file_count (largest first) */
+        for (int i = 1; i < ncf; i++) {
+            int key = cids[i]; int j = i;
+            while (j > 0 && idx->clusters[cids[j-1]].file_count < idx->clusters[key].file_count) {
+                cids[j] = cids[j-1]; j--;
+            }
+            cids[j] = key;
         }
-        cfiles[j] = key;
+        for (int i = 0; i < ncf; i++) cfiles[i] = INDEX_INVALID_IDX; /* unused sentinel */
+    } else {
+        for (uint32_t i = 0; i < idx->struct_count; i++) {
+            uint32_t f = idx->structs[i].file_idx;
+            if (f == INDEX_INVALID_IDX) continue;
+            int seen = 0;
+            for (int k = 0; k < ncf; k++) if (cfiles[k] == f) { seen = 1; break; }
+            if (!seen) { cfiles[ncf] = f; cids[ncf] = (int)f; ncf++; }
+        }
+        for (int i = 1; i < ncf; i++) {
+            uint32_t key = cfiles[i]; int k2 = cids[i]; int j = i;
+            while (j > 0 && strcmp(idx->files[cfiles[j-1]].path, idx->files[key].path) > 0) {
+                cfiles[j] = cfiles[j-1]; cids[j] = cids[j-1]; j--;
+            }
+            cfiles[j] = key; cids[j] = k2;
+        }
     }
     v->cluster_file = xmalloc(sizeof(int) * (ncf ? ncf : 1));
-    for (int i = 0; i < ncf; i++) v->cluster_file[i] = (int)cfiles[i];
+    for (int i = 0; i < ncf; i++) v->cluster_file[i] = use_persisted ? cids[i] : (int)cfiles[i];
     v->nclusters = ncf;
 
     uint32_t *primary = xmalloc(sizeof(uint32_t) * (idx->function_count ? idx->function_count : 1));
@@ -371,9 +415,14 @@ static void layout_graph(Viewer *v) {
     float wx = 16.0f, wy = 16.0f, shelf_h = 0;
     for (int ci = 0; ci < ncf; ci++) {
         uint32_t cf = cfiles[ci];
+        int this_cid = cids[ci];
         uint32_t srows[512]; int ns = 0;
-        for (uint32_t i = 0; i < idx->struct_count && ns < 512; i++)
-            if (idx->structs[i].file_idx == cf) srows[ns++] = i;
+        for (uint32_t i = 0; i < idx->struct_count && ns < 512; i++) {
+            uint32_t sc = use_persisted ? core_file_cluster(idx, idx->structs[i].file_idx)
+                                        : idx->structs[i].file_idx;
+            uint32_t mine = use_persisted ? (uint32_t)this_cid : cf;
+            if (sc == mine) srows[ns++] = i;
+        }
         for (int i = 1; i < ns; i++) {
             uint32_t key = srows[i]; int j = i;
             while (j > 0 && strcmp(idx->structs[srows[j-1]].name, idx->structs[key].name) > 0) {
@@ -384,7 +433,9 @@ static void layout_graph(Viewer *v) {
         uint32_t frows[2048]; int nf = 0;
         for (uint32_t fi = 0; fi < idx->function_count && nf < 2048; fi++) {
             uint32_t pr = primary[fi];
-            if (pr != INDEX_INVALID_IDX && idx->structs[pr].file_idx == cf)
+            if (pr != INDEX_INVALID_IDX &&
+                (use_persisted ? core_file_cluster(idx, idx->structs[pr].file_idx) == (uint32_t)this_cid
+                               : idx->structs[pr].file_idx == cf))
                 frows[nf++] = fi;
         }
         for (int i = 1; i < nf; i++) {
@@ -480,7 +531,7 @@ static void layout_graph(Viewer *v) {
         v->file_of_node[i] = n->is_struct ? idx->structs[n->idx].file_idx
                                           : idx->funcs[n->idx].file_idx;
     }
-    free(cfiles); free(primary);
+    free(cfiles); free(cids); free(primary);
     fit_view(v, 1280, 800);
 }
 
@@ -558,93 +609,35 @@ static int clip_segment(int x0, int y0, int x1, int y1,
     return (*ox0 != *ox1 || *oy0 != *oy1);
 }
 
-/* Elide a label to fit max_px at scale 2 ("core_pack_p…"). */
+/* Elide a label to fit max_px at scale 2 ("core_pack_p.."). */
 static void elide(char *dst, size_t cap, const char *src, int max_px) {
     if (!src) src = "";
+    if (max_px < 12) max_px = 12;
     if (text_width(src, 2) <= max_px) { snprintf(dst, cap, "%s", src); return; }
-    size_t n = strlen(src);
-    while (n > 3 && text_width(src, 2) > max_px) n--;
-    /* copy first n-1 chars + ellipsis */
-    size_t take = n > 0 ? n - 1 : 0;
+    size_t lo = 0, hi = strlen(src);
+    /* invariant: prefix [0,lo) fits (with ".."), [0,hi) may not */
+    while (lo + 1 < hi) {
+        size_t mid = (lo + hi) / 2;
+        char tmp[1024];
+        size_t take = mid;
+        if (take >= sizeof(tmp) - 3) take = sizeof(tmp) - 3;
+        memcpy(tmp, src, take); tmp[take] = '\0';
+        strcat(tmp, "..");
+        if (text_width(tmp, 2) <= max_px) lo = mid; else hi = mid;
+    }
+    size_t take = lo;
     if (take >= cap) take = cap - 1;
     memcpy(dst, src, take);
     dst[take] = '\0';
-    strncat(dst, "..", cap - strlen(dst) - 1);
-    if (strlen(dst) >= cap) dst[cap - 1] = '\0';
+    if (take + 2 < cap) strcat(dst, "..");
 }
 
 
-/* Is edge e incident to node `center` (func/struct endpoint)? */
-static int edge_incident(Viewer *v, const EdgeRow *ed, int center) {
-    if (center < 0) return 0;
-    int fn = viewer_node_for_func(v, ed->from_fn);
-    if (fn == center) return 1;
-    if (ed->to_fn != INDEX_INVALID_IDX && viewer_node_for_func(v, ed->to_fn) == center) return 1;
-    if (ed->struct_idx != INDEX_INVALID_IDX && viewer_node_for_struct(v, ed->struct_idx) == center) return 1;
-    return 0;
-}
-/* Is node `n` the focus, a 1-hop neighbor of focus, or focused-edge end? */
-static int node_highlight(Viewer *v, int n) {
-    if (v->focus_node < 0 && v->sel_node < 0 && v->sel_edge < 0) return 1;
-    if (n == v->focus_node || n == v->sel_node) return 1;
-    int center = v->focus_node >= 0 ? v->focus_node : v->sel_node;
-    int insp = v->insp_edge;
-    for (uint32_t e = 0; e < v->idx.edge_count; e++) {
-        const EdgeRow *ed = &v->idx.edges[e];
-        if ((int)e == v->sel_edge || (int)e == insp) {
-            if (edge_incident(v, ed, n)) return 1;
-        }
-        if (center >= 0 && edge_incident(v, ed, center) && edge_incident(v, ed, n)) return 1;
-    }
-    return 0;
-}
-static int edge_highlight(Viewer *v, const EdgeRow *ed, uint32_t eidx) {
-    if ((int)eidx == v->sel_edge || (int)eidx == v->insp_edge) return 1;
-    int center = v->focus_node >= 0 ? v->focus_node : v->sel_node;
-    if (center < 0) return 0;
-    return edge_incident(v, ed, center);
-}
-/* Push breadcrumb history on selection change. */
-static void hist_push(Viewer *v, int node) {
-    if (node < 0) return;
-    if (v->hist_len > 0 && v->hist[v->hist_pos] == node) return;
-    if (v->hist_pos + 1 < v->hist_len) v->hist_len = v->hist_pos + 1;
-    if (v->hist_len >= 64) {
-        memmove(v->hist, v->hist + 1, sizeof(int) * 63);
-        v->hist_len = 63;
-    }
-    v->hist[v->hist_len++] = node;
-    v->hist_pos = v->hist_len - 1;
-}
-static void select_node(Viewer *v, int node) {
-    v->sel_node = node;
-    v->sel_edge = -1;
-    v->insp_edge = -1;
-    if (node >= 0) {
-        v->focus_node = node;
-        hist_push(v, node);
-        if (!v->nodes[node].is_struct) { v->mode = 2; v->inspector_open = 1; }
-        else v->mode = 1;
-    }
-}
-static int is_pinned(Viewer *v, int node) {
-    for (int i = 0; i < v->npins; i++) if (v->pins[i] == node) return 1;
-    return 0;
-}
-static void toggle_pin(Viewer *v, int node) {
-    if (node < 0) return;
-    for (int i = 0; i < v->npins; i++)
-        if (v->pins[i] == node) { memmove(v->pins + i, v->pins + i + 1, sizeof(int) * (v->npins - i - 1)); v->npins--; return; }
-    if (v->npins < 64) v->pins[v->npins++] = node;
-}
-/* Center the camera on a node (keep zoom). */
-static void center_on(Viewer *v, int node, int fbw, int fbh) {
-    if (node < 0 || node >= v->nnodes) return;
-    int sx = fbw / 2, sy = (fbh + 64) / 2;
-    v->pan_x = sx - v->nodes[node].x * v->zoom;
-    v->pan_y = sy - v->nodes[node].y * v->zoom;
-}
-/* Frame a subset of nodes: fit their bounds, clamp zoom to [0.4, 1.0]. */
+
+static int edge_incident(Viewer *v, const EdgeRow *ed, int center);
+static int edge_highlight(Viewer *v, const EdgeRow *ed, uint32_t eidx);
+
+/* Frame a subset of nodes: fit their bounds, clamp zoom to [0.55, 1.0]. */
 static void frame_nodes(Viewer *v, int *nodes, int nn, int fbw, int fbh) {
     if (nn <= 0) return;
     float minx = 1e30f, miny = 1e30f, maxx = -1e30f, maxy = -1e30f;
@@ -688,11 +681,151 @@ static void frame_focus(Viewer *v, int fbw, int fbh) {
     frame_nodes(v, list, nl, fbw, fbh);
 }
 
-/* Short file basename for hull labels. */
+/* Resolve an edge's endpoint nodes (-1 if unresolvable). Shared by draw
+   and hit-testing so both see exactly the same geometry. */
+static int edge_endpoints(Viewer *v, const EdgeRow *ed, int *from_node, int *to_node) {
+    int fn = viewer_node_for_func(v, ed->from_fn);
+    if (fn < 0) return 0;
+    *from_node = fn;
+    *to_node = -1;
+    if (ed->to_fn != INDEX_INVALID_IDX) {
+        int tn = viewer_node_for_func(v, ed->to_fn);
+        if (tn >= 0) { *to_node = tn; return 1; }
+    }
+    if (ed->struct_idx != INDEX_INVALID_IDX) {
+        int tn = viewer_node_for_struct(v, ed->struct_idx);
+        if (tn >= 0) { *to_node = tn; return 1; }
+    }
+    return 0;
+}
+
+/* THE visibility predicate: one place decides "is this edge drawn?".
+   Draw renders exactly this set; hit_edge searches exactly this set. */
+static int edge_should_draw(Viewer *v, const EdgeRow *ed, uint32_t eidx, int fbw, int fbh) {
+    if (ed->to_fn == ed->from_fn && ed->to_fn != INDEX_INVALID_IDX) return 0;
+    if (!(v->edge_filter_mask & (1u << (ed->kind < 32 ? ed->kind : 0)))) return 0;
+    int hl = edge_highlight(v, ed, eidx);
+    int has_focus = (v->focus_node >= 0 || v->sel_node >= 0 || v->sel_edge >= 0);
+    int show = hl || ((int)eidx == v->sel_edge) ||
+               (v->show_all_edges && v->mode >= 1) ||
+               (!has_focus && v->zoom_level >= 2 && v->mode >= 1);
+    if (!show) return 0;
+    if (v->mode == 0 && !hl) return 0;
+    int fn, tn;
+    if (!edge_endpoints(v, ed, &fn, &tn)) return 0;
+    /* Cull edges reaching far off-screen (keeps the fan readable);
+       picking uses this same list, so culled = unclickable, always. */
+    {
+        int x0, y0, x1, y1, ax0, ay0, ax1, ay1;
+        node_rect(v, &v->nodes[fn], &ax0, &ay0, &ax1, &ay1);
+        node_rect(v, &v->nodes[tn], &x0, &y0, &x1, &y1);
+        const int M = 260;
+        if (ax1 < -M || ay1 < 64 - M || ax0 > fbw + M || ay0 > fbh + M) return 0;
+        if (x1 < -M || y1 < 64 - M || x0 > fbw + M || y0 > fbh + M) return 0;
+    }
+    (void)has_focus;
+    return 1;
+}
+
+static int vis_state_fingerprint(Viewer *v) {
+    return (v->mode * 1000003) ^ (v->focus_node * 7919) ^ (v->sel_node * 104729) ^
+           (v->sel_edge * 1299709) ^ (v->show_all_edges * 15485863) ^
+           (int)v->edge_filter_mask ^ (v->zoom_level * 31337) ^
+           (int)(v->zoom * 1000.0f) ^ (int)v->pan_x ^ ((int)v->pan_y << 3);
+}
+
+static void refresh_visible_edges(Viewer *v, int fbw, int fbh) {
+    int fp = vis_state_fingerprint(v);
+    if (fp == v->vis_state_hash && v->vis_edges) return;
+    free(v->vis_edges);
+    v->vis_edges = xmalloc(sizeof(uint32_t) * (v->idx.edge_count ? v->idx.edge_count : 1));
+    v->nvis_edges = 0;
+    for (uint32_t e = 0; e < v->idx.edge_count; e++) {
+        const EdgeRow *ed = &v->idx.edges[e];
+        if (!edge_should_draw(v, ed, e, fbw, fbh)) continue;
+        int dup = 0;
+        for (int k = 0; k < v->nvis_edges; k++) {
+            const EdgeRow *o = &v->idx.edges[v->vis_edges[k]];
+            if (o->from_fn == ed->from_fn && o->to_fn == ed->to_fn &&
+                o->struct_idx == ed->struct_idx && o->field_idx == ed->field_idx &&
+                o->kind == ed->kind) { dup = 1; break; }
+        }
+        if (!dup) v->vis_edges[v->nvis_edges++] = e;
+    }
+    v->vis_state_hash = fp;
+}
+
+/* Is edge e incident to node `center` (func/struct endpoint)? */
+static int edge_incident(Viewer *v, const EdgeRow *ed, int center) {
+    if (center < 0) return 0;
+    int fn = viewer_node_for_func(v, ed->from_fn);
+    if (fn == center) return 1;
+    if (ed->to_fn != INDEX_INVALID_IDX && viewer_node_for_func(v, ed->to_fn) == center) return 1;
+    if (ed->struct_idx != INDEX_INVALID_IDX && viewer_node_for_struct(v, ed->struct_idx) == center) return 1;
+    return 0;
+}
+/* Is node `n` the focus, a 1-hop neighbor of focus, or focused-edge end? */
+static int node_highlight(Viewer *v, int n) {
+    if (v->focus_node < 0 && v->sel_node < 0 && v->sel_edge < 0) return 1;
+    if (n == v->focus_node || n == v->sel_node) return 1;
+    int center = v->focus_node >= 0 ? v->focus_node : v->sel_node;
+    int insp = v->insp_edge;
+    for (uint32_t e = 0; e < v->idx.edge_count; e++) {
+        const EdgeRow *ed = &v->idx.edges[e];
+        if ((int)e == v->sel_edge || (int)e == insp) {
+            if (edge_incident(v, ed, n)) return 1;
+        }
+        if (center >= 0 && edge_incident(v, ed, center) && edge_incident(v, ed, n)) return 1;
+    }
+    return 0;
+}
+static int edge_highlight(Viewer *v, const EdgeRow *ed, uint32_t eidx) {
+    if ((int)eidx == v->sel_edge || (int)eidx == v->insp_edge) return 1;
+    int center = v->focus_node >= 0 ? v->focus_node : v->sel_node;
+    if (center < 0) return 0;
+    return edge_incident(v, ed, center);
+}
+static void hist_push(Viewer *v, int node) {
+    if (node < 0) return;
+    if (v->hist_len > 0 && v->hist[v->hist_pos] == node) return;
+    if (v->hist_pos + 1 < v->hist_len) v->hist_len = v->hist_pos + 1;
+    if (v->hist_len >= 64) {
+        memmove(v->hist, v->hist + 1, sizeof(int) * 63);
+        v->hist_len = 63;
+    }
+    v->hist[v->hist_len++] = node;
+    v->hist_pos = v->hist_len - 1;
+}
+static void select_node(Viewer *v, int node) {
+    v->sel_node = node;
+    v->sel_edge = -1;
+    v->insp_edge = -1;
+    if (node >= 0) {
+        v->focus_node = node;
+        hist_push(v, node);
+        if (!v->nodes[node].is_struct) { v->mode = 2; v->inspector_open = 1; }
+        else v->mode = 1;
+    }
+}
+static int is_pinned(Viewer *v, int node) {
+    for (int i = 0; i < v->npins; i++) if (v->pins[i] == node) return 1;
+    return 0;
+}
+static void toggle_pin(Viewer *v, int node) {
+    if (node < 0) return;
+    for (int i = 0; i < v->npins; i++)
+        if (v->pins[i] == node) { memmove(v->pins + i, v->pins + i + 1, sizeof(int) * (v->npins - i - 1)); v->npins--; return; }
+    if (v->npins < 64) v->pins[v->npins++] = node;
+}
+static void center_on(Viewer *v, int node, int fbw, int fbh) {
+    if (node < 0 || node >= v->nnodes) return;
+    int sx = fbw / 2, sy = (fbh + 64) / 2;
+    v->pan_x = sx - v->nodes[node].x * v->zoom;
+    v->pan_y = sy - v->nodes[node].y * v->zoom;
+}
 static void file_base(const char *path, char *dst, size_t cap) {
     const char *slash = strrchr(path ? path : "", '/');
     const char *name = slash ? slash + 1 : (path ? path : "");
-    /* strip extension */
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "%s", name);
     char *dot = strrchr(tmp, '.');
@@ -702,140 +835,108 @@ static void file_base(const char *path, char *dst, size_t cap) {
 
 static void draw_viewer(Viewer *v, FB *fb) {
     const CodebaseIndex *idx = &v->idx;
+    int has_focus = (v->focus_node >= 0 || v->sel_node >= 0 || v->sel_edge >= 0);
     fb_rect(fb, 0, 0, fb->w, fb->h, COL_BG);
     int insp_w = (v->inspector_open && v->mode == 2) ? 420 : 0;
 
-    /* ---- L1 hulls (behind nodes): per-file cluster bounding boxes --- */
+    /* ---- L1 subsystem map (screen-space, zoom-independent) ---- */
     if (v->mode == 0) {
-        for (int ci = 0; ci < v->nclusters; ci++) {
-            uint32_t cf = (uint32_t)v->cluster_file[ci];
-            float minx = 1e30f, miny = 1e30f, maxx = -1e30f, maxy = -1e30f;
-            int any = 0;
+        /* One box per cluster/file in a grid; bundles between boxes.
+           screen_to_world lets clicks use the usual node-hit path:
+           each box is a node-rect proxy (see hit handling in input). */
+        int persisted = v->idx.cluster_count > 0;
+        int nc = v->nclusters > 0 ? v->nclusters : 1;
+        int cols = (int)sqrt((double)nc) + 1;
+        int bw2 = (fb->w - 40) / cols, bh2 = 150;
+        int bx0i = 20, by0i = 76;
+        /* box centers for bundles */
+        int *bcx = xmalloc(sizeof(int) * nc), *bcy = xmalloc(sizeof(int) * nc);
+        for (int ci = 0; ci < nc; ci++) {
+            int bx = bx0i + (ci % cols) * (bw2 + 12);
+            int by = by0i + (ci / cols) * (bh2 + 16);
+            bcx[ci] = bx + bw2 / 2; bcy[ci] = by + bh2 / 2;
+            uint32_t want = (uint32_t)v->cluster_file[ci];
+            int nstructs = 0, nfuncs = 0;
             for (int i = 0; i < v->nnodes; i++) {
-                if (!v->nodes[i].is_struct) continue;
-                if (v->file_of_node[i] != cf) continue;
-                int bw, bh; node_size(v, &v->nodes[i], &bw, &bh);
-                float x0 = v->nodes[i].x - bw / 2.0f, x1 = v->nodes[i].x + bw / 2.0f;
-                float y0 = v->nodes[i].y - bh / 2.0f, y1 = v->nodes[i].y + bh / 2.0f;
-                if (x0 < minx) minx = x0; if (y0 < miny) miny = y0;
-                if (x1 > maxx) maxx = x1; if (y1 > maxy) maxy = y1;
-                any = 1;
+                uint32_t ncl = persisted ? node_cluster(v, i) : v->file_of_node[i];
+                if (ncl != want) continue;
+                if (v->nodes[i].is_struct) nstructs++; else nfuncs++;
             }
-            if (!any) continue;
-            int sx0, sy0, sx1, sy1;
-            world_to_screen(v, minx - 18, miny - 18, &sx0, &sy0);
-            world_to_screen(v, maxx + 18, maxy + 18, &sx1, &sy1);
-            fb_rect(fb, sx0, sy0, sx1 - sx0, sy1 - sy0, COL_HULL);
-            fb_border(fb, sx0, sy0, sx1 - sx0, sy1 - sy0, COL_HULL_LBL);
-            char lbl[256], base[128];
-            file_base(idx->files[cf].path, base, sizeof(base));
-            int cnt = 0;
-            for (int i = 0; i < v->nnodes; i++) if (v->nodes[i].is_struct && v->file_of_node[i] == cf) cnt++;
-            snprintf(lbl, sizeof(lbl), "%s (%d)", base, cnt);
-            fb_text(fb, sx0 + 8, sy0 + 8, lbl, COL_HULL_LBL, 1);
+            fb_rect(fb, bx, by, bw2, bh2, COL_HULL);
+            fb_border(fb, bx, by, bw2, bh2, COL_HULL_LBL);
+            char lbl[256], eb[256];
+            if (persisted && want < v->idx.cluster_count) {
+                const ClusterRow *cr = &v->idx.clusters[want];
+                double Q = cr->modularity_x1000 / 1000.0;
+                snprintf(lbl, sizeof(lbl), "%s  %uF %uS in=%u out=%u Q=%.2f",
+                         cr->name, cr->file_count, (uint32_t)nstructs,
+                         cr->internal_weight, cr->external_weight, Q);
+            } else {
+                char base[128];
+                file_base(idx->files[want].path, base, sizeof(base));
+                snprintf(lbl, sizeof(lbl), "%s  %uF %dS %dFn", base, 1u, nstructs, nfuncs);
+            }
+            elide(eb, sizeof(eb), lbl, (bw2 - 16) * 2);
+            fb_text(fb, bx + 8, by + 8, eb, COL_HULL_LBL, 1);
+            /* member chips: first few struct names */
+            int py = by + 28, shown = 0;
+            for (int i = 0; i < v->nnodes && shown < 6; i++) {
+                if (!v->nodes[i].is_struct) continue;
+                uint32_t ncl = persisted ? node_cluster(v, i) : v->file_of_node[i];
+                if (ncl != want) continue;
+                char eb2[128];
+                elide(eb2, sizeof(eb2), idx->structs[v->nodes[i].idx].name, (bw2 - 16) * 2);
+                fb_text(fb, bx + 8, py, eb2, COL_TEXT, 1);
+                py += 12; shown++;
+            }
+            if (nstructs > shown) {
+                char more[32]; snprintf(more, sizeof(more), "+%d more", nstructs - shown);
+                fb_text(fb, bx + 8, py, more, COL_DIM, 1);
+            }
+            /* stash box rect in world coords for hit-testing via a^{-1}:
+               store screen rect in bcx/bcy arrays encoded in node pan? Simpler:
+               recompute in hit path from same formula (see l1_box_at). */
         }
-    }
-
-    /* ---- Edges ---- */
-    int has_focus = (v->focus_node >= 0 || v->sel_node >= 0 || v->sel_edge >= 0);
-    for (uint32_t e = 0; e < idx->edge_count; e++) {
-        const EdgeRow *ed = &idx->edges[e];
-        if (ed->to_fn == ed->from_fn && ed->to_fn != INDEX_INVALID_IDX) continue;
-        if (!(v->edge_filter_mask & (1u << (ed->kind < 32 ? ed->kind : 0)))) continue;
-        int dup = 0;
-        for (uint32_t k = 0; k < e; k++) {
-            const EdgeRow *o = &idx->edges[k];
-            if (o->from_fn == ed->from_fn && o->to_fn == ed->to_fn &&
-                o->struct_idx == ed->struct_idx && o->field_idx == ed->field_idx &&
-                o->kind == ed->kind) { dup = 1; break; }
-        }
-        if (dup) continue;
-        int hl = edge_highlight(v, ed, e);
-        int show = hl || ((int)e == v->sel_edge) ||
-                   (v->show_all_edges && v->mode >= 1) ||
-                   (!has_focus && v->zoom_level >= 2 && v->mode >= 1);
-        if (!show) continue;
-        if (v->mode == 0 && !hl) continue; /* L1: bundles only (see below) */
-        int from_node = viewer_node_for_func(v, ed->from_fn);
-        if (from_node < 0) continue;
-        float fx = v->nodes[from_node].x, fy = v->nodes[from_node].y;
-        float tx = 0, ty = 0; int have = 0; int to_node = -1;
-        if (ed->to_fn != INDEX_INVALID_IDX) {
-            to_node = viewer_node_for_func(v, ed->to_fn);
-            if (to_node >= 0) { tx = v->nodes[to_node].x; ty = v->nodes[to_node].y; have = 1; }
-        }
-        if (!have && ed->struct_idx != INDEX_INVALID_IDX) {
-            to_node = viewer_node_for_struct(v, ed->struct_idx);
-            if (to_node >= 0) { tx = v->nodes[to_node].x; ty = v->nodes[to_node].y; have = 1; }
-        }
-        if (!have) continue;
-        if (!hl && !(v->show_all_edges || !has_focus)) {
-            if (!node_on_screen(v, &v->nodes[from_node], fb->w, fb->h) ||
-                !node_on_screen(v, &v->nodes[to_node], fb->w, fb->h)) continue;
-        }
-        int aw, ah, bw2, bh2;
-        node_size(v, &v->nodes[from_node], &aw, &ah);
-        node_size(v, &v->nodes[to_node], &bw2, &bh2);
-        aw = (int)(aw * v->zoom); ah = (int)(ah * v->zoom);
-        bw2 = (int)(bw2 * v->zoom); bh2 = (int)(bh2 * v->zoom);
-        int x0, y0, x1, y1;
-        world_to_screen(v, fx, fy, &x0, &y0);
-        world_to_screen(v, tx, ty, &x1, &y1);
-        int cx0, cy0, cx1, cy1;
-        if (!clip_segment(x0, y0, x1, y1, aw, ah, bw2, bh2, &cx0, &cy0, &cx1, &cy1)) continue;
-        int selected = ((int)e == v->sel_edge || (int)e == v->insp_edge);
-        int dashed = (ed->kind == EDGE_INDIRECT || ed->kind == EDGE_CALLBACK);
-        uint32_t col = edge_color(ed->kind, selected);
-        if (has_focus && !hl && !selected) col = col_dim(col);
-        if (v->mode == 0) col = col_dim(col);
-        fb_line(fb, cx0, cy0, cx1, cy1, col, dashed);
-    }
-
-    /* ---- L1 bundled contracts (file->file summary) ---- */
-    if (v->mode == 0) {
-        /* For each ordered file pair with edges, draw one thick-ish
-           bundled segment hull-center to hull-center with counts. */
-        for (int a = 0; a < v->nclusters; a++) {
-            for (int b = 0; b < v->nclusters; b++) {
-                if (a == b) continue;
+        /* bundles between boxes */
+        for (int a = 0; a < nc; a++) {
+            for (int b = a + 1; b < nc; b++) {
                 uint32_t fa = (uint32_t)v->cluster_file[a], fb2 = (uint32_t)v->cluster_file[b];
                 int cnt_mut = 0, cnt_read = 0, cnt_call = 0;
                 for (uint32_t e = 0; e < idx->edge_count; e++) {
                     const EdgeRow *ed = &idx->edges[e];
                     int fn = viewer_node_for_func(v, ed->from_fn);
-                    if (fn < 0 || v->file_of_node[fn] != fa) continue;
+                    if (fn < 0) continue;
+                    uint32_t nca = persisted ? node_cluster(v, fn) : v->file_of_node[fn];
                     int tn = -1;
                     if (ed->to_fn != INDEX_INVALID_IDX) tn = viewer_node_for_func(v, ed->to_fn);
                     if (tn < 0 && ed->struct_idx != INDEX_INVALID_IDX) tn = viewer_node_for_struct(v, ed->struct_idx);
-                    if (tn < 0 || v->file_of_node[tn] != fb2) continue;
+                    if (tn < 0) continue;
+                    uint32_t ncb = persisted ? node_cluster(v, tn) : v->file_of_node[tn];
+                    int hit = (nca == fa && ncb == fb2) || (nca == fb2 && ncb == fa);
+                    if (!hit) continue;
                     if (ed->kind == EDGE_MUTATE) cnt_mut++;
                     else if (ed->kind == EDGE_READ) cnt_read++;
                     else if (ed->kind == EDGE_CALL) cnt_call++;
                 }
                 int tot = cnt_mut + cnt_read + cnt_call;
                 if (!tot) continue;
-                /* hull centers */
-                float ax = 0, ay = 0, bx = 0, by = 0; int na = 0, nb2 = 0;
-                for (int i = 0; i < v->nnodes; i++) {
-                    if (v->file_of_node[i] == fa) { ax += v->nodes[i].x; ay += v->nodes[i].y; na++; }
-                    if (v->file_of_node[i] == fb2) { bx += v->nodes[i].x; by += v->nodes[i].y; nb2++; }
-                }
-                if (!na || !nb2) continue;
-                int x0, y0, x1, y1;
-                world_to_screen(v, ax / na, ay / na, &x0, &y0);
-                world_to_screen(v, bx / nb2, by / nb2, &x1, &y1);
                 uint32_t col = cnt_mut ? COL_EDGE_MUT : (cnt_read ? COL_EDGE_READ : COL_EDGE_CALL);
-                fb_line(fb, x0, y0, x1, y1, col_dim(col), 0);
-                fb_line(fb, x0, y0 + 1, x1, y1 + 1, col_dim(col), 0);
+                fb_line(fb, bcx[a], bcy[a], bcx[b], bcy[b], col_dim(col), 0);
+                fb_line(fb, bcx[a], bcy[a] + 1, bcx[b], bcy[b] + 1, col_dim(col), 0);
                 char lbl[128];
                 snprintf(lbl, sizeof(lbl), "%dR %dM %dC", cnt_read, cnt_mut, cnt_call);
-                int mx = (x0 + x1) / 2, my = (y0 + y1) / 2;
+                int mx = (bcx[a] + bcx[b]) / 2, my = (bcy[a] + bcy[b]) / 2;
                 fb_rect(fb, mx - 40, my - 8, 80, 16, COL_PANEL);
                 fb_text(fb, mx - 36, my - 4, lbl, COL_TEXT, 1);
             }
         }
+        free(bcx); free(bcy);
+        /* L1 done: skip edges+nodes (boxes/bundles only). */
+        goto l1_footer;
     }
 
+l1_footer:
+    if (v->mode != 0) {
     /* ---- Nodes ---- */
     for (int i = 0; i < v->nnodes; i++) {
         VNode *n = &v->nodes[i];
@@ -893,8 +994,9 @@ static void draw_viewer(Viewer *v, FB *fb) {
         }
     }
 
-    /* Blast highlight ring on focus. */
-    if (v->focus_node >= 0 && v->focus_node < v->nnodes) {
+    } /* end mode!=0 nodes */
+    /* Blast highlight ring on focus (graph modes only). */
+    if (v->mode != 0 && v->focus_node >= 0 && v->focus_node < v->nnodes) {
         int sx, sy; world_to_screen(v, v->nodes[v->focus_node].x, v->nodes[v->focus_node].y, &sx, &sy);
         fb_circle(fb, sx, sy, 34, COL_ACCENT);
     }
@@ -910,7 +1012,7 @@ static void draw_viewer(Viewer *v, FB *fb) {
                  v->show_all_edges ? " [all-edges]" : "");
         char hbuf[512];
         int lx = fb->w - insp_w - 380;
-        elide(hbuf, sizeof(hbuf), hdr, lx - 10);
+        elide(hbuf, sizeof(hbuf), hdr, (fb->w - insp_w - 380 - 20) * 2);
         fb_text(fb, 10, 10, hbuf, COL_TEXT, 2);
         fb_text(fb, lx, 10, "READ ", COL_EDGE_READ, 2);
         fb_text(fb, lx + 90, 10, "MUTATE ", COL_EDGE_MUT, 2);
@@ -920,10 +1022,10 @@ static void draw_viewer(Viewer *v, FB *fb) {
     {
         const char *hints = v->typing_note ? "typing note: Enter=save Esc=cancel"
                             : v->searching ? "search: Enter=jump Esc=cancel"
-                            : "[1/2/3 zoom][F fit][/ search][Tab next][N annotate][click inspect][drag move][Ctrl+C pack][Bksp undo][Esc]";
+                            : "[1/2/3][F fit][/][Tab][N annot][click insp][drag pan][^C pack][Bksp][Esc]";
         char hb[256];
         elide(hb, sizeof(hb), hints, fb->w - insp_w - 24);
-        fb_text(fb, 10, 30, hb, COL_DIM, 2);
+        fb_text(fb, 10, 32, hb, COL_DIM, 1);
     }
 
     /* Breadcrumb history (top-left under header). */
@@ -1022,8 +1124,7 @@ static void draw_viewer(Viewer *v, FB *fb) {
             VNode *n = &v->nodes[v->sel_node];
             if (n->is_struct) {
                 const StructRow *sr = &idx->structs[n->idx];
-                snprintf(detail, sizeof(detail), "%s  %s  %uB  fields=%u  (%d,%d)", sr->sid, sr->file_sid, sr->size_bytes, sr->field_count,
-                         (int)n->x, (int)n->y);
+                snprintf(detail, sizeof(detail), "struct:%s  %s  %uB  fields=%u", sr->name, sr->file_sid, sr->size_bytes, sr->field_count);
             } else {
                 const FuncRow *fr = &idx->funcs[n->idx];
                 snprintf(detail, sizeof(detail), "%s  %s", fr->signature, fr->file_sid);
@@ -1097,22 +1198,16 @@ static int hit_node(Viewer *v, int sx, int sy) {
 }
 
 static int hit_edge(Viewer *v, int sx, int sy) {
-    const CodebaseIndex *idx = &v->idx;
+    /* Search ONLY the currently drawn (visible) edges. Anything not in
+       the visible list is not clickable — invisible connections cannot
+       be grabbed. */
+    refresh_visible_edges(v, 1280, 800);
     int best = -1; double bestd = 1e18;
-    for (uint32_t e = 0; e < idx->edge_count; e++) {
-        const EdgeRow *ed = &idx->edges[e];
-        int fn = viewer_node_for_func(v, ed->from_fn);
-        if (fn < 0) continue;
-        float tx, ty; int have = 0; int tn = -1;
-        if (ed->to_fn != INDEX_INVALID_IDX) {
-            tn = viewer_node_for_func(v, ed->to_fn);
-            if (tn >= 0) { tx = v->nodes[tn].x; ty = v->nodes[tn].y; have = 1; }
-        }
-        if (!have && ed->struct_idx != INDEX_INVALID_IDX) {
-            tn = viewer_node_for_struct(v, ed->struct_idx);
-            if (tn >= 0) { tx = v->nodes[tn].x; ty = v->nodes[tn].y; have = 1; }
-        }
-        if (!have) continue;
+    for (int vi = 0; vi < v->nvis_edges; vi++) {
+        uint32_t e = v->vis_edges[vi];
+        const EdgeRow *ed = &v->idx.edges[e];
+        int fn, tn;
+        if (!edge_endpoints(v, ed, &fn, &tn)) continue;
         int aw, ah, bw2, bh2;
         node_size(v, &v->nodes[fn], &aw, &ah);
         node_size(v, &v->nodes[tn], &bw2, &bh2);
@@ -1120,7 +1215,7 @@ static int hit_edge(Viewer *v, int sx, int sy) {
         bw2 = (int)(bw2 * v->zoom); bh2 = (int)(bh2 * v->zoom);
         int x0, y0, x1, y1;
         world_to_screen(v, v->nodes[fn].x, v->nodes[fn].y, &x0, &y0);
-        world_to_screen(v, tx, ty, &x1, &y1);
+        world_to_screen(v, v->nodes[tn].x, v->nodes[tn].y, &x1, &y1);
         int cx0, cy0, cx1, cy1;
         if (!clip_segment(x0, y0, x1, y1, aw, ah, bw2, bh2, &cx0, &cy0, &cx1, &cy1)) continue;
         double dx = cx1 - cx0, dy = cy1 - cy0;
@@ -1207,8 +1302,8 @@ static void input_key(InputState *in, Viewer *v, int sym, int ctrl) {
             v->focus_node = -1; v->sel_node = -1; v->sel_edge = -1; v->insp_edge = -1;
             v->inspector_open = 0; v->mode = 1;
         } else in->quit = 1;
-    } else if (sym == SDLK_1) { v->mode = 0; }
-    else if (sym == SDLK_2) { v->mode = 1; }
+    } else if (sym == SDLK_1) { v->mode = 0; fit_view(v, 1280, 800); }
+    else if (sym == SDLK_2) { v->mode = 1; if (v->focus_node >= 0) frame_focus(v, 1280, 800); }
     else if (sym == SDLK_3) { v->mode = 2; v->inspector_open = v->focus_node >= 0; }
     else if (ctrl && sym == SDLK_c) {
         rebuild_prompt(v);
@@ -1262,6 +1357,7 @@ static int pack_button_hit(int mx, int my, int fbw, int fbh);
 static void input_mouse_down(InputState *in, Viewer *v, int sx, int sy, int fbw, int fbh) {
     in->mx = sx; in->my = sy; in->mdown = 1;
     in->click_sx = sx; in->click_sy = sy;
+    in->down_on_node = -1;
     if (pack_button_hit(sx, sy, fbw, fbh)) {
         rebuild_prompt(v);
         in->pack_requested = 1;
@@ -1269,15 +1365,37 @@ static void input_mouse_down(InputState *in, Viewer *v, int sx, int sy, int fbw,
         in->down_on_node = 0;
         return;
     }
+    if (v->mode == 0) {
+        /* L1 box click: dive into that cluster in L2. */
+        int persisted = v->idx.cluster_count > 0;
+        int nc = v->nclusters > 0 ? v->nclusters : 1;
+        int cols = (int)sqrt((double)nc) + 1;
+        int bw2 = (fbw - 40) / cols, bh2 = 150;
+        for (int ci = 0; ci < nc; ci++) {
+            int bx = 20 + (ci % cols) * (bw2 + 12);
+            int by = 76 + (ci / cols) * (bh2 + 16);
+            if (sx >= bx && sx < bx + bw2 && sy >= by && sy < by + bh2) {
+                uint32_t want = (uint32_t)v->cluster_file[ci];
+                for (int i = 0; i < v->nnodes; i++) {
+                    if (!v->nodes[i].is_struct) continue;
+                    uint32_t ncl = persisted ? node_cluster(v, i) : v->file_of_node[i];
+                    if (ncl == want) { select_node(v, i); break; }
+                }
+                v->mode = 1;
+                frame_focus(v, fbw, fbh);
+                in->down_on_node = -1;
+                return;
+            }
+        }
+        in->down_on_node = -1;
+        return;
+    }
     int hn = hit_node(v, sx, sy);
     if (hn >= 0) {
-        v->drag_node = hn;
-        in->down_on_node = 1;
-        float wx, wy; screen_to_world(v, sx, sy, &wx, &wy);
-        v->drag_dx = v->nodes[hn].x - wx;
-        v->drag_dy = v->nodes[hn].y - wy;
-        /* Inspect immediately (focus + mode); annotate on release only
-           in annotate mode (see input_mouse_up). */
+        in->down_on_node = hn;
+        /* Positions are algorithmic (layout/clustering) — nodes are
+           never dragged. Click inspects; annotation happens on release
+           in annotate mode using the down-point node. */
         select_node(v, hn);
     } else {
         in->down_on_node = 0;
@@ -1294,12 +1412,12 @@ static void input_mouse_down(InputState *in, Viewer *v, int sx, int sy, int fbw,
 
 static void input_mouse_motion(InputState *in, Viewer *v, int sx, int sy) {
     in->mx = sx; in->my = sy;
-    if (v->drag_node >= 0 && in->mdown) {
-        float wx, wy; screen_to_world(v, sx, sy, &wx, &wy);
-        v->nodes[v->drag_node].x = wx + v->drag_dx;
-        v->nodes[v->drag_node].y = wy + v->drag_dy;
-        v->nodes[v->drag_node].pinned = 1;
-    } else if (in->panning && in->mdown) {
+    /* No node dragging: any left-drag pans the canvas. */
+    if (in->mdown) {
+        if (!in->panning) {
+            in->panning = 1; in->pan_sx = in->click_sx; in->pan_sy = in->click_sy;
+            in->pan0x = v->pan_x; in->pan0y = v->pan_y;
+        }
         v->pan_x = in->pan0x + (sx - in->pan_sx);
         v->pan_y = in->pan0y + (sy - in->pan_sy);
     }
@@ -1307,16 +1425,11 @@ static void input_mouse_motion(InputState *in, Viewer *v, int sx, int sy) {
 
 static void input_mouse_up(InputState *in, Viewer *v, int sx, int sy) {
     (void)sx; (void)sy;
-    int was_drag = (v->drag_node >= 0);
     int travelled = abs(in->mx - in->click_sx) + abs(in->my - in->click_sy);
     in->mdown = 0; in->panning = 0;
-    if (was_drag) {
-        int node = v->drag_node;
-        v->drag_node = -1;
-        if (v->annotate_mode && travelled <= 6 && !v->typing_note)
-            begin_annotate(v, node, -1);
-    }
-    in->down_on_node = 0;
+    if (v->annotate_mode && travelled <= 6 && !v->typing_note && in->down_on_node >= 0)
+        begin_annotate(v, in->down_on_node, -1);
+    in->down_on_node = -1;
 }
 
 static void input_wheel(InputState *in, Viewer *v, int dir) {
@@ -1401,13 +1514,16 @@ static int viewer_test(Viewer *v, const char *prefix) {
     tcheck(&tc, v->typing_note == 0 && v->nannots == 1, "Enter commits annotation");
     tcheck(&tc, v->prompt_len > 0, "prompt rebuilt");
 
-    /* T3: drag moves only. */
+    /* T3: drag pans only — node positions never change (algorithmic). */
     int na = v->nannots;
+    float nx0 = v->nodes[snode].x, ny0 = v->nodes[snode].y;
     node_screen(v, snode, &sx, &sy);
     input_mouse_down(&in, v, sx, sy, 1280, 800);
     input_mouse_motion(&in, v, sx + 60, sy + 30);
     input_mouse_up(&in, v, sx + 60, sy + 30);
     tcheck(&tc, v->nannots == na, "drag does not annotate");
+    tcheck(&tc, v->nodes[snode].x == nx0 && v->nodes[snode].y == ny0,
+           "drag does NOT move node (algorithmic positions)");
 
     /* T4: annotate mode (Ctrl+A / a): click annotates. */
     na = v->nannots;
@@ -1452,6 +1568,59 @@ static int viewer_test(Viewer *v, const char *prefix) {
     input_key(&in, v, SDLK_e, 0);
     input_key(&in, v, SDLK_f, 0);
     tcheck(&tc, shot(&tc, v, "04_refit"), "refit screenshot");
+
+    /* T9: invisible edges are not clickable. With a focus set and
+       all-edges off, an edge NOT incident to focus must not hit even
+       at its geometric midpoint. */
+    {
+        select_node(v, snode);
+        refresh_visible_edges(v, 1280, 800);
+        int tested = 0, bad = 0;
+        for (uint32_t e = 0; e < v->idx.edge_count && tested < 40; e++) {
+            const EdgeRow *ed = &v->idx.edges[e];
+            if (edge_highlight(v, ed, e)) continue;
+            int vis = 0;
+            for (int vi = 0; vi < v->nvis_edges; vi++) if (v->vis_edges[vi] == e) { vis = 1; break; }
+            if (vis) continue;
+            int fn, tn;
+            if (!edge_endpoints(v, ed, &fn, &tn)) continue;
+            int x0, y0, x1, y1;
+            world_to_screen(v, v->nodes[fn].x, v->nodes[fn].y, &x0, &y0);
+            world_to_screen(v, v->nodes[tn].x, v->nodes[tn].y, &x1, &y1);
+            int mx = (x0 + x1) / 2, my = (y0 + y1) / 2;
+            if (mx < 0 || my < 0 || mx >= 1280 || my >= 800) continue;
+            if (hit_node(v, mx, my) >= 0) continue;
+            int he = hit_edge(v, mx, my);
+            tested++;
+            if (he == (int)e) bad++;
+        }
+        printf("  invisible-edge probes: %d tested, %d wrongly hit\n", tested, bad);
+        tcheck(&tc, bad == 0, "invisible edges are not clickable");
+        tcheck(&tc, tested > 0, "invisible-edge probes actually ran");
+    }
+
+    /* T10: Louvain clusters present (v2) when index provides them. */
+    printf("  clusters: %u (v2 persisted=%d)\n", v->idx.cluster_count, v->idx.cluster_count > 0);
+    if (v->idx.cluster_count > 0) {
+        int styled = 0;
+        for (int i = 0; i < v->nnodes; i++)
+            if (v->nodes[i].is_struct && node_cluster(v, i) != INDEX_INVALID_IDX) styled++;
+        tcheck(&tc, styled > 0, "struct nodes carry Louvain clusters");
+    }
+
+    /* T11: L1 box click dives into L2 focused on that cluster. */
+    {
+        input_key(&in, v, SDLK_1, 0);
+        int nc = v->nclusters > 0 ? v->nclusters : 1;
+        int cols = (int)sqrt((double)nc) + 1;
+        int bw2 = (1280 - 40) / cols;
+        int cx = 20 + bw2 / 2, cy = 76 + 75;
+        int before_mode = v->mode;
+        input_mouse_down(&in, v, cx, cy, 1280, 800);
+        input_mouse_up(&in, v, cx, cy);
+        tcheck(&tc, before_mode == 0 && v->mode == 1, "L1 box click dives to L2");
+        tcheck(&tc, shot(&tc, v, "06_dive"), "dive screenshot");
+    }
 
     /* T8: Ctrl+C packs; Backspace undoes; Esc layers. */
     in.pack_requested = 0;
@@ -1498,8 +1667,11 @@ int main(int argc, char **argv) {
         int best_ci = -1, best_n = -1;
         for (int ci = 0; ci < v->nclusters; ci++) {
             int cnt = 0;
-            for (int i = 0; i < v->nnodes; i++)
-                if (v->nodes[i].is_struct && v->file_of_node[i] == (uint32_t)v->cluster_file[ci]) cnt++;
+            for (int i = 0; i < v->nnodes; i++) {
+                if (!v->nodes[i].is_struct) continue;
+                uint32_t nc = v->idx.cluster_count > 0 ? node_cluster(v, i) : v->file_of_node[i];
+                if (nc == (uint32_t)v->cluster_file[ci]) cnt++;
+            }
             if (cnt > best_n) { best_n = cnt; best_ci = ci; }
         }
         if (best_ci >= 0) {
@@ -1507,7 +1679,10 @@ int main(int argc, char **argv) {
             int hub = -1, hubscore = -1;
             for (int i = 0; i < v->nnodes; i++) {
                 if (!v->nodes[i].is_struct) continue;
-                if (v->file_of_node[i] != (uint32_t)v->cluster_file[best_ci]) continue;
+                {
+                    uint32_t nc = v->idx.cluster_count > 0 ? node_cluster(v, i) : v->file_of_node[i];
+                    if (nc != (uint32_t)v->cluster_file[best_ci]) continue;
+                }
                 int score = 0;
                 for (uint32_t e = 0; e < v->idx.edge_count; e++)
                     if (edge_incident(v, &v->idx.edges[e], i)) score++;

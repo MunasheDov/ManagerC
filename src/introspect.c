@@ -127,6 +127,7 @@ typedef struct {
     FuncRow   *funcs;      uint32_t nfuncs,   cap_funcs;
     EdgeRow   *edges;      uint32_t nedges,   cap_edges;
     SourceRow *sources;    uint32_t nsrcs,    cap_srcs;
+    ClusterRow *clusters;  uint32_t nclusters;
 } Builder;
 
 #define GROW(arr, n, cap) do { \
@@ -297,9 +298,14 @@ static void loc_of_loc(CXSourceLocation loc, LocInfo *li) {
     li->line = line; li->col = col;
 }
 
-/* File-table index for a spelling path (creates the row if absent). */
+static int is_system_path(const char *path);
+static int is_vendored_path(const char *path);
+
+/* File-table index for a spelling path (creates the row if absent).
+   System/vendored files never get rows (they would leak into wells). */
 static uint32_t file_idx_for(Builder *b, const char *path) {
     if (!path || !path[0]) return INDEX_INVALID_IDX;
+    if (is_system_path(path) || is_vendored_path(path)) return INDEX_INVALID_IDX;
     char *canon = canon_path(path, NULL);
     int32_t idx = file_index_by_path(b, canon);
     if (idx >= 0) { free(canon); return (uint32_t)idx; }
@@ -1521,13 +1527,297 @@ static void usage(const char *argv0) {
     fprintf(stderr,
         "Usage:\n"
         "  %s <compile_commands.json> <out.marshal> [--src-root DIR]\n"
-        "  %s --files file.c [file.c...] --out out.marshal [--src-root DIR]\n", argv0, argv0);
+        "  %s --files file.c [file.c...] --out out.marshal [--src-root DIR] [--cluster-resolution G] [--no-cluster]\n", argv0, argv0);
+}
+
+
+/* ------------------------------------------------------------------ */
+/* Louvain community detection (design doc §3, Phase 2)                */
+/*                                                                    */
+/* Graph nodes = files. Edge weight between files A,B = weighted sum  */
+/* of index edges crossing them: CALL=1, READ=1, MUTATE=3, INIT/      */
+/* DESTROY=2, INDIRECT/CALLBACK=1 (ownership writes dominate).        */
+/* Standard two-phase Louvain with modularity resolution gamma       */
+/* (default 1.0; --cluster-resolution scales it). Aggregation         */
+/* repeats until no move improves modularity or one community left.   */
+/* Deterministic: nodes visited in index order; ties keep lowest id.  */
+/* Results are written back as FileRow.cluster + ClusterRow table.    */
+/* ------------------------------------------------------------------ */
+
+typedef struct { uint32_t a, b; double w; } WEdge;
+
+static uint32_t file_of_row_func(Builder *b, uint32_t fi) {
+    if (fi >= b->nfuncs) return INDEX_INVALID_IDX;
+    return b->funcs[fi].file_idx;
+}
+
+static double edge_weight_kind(uint32_t kind) {
+    switch (kind) {
+    case EDGE_MUTATE: return 3.0;
+    case EDGE_INIT: case EDGE_DESTROY: return 2.0;
+    default: return 1.0; /* CALL READ OUT CALLBACK INDIRECT */
+    }
+}
+
+/* Build the aggregated weighted file graph from Builder edges. */
+static WEdge *build_file_graph(Builder *b, uint32_t *out_nedges, double **out_deg, double *out_m2) {
+    uint32_t nf = b->nfiles;
+    /* dense accumulator (nfiles is small: hundreds at most) */
+    double *mat = xmalloc(sizeof(double) * (size_t)nf * nf);
+    memset(mat, 0, sizeof(double) * (size_t)nf * nf);
+    for (uint32_t e = 0; e < b->nedges; e++) {
+        EdgeRow *ed = &b->edges[e];
+        uint32_t fa = file_of_row_func(b, ed->from_fn);
+        uint32_t fb = INDEX_INVALID_IDX;
+        if (ed->to_fn < b->nfuncs) fb = file_of_row_func(b, ed->to_fn);
+        if (fb == INDEX_INVALID_IDX && ed->struct_idx < b->nstructs)
+            fb = b->structs[ed->struct_idx].file_idx;
+        if (fa >= nf || fb >= nf || fa == fb) continue;
+        double w = edge_weight_kind(ed->kind);
+        mat[(size_t)fa * nf + fb] += w;
+        mat[(size_t)fb * nf + fa] += w;
+    }
+    double *deg = xmalloc(sizeof(double) * nf);
+    double m2 = 0;
+    for (uint32_t i = 0; i < nf; i++) {
+        double d = 0;
+        for (uint32_t j = 0; j < nf; j++) d += mat[(size_t)i * nf + j];
+        deg[i] = d; m2 += d;
+    }
+    uint32_t cap = 64, n = 0;
+    WEdge *edges = xmalloc(sizeof(WEdge) * cap);
+    for (uint32_t i = 0; i < nf; i++)
+        for (uint32_t j = i + 1; j < nf; j++) {
+            double w = mat[(size_t)i * nf + j];
+            if (w <= 0) continue;
+            if (n >= cap) { cap *= 2; edges = xrealloc(edges, sizeof(WEdge) * cap); }
+            edges[n].a = i; edges[n].b = j; edges[n].w = w; n++;
+        }
+    free(mat);
+    *out_nedges = n; *out_deg = deg; *out_m2 = m2;
+    return edges;
+}
+
+/* One Louvain local-moving pass over `nn` nodes with weighted edges.
+   comm[] in/out, com_deg[] = total weighted degree per community.
+   Returns number of moves made. */
+static int louvain_pass(int nn, WEdge *edges, uint32_t ne,
+                        double *deg, double m2, double gamma,
+                        int *comm, double *com_deg) {
+    if (m2 <= 0 || nn <= 0) return 0;
+    /* adjacency scratch: per-node neighbor weights recomputed by scan
+       (graphs here are small; clarity over speed). */
+    int moves = 0;
+    for (int iter = 0; iter < 100; iter++) {
+        int moved_this_iter = 0;
+        for (int u = 0; u < nn; u++) {
+            int cu = comm[u];
+            /* weight from u to each community */
+            /* collect candidate communities of neighbors */
+            int best_c = cu; double best_gain = 0.0;
+            /* remove u first (gain measured against com without u) */
+            /* k_u,in(C) for each C; iterate unique neighbor comms */
+            int seen[1024]; int nseen = 0;
+            for (uint32_t e = 0; e < ne; e++) {
+                int v = -1;
+                if ((int)edges[e].a == u) v = (int)edges[e].b;
+                else if ((int)edges[e].b == u) v = (int)edges[e].a;
+                if (v < 0) continue;
+                int c = comm[v];
+                int dup = 0;
+                for (int k = 0; k < nseen; k++) if (seen[k] == c) { dup = 1; break; }
+                if (!dup && nseen < 1024) seen[nseen++] = c;
+            }
+            for (int si = 0; si < nseen; si++) {
+                int C = seen[si];
+                if (C == cu) continue;
+                double kin = 0;
+                for (uint32_t e = 0; e < ne; e++) {
+                    int v = -1;
+                    if ((int)edges[e].a == u) v = (int)edges[e].b;
+                    else if ((int)edges[e].b == u) v = (int)edges[e].a;
+                    if (v >= 0 && comm[v] == C) kin += edges[e].w;
+                }
+                double degC_without = com_deg[C] - (0);
+                /* deltaQ removing u from cu and inserting into C:
+                   gain = kin - gamma*deg(u)*deg(C)/m2
+                          - (kin_cu - gamma*deg(u)*deg(cu\ u)/m2 ...)
+                   Standard form: evaluate both placements exactly by
+                   temporarily recomputing. Simplified well-known form:
+                   gain = kin(C) - kin(cu) - gamma*deg(u)*(deg(C)-deg(cu)+deg(u))/m2 */
+                double kin_cu = 0;
+                for (uint32_t e = 0; e < ne; e++) {
+                    int v = -1;
+                    if ((int)edges[e].a == u) v = (int)edges[e].b;
+                    else if ((int)edges[e].b == u) v = (int)edges[e].a;
+                    if (v >= 0 && comm[v] == cu && v != u) kin_cu += edges[e].w;
+                }
+                double gain = (kin - kin_cu)
+                    - gamma * deg[u] * (degC_without - (com_deg[cu] - deg[u])) / m2;
+                if (gain > best_gain + 1e-12) { best_gain = gain; best_c = C; }
+            }
+            if (best_c != cu && best_gain > 0) {
+                com_deg[cu] -= deg[u];
+                com_deg[best_c] += deg[u];
+                comm[u] = best_c;
+                moved_this_iter++; moves++;
+            }
+        }
+        if (!moved_this_iter) break;
+    }
+    return moves;
+}
+
+static void run_louvain(Builder *b, double gamma) {
+    uint32_t nf = b->nfiles;
+    for (uint32_t i = 0; i < nf; i++) b->files[i].cluster = INDEX_INVALID_IDX;
+    if (nf == 0) return;
+    uint32_t ne = 0; double *deg = NULL, m2 = 0;
+    WEdge *orig_edges = build_file_graph(b, &ne, &deg, &m2);
+    if (nf == 1 || ne == 0 || m2 <= 0) { free(orig_edges); free(deg); return; }
+
+    /* membership[file] = current supernode index, refined level by level.
+       cur graph owns its arrays; orig_edges/deg stay valid throughout. */
+    int *member = xmalloc(sizeof(int) * nf);
+    for (uint32_t i = 0; i < nf; i++) member[i] = (int)i;
+
+    WEdge *cur_edges = orig_edges; uint32_t cur_ne = ne;
+    double *cur_deg = deg; double cur_m2 = m2; int nn = (int)nf;
+    int own_cur = 0; /* cur_edges/cur_deg owned by loop after level 1 */
+
+    for (int level = 0; level < 20; level++) {
+        int *comm = xmalloc(sizeof(int) * nn);
+        for (int i = 0; i < nn; i++) comm[i] = i;
+        double *com_deg = xmalloc(sizeof(double) * nn);
+        for (int i = 0; i < nn; i++) com_deg[i] = cur_deg[i];
+        louvain_pass(nn, cur_edges, cur_ne, cur_deg, cur_m2, gamma, comm, com_deg);
+
+        /* normalize community ids 0..ncom-1 */
+        int *remap = xmalloc(sizeof(int) * nn);
+        for (int i = 0; i < nn; i++) remap[i] = -1;
+        int ncom = 0;
+        int *norm = xmalloc(sizeof(int) * nn);
+        for (int i = 0; i < nn; i++) {
+            int c = comm[i];
+            if (c < 0 || c >= nn) { norm[i] = i; continue; }
+            if (remap[c] < 0) remap[c] = ncom++;
+            norm[i] = remap[c];
+        }
+        free(remap);
+        /* compose: member[file] = norm[member[file]] */
+        for (uint32_t i = 0; i < nf; i++) member[i] = norm[member[i]];
+        free(comm); free(com_deg);
+
+        if (ncom <= 1 || ncom == nn) { free(norm); break; }
+
+        /* aggregate graph over ncom supernodes */
+        double *mat = xmalloc(sizeof(double) * (size_t)ncom * ncom);
+        memset(mat, 0, sizeof(double) * (size_t)ncom * ncom);
+        for (uint32_t e = 0; e < cur_ne; e++) {
+            int ca = norm[cur_edges[e].a], cb = norm[cur_edges[e].b];
+            if (ca == cb) continue;
+            mat[(size_t)ca * ncom + cb] += cur_edges[e].w;
+            mat[(size_t)cb * ncom + ca] += cur_edges[e].w;
+        }
+        double *ndeg = xmalloc(sizeof(double) * ncom);
+        double nm2 = 0;
+        for (int i = 0; i < ncom; i++) {
+            double d = 0;
+            for (int j = 0; j < ncom; j++) d += mat[(size_t)i * ncom + j];
+            ndeg[i] = d; nm2 += d;
+        }
+        uint32_t ncap = 64, nne = 0;
+        WEdge *nedges = xmalloc(sizeof(WEdge) * ncap);
+        for (int i = 0; i < ncom; i++)
+            for (int j = i + 1; j < ncom; j++) {
+                double w = mat[(size_t)i * ncom + j];
+                if (w <= 0) continue;
+                if (nne >= ncap) { ncap *= 2; nedges = xrealloc(nedges, sizeof(WEdge) * ncap); }
+                nedges[nne].a = (uint32_t)i; nedges[nne].b = (uint32_t)j; nedges[nne].w = w; nne++;
+            }
+        free(mat); free(norm);
+        if (own_cur) { free(cur_edges); free(cur_deg); }
+        cur_edges = nedges; cur_ne = nne; cur_deg = ndeg; cur_m2 = nm2;
+        nn = ncom; own_cur = 1;
+        if (ncom <= 1) break;
+    }
+    if (own_cur) { free(cur_edges); free(cur_deg); }
+
+    /* normalize final membership to 0..K-1 by first appearance */
+    int maxid = -1;
+    for (uint32_t i = 0; i < nf; i++) if (member[i] > maxid) maxid = member[i];
+    int *remap2 = xmalloc(sizeof(int) * (maxid + 1 > 0 ? maxid + 1 : 1));
+    for (int i = 0; i <= maxid; i++) remap2[i] = -1;
+    int K = 0;
+    uint32_t *finalc = xmalloc(sizeof(uint32_t) * nf);
+    for (uint32_t i = 0; i < nf; i++) {
+        int c = member[i];
+        if (c < 0 || c > maxid) { finalc[i] = INDEX_INVALID_IDX; continue; }
+        if (remap2[c] < 0) remap2[c] = K++;
+        finalc[i] = (uint32_t)remap2[c];
+    }
+    free(remap2); free(member);
+
+    /* modularity on the ORIGINAL graph */
+    double Q = 0;
+    if (m2 > 0 && K > 0) {
+        double *cdeg = xmalloc(sizeof(double) * K);
+        memset(cdeg, 0, sizeof(double) * K);
+        for (uint32_t i = 0; i < nf; i++)
+            if (finalc[i] != INDEX_INVALID_IDX) cdeg[finalc[i]] += deg[i];
+        for (uint32_t e = 0; e < ne; e++)
+            if (orig_edges[e].a < nf && orig_edges[e].b < nf &&
+                finalc[orig_edges[e].a] == finalc[orig_edges[e].b] &&
+                finalc[orig_edges[e].a] != INDEX_INVALID_IDX)
+                Q += 2.0 * orig_edges[e].w / m2;
+        for (int c = 0; c < K; c++) Q -= gamma * (cdeg[c] / m2) * (cdeg[c] / m2);
+        free(cdeg);
+    }
+
+    for (uint32_t i = 0; i < nf; i++) b->files[i].cluster = finalc[i];
+    b->nclusters = (uint32_t)K;
+    b->clusters = xmalloc(sizeof(ClusterRow) * (K ? K : 1));
+    memset(b->clusters, 0, sizeof(ClusterRow) * (K ? K : 1));
+    for (int c = 0; c < K; c++) {
+        ClusterRow *r = &b->clusters[c];
+        snprintf(r->sid, sizeof(r->sid), "cluster:%d", c);
+        r->modularity_x1000 = Q < 0 ? 0u : (uint32_t)(Q * 1000.0); /* clamp: storage is unsigned */
+        uint32_t bestf = INDEX_INVALID_IDX;
+        for (uint32_t i = 0; i < nf; i++)
+            if (finalc[i] == (uint32_t)c) { r->file_count++; if (bestf == INDEX_INVALID_IDX) bestf = i; }
+        if (bestf != INDEX_INVALID_IDX) {
+            const char *p = b->files[bestf].path;
+            const char *slash = strrchr(p, '/');
+            const char *nm = slash ? slash + 1 : p;
+            char tmp[256]; snprintf(tmp, sizeof(tmp), "%s", nm);
+            char *dot = strrchr(tmp, '.');
+            if (dot && dot != tmp) *dot = '\0';
+            snprintf(r->name, sizeof(r->name), "%s", tmp);
+        } else snprintf(r->name, sizeof(r->name), "cluster_%d", c);
+    }
+    for (uint32_t e = 0; e < ne; e++) {
+        uint32_t a = orig_edges[e].a, bb = orig_edges[e].b;
+        if (a >= nf || bb >= nf) continue;
+        uint32_t ca = finalc[a], cb = finalc[bb];
+        if (ca == cb && ca != INDEX_INVALID_IDX && ca < (uint32_t)K)
+            b->clusters[ca].internal_weight = (uint32_t)(b->clusters[ca].internal_weight + orig_edges[e].w);
+        else {
+            if (ca != INDEX_INVALID_IDX && ca < (uint32_t)K)
+                b->clusters[ca].external_weight = (uint32_t)(b->clusters[ca].external_weight + orig_edges[e].w);
+            if (cb != INDEX_INVALID_IDX && cb < (uint32_t)K)
+                b->clusters[cb].external_weight = (uint32_t)(b->clusters[cb].external_weight + orig_edges[e].w);
+        }
+    }
+    free(finalc);
+    free(orig_edges); free(deg);
 }
 
 int main(int argc, char **argv) {
     const char *cc_path = NULL;
     const char *out_path = NULL;
     const char *src_root = NULL;
+    double cluster_gamma = 0; /* 0 = auto (sweep below) */
+    int do_cluster = 1;
     char **file_list = NULL; uint32_t nfiles_list = 0;
 
     const char *pos[16]; int npos = 0;
@@ -1545,6 +1835,11 @@ int main(int argc, char **argv) {
         } else if (!strcmp(argv[i], "--src-root")) {
             if (i + 1 >= argc) { usage(argv[0]); return 2; }
             src_root = argv[++i];
+        } else if (!strcmp(argv[i], "--cluster-resolution")) {
+            if (i + 1 >= argc) { usage(argv[0]); return 2; }
+            cluster_gamma = atof(argv[++i]);
+        } else if (!strcmp(argv[i], "--no-cluster")) {
+            do_cluster = 0;
         } else if (argv[i][0] == '-' && argv[i][1]) {
             fprintf(stderr, "introspect: unknown option %s\n", argv[i]);
             usage(argv[0]);
@@ -1665,6 +1960,43 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (do_cluster) {
+        if (cluster_gamma > 0) {
+            run_louvain(&b, cluster_gamma);
+        } else {
+            /* Auto-resolution: smallest gamma in [1,1.5,2,2.5,3] whose
+               partition has 2..min(8,files) communities; else gamma=2. */
+            static const double gammas[] = {1.0, 1.5, 2.0, 2.5, 3.0};
+            uint32_t want_max = b.nfiles < 8 ? b.nfiles : 8;
+            if (want_max < 2) want_max = 2;
+            int picked = 0;
+            for (int gi = 0; gi < 5 && !picked; gi++) {
+                /* snapshot file clusters, try, keep if in range */
+                uint32_t *save = xmalloc(sizeof(uint32_t) * (b.nfiles ? b.nfiles : 1));
+                ClusterRow *savec = NULL;
+                if (b.nclusters) { savec = xmalloc(sizeof(ClusterRow) * b.nclusters); memcpy(savec, b.clusters, sizeof(ClusterRow) * b.nclusters); }
+                uint32_t saven = b.nclusters;
+                for (uint32_t fi = 0; fi < b.nfiles; fi++) save[fi] = b.files[fi].cluster;
+                run_louvain(&b, gammas[gi]);
+                if (b.nclusters >= 2 && b.nclusters <= want_max) {
+                    picked = 1;
+                    fprintf(stderr, "introspect: louvain gamma=%.2f -> %u clusters\n", gammas[gi], b.nclusters);
+                } else {
+                    /* restore for next try / final fallback handling */
+                    for (uint32_t fi = 0; fi < b.nfiles; fi++) b.files[fi].cluster = save[fi];
+                    free(b.clusters); b.clusters = savec; b.nclusters = saven;
+                    if (gi == 4) {
+                        /* none fit: use gamma=2 result */
+                        run_louvain(&b, 2.0);
+                        fprintf(stderr, "introspect: louvain gamma=2.00 (fallback) -> %u clusters\n", b.nclusters);
+                    }
+                }
+                free(save);
+                if (!picked && savec && gi == 4) { /* savec already adopted or freed by run */ }
+            }
+        }
+    }
+
     CodebaseIndex idx;
     memset(&idx, 0, sizeof(idx));
     idx.files = b.files; idx.file_count = b.nfiles;
@@ -1673,6 +2005,7 @@ int main(int argc, char **argv) {
     idx.funcs = b.funcs; idx.function_count = b.nfuncs;
     idx.edges = b.edges; idx.edge_count = b.nedges;
     idx.sources = b.sources; idx.source_count = b.nsrcs;
+    idx.clusters = b.clusters; idx.cluster_count = b.nclusters;
     idx.generated_at = (uint32_t)time(NULL);
 
     char err[256]; err[0] = '\0';
@@ -1680,8 +2013,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "introspect: write failed: %s\n", err[0] ? err : "unknown error");
         return 1;
     }
-    printf("introspect: %s: %u files, %u structs (%u fields), %u functions, %u edges, %u source rows (%d TUs)\n",
+    printf("introspect: %s: %u files, %u structs (%u fields), %u functions, %u edges, %u source rows, %u clusters (%d TUs)\n",
            out_path, idx.file_count, idx.struct_count, idx.field_count,
-           idx.function_count, idx.edge_count, idx.source_count, parsed);
+           idx.function_count, idx.edge_count, idx.source_count, idx.cluster_count, parsed);
     return 0;
 }

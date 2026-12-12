@@ -21,10 +21,10 @@ headers are vendored in `third_party/clang-c/`), SDL2 (`pkg-config sdl2`).
     # From a build dir with compile_commands.json:
     ./bin/introspect <path/to/compile_commands.json> codebase_index.marshal
     # Or ad-hoc files:
-    ./bin/introspect --files a.c b.c --out codebase_index.marshal [--src-root DIR]
+    ./bin/introspect --files a.c b.c --out codebase_index.marshal [--src-root DIR] [--cluster-resolution G] [--no-cluster]
 
     ./bin/mc_dump codebase_index.marshal [--fn NAME]
-    ./bin/viewer codebase_index.marshal   # click = annotate, Ctrl+C = Pack & Copy
+    ./bin/viewer codebase_index.marshal   # click inspect, N annotate, Ctrl+C pack
 
 ## Phase 1 status
 
@@ -51,3 +51,7 @@ neighbours ship), multi-config platform merging.
 - System headers (`/usr/include`, clang's own) are excluded from the index.
 - Function-pointer *calls* (`panel->draw(...)`) record a CALLBACK edge to
   the field; target resolution needs points-to analysis (Phase 2).
+- Louvain runs on the file graph (CALL=1 READ=1 MUTATE=3 INIT/DESTROY=2);
+  gamma auto-sweeps 1..3 for 2..8 communities (override with
+  `--cluster-resolution G`, disable with `--no-cluster`).
+- Index v1 files load unchanged (viewer falls back to per-file wells).
