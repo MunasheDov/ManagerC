@@ -18,3 +18,10 @@ vendored because `libclang-14-dev` (which ships it) is not installed on the
 dev box; only the runtime `libclang.so.1` is. Linking needs `-lclang`
 (found under `/usr/lib/llvm-14/lib/`). If you install `libclang-14-dev`,
 you can delete this copy and use the system header instead.
+
+## stb_truetype (`stb/stb_truetype.h`)
+Copied 2026-12-12 from sibling project `FastC_DevTest/third_party/stb`
+(public-domain stb libraries). Used single-header implementation-only in
+`src/viewer.c` to bake a multi-size monospace atlas at startup from a
+system TTF (Liberation Mono preferred, DejaVu Sans Mono fallback). Also
+vendored `stb_image_write.h` for future PNG screenshot export.

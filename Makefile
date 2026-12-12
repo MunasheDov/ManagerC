@@ -12,7 +12,7 @@
 
 CC      ?= clang
 CFLAGS  ?= -O0 -g -Wall -Wextra -Wno-unused-parameter
-INC     := -Iinclude -Ithird_party/marshal -Ithird_party
+INC     := -Iinclude -Ithird_party/marshal -Ithird_party -Ithird_party/stb
 SDL_CFLAGS := $(shell pkg-config --cflags sdl2 2>/dev/null)
 SDL_LIBS   := $(shell pkg-config --libs sdl2 2>/dev/null || echo -lSDL2)
 # Link the system libclang runtime directly (only libclang.so.1 is
@@ -61,7 +61,7 @@ $(BIN)/introspect: src/introspect.c $(CORE_OBJ) $(LIBMARS)
 	@mkdir -p $(BIN)
 	$(CC) $(CFLAGS) $(INC) $(LIBCLANG_INC) -o $@ src/introspect.c $(CORE_OBJ) $(LIBMARS) $(LIBCLANG) -lm -lpthread -ldl
 
-$(BIN)/viewer: src/viewer.c $(CORE_OBJ) $(LIBMARS)
+$(BIN)/viewer: src/viewer.c src/font5x7.inc third_party/stb/stb_truetype.h $(CORE_OBJ) $(LIBMARS)
 	@mkdir -p $(BIN)
 	$(CC) $(CFLAGS) $(INC) $(SDL_CFLAGS) -o $@ src/viewer.c $(CORE_OBJ) $(LIBMARS) $(SDL_LIBS) -lm -lpthread -ldl
 
