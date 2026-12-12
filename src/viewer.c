@@ -283,14 +283,7 @@ static void fb_text_px(FB *fb, int x, int y, const char *s, uint32_t c, float px
 /* Line height (px) for a nominal text size. */
 static int text_line_px(float px) { return text_height_px(px) + 3; }
 
-/* Compatibility shims for the old scale-based API:
-   scale 1 -> 12px, scale 2 -> 16px. New code uses fb_text_px directly. */
-static void fb_text(FB *fb, int x, int y, const char *s, uint32_t c, int scale) {
-    fb_text_px(fb, x, y, s, c, scale >= 2 ? 16.0f : 12.0f);
-}
-static int text_width(const char *s, int scale) {
-    return text_width_px(s, scale >= 2 ? 16.0f : 12.0f);
-}
+/* Text callers use fb_text_px/text_width_px/elide_px directly.
 
 /* Colors (ARGB). */
 #define COL_BG        0xFF1B1E24u
@@ -377,6 +370,9 @@ typedef struct {
     uint32_t *vis_edges;      /* edge indices currently drawn */
     int nvis_edges;
     int vis_state_hash;       /* fingerprint of state the list was built for */
+    int win_w, win_h;         /* live framebuffer size (resize-aware) */
+    float cam_ax, cam_ay;     /* zoom anchor screen point (easing-coupled) */
+    int cam_anchor;           /* 1 while a zoom ease is anchored */
 } Viewer;
 
 static int viewer_node_for_struct(Viewer *v, uint32_t si) {
@@ -403,25 +399,15 @@ static void world_to_screen(Viewer *v, float wx, float wy, int *sx, int *sy);
 static void screen_to_world(Viewer *v, int sx, int sy, float *wx, float *wy);
 static void add_annotation(Viewer *v, int node_i, int edge_i);
 
-static void elide(char *dst, size_t cap, const char *src, int max_px);
+static void elide_px(char *dst, size_t cap, const char *src, int max_px, float px);
+static void camera_snap(Viewer *v);
+static void camera_zoom_at(Viewer *v, float sx, float sy, float factor);
 
 static void node_size(Viewer *v, VNode *n, int *bw, int *bh) {
-    const CodebaseIndex *idx = &v->idx;
-    /* Effective label = elided to at most 30 chars so one giant
-       anonymous name cannot blow up the whole grid. */
-    if (n->is_struct) {
-        const StructRow *sr = &idx->structs[n->idx];
-        char buf[256];
-        elide(buf, sizeof(buf), sr->name, 22 * 12);
-        (void)buf;
-        *bw = 288; *bh = 44;
-    } else {
-        const FuncRow *fr = &idx->funcs[n->idx];
-        char buf[256];
-        elide(buf, sizeof(buf), fr->name, 22 * 12);
-        (void)buf;
-        *bw = 288; *bh = 48;
-    }
+    /* Uniform node boxes; labels are elided at draw time to fit. */
+    (void)v;
+    if (n->is_struct) { *bw = 288; *bh = 44; }
+    else { *bw = 288; *bh = 48; }
 }
 
 /* Screen-space rect of a node (for overlap tests + hit + draw). */
@@ -442,7 +428,8 @@ static int rects_overlap(int ax0, int ay0, int ax1, int ay1,
 /* Fit all nodes on screen at 1280x800 (leaves header room). Sets zoom/pan
    and derives the zoom level. Called at startup (F re-fits). */
 static void fit_view(Viewer *v, int fbw, int fbh) {
-    if (v->nnodes == 0) { v->zoom = 1.0f; v->pan_x = v->pan_y = 0; return; }
+    if (v->nnodes == 0) { v->zoom = 1.0f; v->pan_x = v->pan_y = 0;
+        v->tgt_zoom = 1.0f; v->tgt_pan_x = 0; v->tgt_pan_y = 0; return; }
     float minx = 1e30f, miny = 1e30f, maxx = -1e30f, maxy = -1e30f;
     for (int i = 0; i < v->nnodes; i++) {
         if (v->mode == 0 && !v->nodes[i].is_struct) continue;
@@ -460,11 +447,13 @@ static void fit_view(Viewer *v, int fbw, int fbh) {
     v->zoom = zx < zy ? zx : zy;
     if (v->mode == 0) {
         /* L1 overview: readable floor, top-anchored (hulls readable,
-           bundles still visible via pan). Values capped. */
-        if (v->zoom > 0.8f) v->zoom = 0.8f;
-        if (v->zoom < 0.30f) v->zoom = 0.30f;
-        v->pan_x = (fbw - gw * v->zoom) / 2.0f - minx * v->zoom;
-        v->pan_y = 64.0f - miny * v->zoom;
+           bundles still visible via pan). Values capped. Sets TARGETS. */
+        float z = v->zoom;
+        if (z > 0.8f) z = 0.8f;
+        if (z < 0.30f) z = 0.30f;
+        v->tgt_zoom = z;
+        v->tgt_pan_x = (fbw - gw * z) / 2.0f - minx * z;
+        v->tgt_pan_y = 64.0f - miny * z;
         v->zoom_level = 1;
         return;
     }
@@ -481,6 +470,7 @@ static void fit_view(Viewer *v, int fbw, int fbh) {
     else if (v->zoom < 1.2f) v->zoom_level = 2;
     else v->zoom_level = 3;
     v->tgt_zoom = v->zoom; v->tgt_pan_x = v->pan_x; v->tgt_pan_y = v->pan_y;
+    camera_snap(v);
 }
 
 /* Advance selection to the next node (Tab). Structs first, then funcs. */
@@ -725,7 +715,7 @@ static void layout_graph(Viewer *v) {
                                           : idx->funcs[n->idx].file_idx;
     }
     free(cfiles); free(cids); free(primary);
-    fit_view(v, 1280, 800);
+    fit_view(v, v->win_w > 0 ? v->win_w : 1280, v->win_h > 0 ? v->win_h : 800);
 }
 
 static void world_to_screen(Viewer *v, float wx, float wy, int *sx, int *sy) {
@@ -803,21 +793,23 @@ static int clip_segment(int x0, int y0, int x1, int y1,
 }
 
 /* Size the text that fits a screen box: largest atlas size whose
-   text fits width; 0 if even the smallest doesn't fit. */
-static float fit_text_px(const char *s, int max_w) {
+   text fits width AND height; 0 if even the smallest doesn't fit. */
+static float fit_text_px_h(const char *s, int max_w, int max_h) {
     static const float cand[] = { 21.0f, 17.0f, 13.0f, 11.0f };
     for (int i = 0; i < 4; i++)
-        if (text_width_px(s, cand[i]) <= max_w) return cand[i];
+        if (text_width_px(s, cand[i]) <= max_w && text_height_px(cand[i]) <= max_h) return cand[i];
     return 0;
 }
+static float fit_text_px(const char *s, int max_w) {
+    return fit_text_px_h(s, max_w, 1000000);
+}
 
-/* Elide a label to fit max_px at scale 2 ("core_pack_p.."). */
-static void elide(char *dst, size_t cap, const char *src, int max_px) {
+/* Elide to fit max_px at pixel size `px` (measure == draw: no mismatch). */
+static void elide_px(char *dst, size_t cap, const char *src, int max_px, float px) {
     if (!src) src = "";
     if (max_px < 12) max_px = 12;
-    if (text_width(src, 2) <= max_px) { snprintf(dst, cap, "%s", src); return; }
+    if (text_width_px(src, px) <= max_px) { snprintf(dst, cap, "%s", src); return; }
     size_t lo = 0, hi = strlen(src);
-    /* invariant: prefix [0,lo) fits (with ".."), [0,hi) may not */
     while (lo + 1 < hi) {
         size_t mid = (lo + hi) / 2;
         char tmp[1024];
@@ -825,7 +817,7 @@ static void elide(char *dst, size_t cap, const char *src, int max_px) {
         if (take >= sizeof(tmp) - 3) take = sizeof(tmp) - 3;
         memcpy(tmp, src, take); tmp[take] = '\0';
         strcat(tmp, "..");
-        if (text_width(tmp, 2) <= max_px) lo = mid; else hi = mid;
+        if (text_width_px(tmp, px) <= max_px) lo = mid; else hi = mid;
     }
     size_t take = lo;
     if (take >= cap) take = cap - 1;
@@ -833,8 +825,6 @@ static void elide(char *dst, size_t cap, const char *src, int max_px) {
     dst[take] = '\0';
     if (take + 2 < cap) strcat(dst, "..");
 }
-
-
 
 static int edge_incident(Viewer *v, const EdgeRow *ed, int center);
 static int edge_highlight(Viewer *v, const EdgeRow *ed, uint32_t eidx);
@@ -857,12 +847,13 @@ static void frame_nodes(Viewer *v, int *nodes, int nn, int fbw, int fbh) {
     v->zoom = zx < zy ? zx : zy;
     if (v->zoom > 1.0f) v->zoom = 1.0f;
     if (v->zoom < 0.55f) v->zoom = 0.55f;
-    v->pan_x = (fbw - gw * v->zoom) / 2.0f - minx * v->zoom;
-    v->pan_y = 72.0f - miny * v->zoom;
+    v->tgt_zoom = v->zoom;
+    v->tgt_pan_x = (fbw - gw * v->zoom) / 2.0f - minx * v->zoom;
+    v->tgt_pan_y = 72.0f - miny * v->zoom;
+    camera_snap(v);
     if (v->zoom < 0.30f) v->zoom_level = 1;
     else if (v->zoom < 1.2f) v->zoom_level = 2;
     else v->zoom_level = 3;
-    v->tgt_zoom = v->zoom; v->tgt_pan_x = v->pan_x; v->tgt_pan_y = v->pan_y;
 }
 /* Frame the focus node + its 1-hop neighbors (focus-first framing). */
 static void frame_focus(Viewer *v, int fbw, int fbh) {
@@ -881,7 +872,23 @@ static void frame_focus(Viewer *v, int fbw, int fbh) {
         if (b >= 0 && b != center) { int dup=0; for(int k=0;k<nl;k++) if(list[k]==b) dup=1; if(!dup) list[nl++]=b; }
         if (nl >= 64) break;
     }
-    frame_nodes(v, list, nl, fbw, fbh);
+    /* Keep the focus at center: include ONLY the focus node, centered
+       at a readable zoom, neighbors may be off-screen (pan to see). */
+    {
+        int one[1] = { center };
+        /* frame_nodes floors zoom at 0.55; force 0.8 for readability */
+        float saved_floor = 0.55f; (void)saved_floor;
+        frame_nodes(v, one, 1, fbw, fbh);
+        if (v->tgt_zoom < 0.8f) {
+            float wx = v->nodes[center].x, wy = v->nodes[center].y;
+            v->tgt_zoom = 0.8f;
+            if (v->tgt_zoom > 1.0f) v->tgt_zoom = 1.0f;
+            v->tgt_pan_x = fbw * 0.5f - wx * v->tgt_zoom;
+            v->tgt_pan_y = (fbh + 64) * 0.5f - wy * v->tgt_zoom;
+            camera_snap(v);
+        }
+        (void)list; (void)nl;
+    }
 }
 
 /* Resolve an edge's endpoint nodes (-1 if unresolvable). Shared by draw
@@ -1027,10 +1034,35 @@ static void toggle_pin(Viewer *v, int node) {
 static void center_on(Viewer *v, int node, int fbw, int fbh) {
     if (node < 0 || node >= v->nnodes) return;
     int sx = fbw / 2, sy = (fbh + 64) / 2;
-    v->pan_x = sx - v->nodes[node].x * v->zoom;
-    v->pan_y = sy - v->nodes[node].y * v->zoom;
-    v->tgt_pan_x = v->pan_x; v->tgt_pan_y = v->pan_y; v->tgt_zoom = v->zoom;
+    /* Target only; current eases there, so searches animate instead of jumping. */
+    v->tgt_zoom = v->zoom;
+    v->tgt_pan_x = sx - v->nodes[node].x * v->zoom;
+    v->tgt_pan_y = sy - v->nodes[node].y * v->zoom;
+    v->cam_anchor = 0;
 }
+/* Snap camera to targets immediately (fit/frame/search jumps). */
+static void camera_snap(Viewer *v) {
+    v->zoom = v->tgt_zoom; v->pan_x = v->tgt_pan_x; v->pan_y = v->tgt_pan_y;
+    v->cam_anchor = 0;
+}
+/* Zoom targets about a screen point (cursor anchor). Single source for
+   wheel + keyboard zoom; camera_tick eases current toward these. */
+static void camera_zoom_at(Viewer *v, float sx, float sy, float factor) {
+    if (!(factor > 0)) return;
+    float wx = (sx - v->tgt_pan_x) / v->tgt_zoom;
+    float wy = (sy - v->tgt_pan_y) / v->tgt_zoom;
+    float nz = v->tgt_zoom * factor;
+    if (nz < 0.08f) nz = 0.08f;
+    if (nz > 8.0f) nz = 8.0f;
+    v->tgt_zoom = nz;
+    v->tgt_pan_x = sx - wx * nz;
+    v->tgt_pan_y = sy - wy * nz;
+    v->cam_ax = sx; v->cam_ay = sy; v->cam_anchor = 1;
+    if (nz < 0.30f) v->zoom_level = 1;
+    else if (nz < 1.2f) v->zoom_level = 2;
+    else v->zoom_level = 3;
+}
+
 static void file_base(const char *path, char *dst, size_t cap) {
     const char *slash = strrchr(path ? path : "", '/');
     const char *name = slash ? slash + 1 : (path ? path : "");
@@ -1055,57 +1087,21 @@ static void draw_viewer(Viewer *v, FB *fb) {
         int persisted = v->idx.cluster_count > 0;
         int nc = v->nclusters > 0 ? v->nclusters : 1;
         int cols = (int)sqrt((double)nc) + 1;
-        int bw2 = (fb->w - 40) / cols, bh2 = 150;
+        int bw2 = (fb->w - 40) / cols;
+        int rows = (nc + cols - 1) / cols;
+        int bh2 = (fb->h - 110) / (rows > 0 ? rows : 1);
+        if (bh2 > 170) bh2 = 170;
+        if (bh2 < 110) bh2 = 110;
         int bx0i = 20, by0i = 76;
-        /* box centers for bundles */
+        /* box centers (pass 1: geometry only, so bundles can draw first) */
         int *bcx = xmalloc(sizeof(int) * nc), *bcy = xmalloc(sizeof(int) * nc);
         for (int ci = 0; ci < nc; ci++) {
             int bx = bx0i + (ci % cols) * (bw2 + 12);
             int by = by0i + (ci / cols) * (bh2 + 16);
             bcx[ci] = bx + bw2 / 2; bcy[ci] = by + bh2 / 2;
-            uint32_t want = (uint32_t)v->cluster_file[ci];
-            int nstructs = 0, nfuncs = 0;
-            for (int i = 0; i < v->nnodes; i++) {
-                uint32_t ncl = persisted ? node_cluster(v, i) : v->file_of_node[i];
-                if (ncl != want) continue;
-                if (v->nodes[i].is_struct) nstructs++; else nfuncs++;
-            }
-            fb_rect(fb, bx, by, bw2, bh2, COL_HULL);
-            fb_border(fb, bx, by, bw2, bh2, COL_HULL_LBL);
-            char lbl[256], eb[256];
-            if (persisted && want < v->idx.cluster_count) {
-                const ClusterRow *cr = &v->idx.clusters[want];
-                double Q = cr->modularity_x1000 / 1000.0;
-                snprintf(lbl, sizeof(lbl), "%s  %uF %uS in=%u out=%u Q=%.2f",
-                         cr->name, cr->file_count, (uint32_t)nstructs,
-                         cr->internal_weight, cr->external_weight, Q);
-            } else {
-                char base[128];
-                file_base(idx->files[want].path, base, sizeof(base));
-                snprintf(lbl, sizeof(lbl), "%s  %uF %dS %dFn", base, 1u, nstructs, nfuncs);
-            }
-            elide(eb, sizeof(eb), lbl, (bw2 - 16) * 2);
-            fb_text_px(fb, bx + 8, by + 8, eb, COL_HULL_LBL, 13.0f);
-            /* member chips: first few struct names */
-            int py = by + 28, shown = 0;
-            for (int i = 0; i < v->nnodes && shown < 6; i++) {
-                if (!v->nodes[i].is_struct) continue;
-                uint32_t ncl = persisted ? node_cluster(v, i) : v->file_of_node[i];
-                if (ncl != want) continue;
-                char eb2[128];
-                elide(eb2, sizeof(eb2), idx->structs[v->nodes[i].idx].name, (bw2 - 16) * 2);
-                fb_text_px(fb, bx + 8, py, eb2, COL_TEXT, 12.0f);
-                py += 12; shown++;
-            }
-            if (nstructs > shown) {
-                char more[32]; snprintf(more, sizeof(more), "+%d more", nstructs - shown);
-                fb_text_px(fb, bx + 8, py, more, COL_DIM, 12.0f);
-            }
-            /* stash box rect in world coords for hit-testing via a^{-1}:
-               store screen rect in bcx/bcy arrays encoded in node pan? Simpler:
-               recompute in hit path from same formula (see l1_box_at). */
         }
-        /* bundles between boxes */
+        (void)0;
+        /* bundles between boxes (drawn first; opaque boxes paint over) */
         for (int a = 0; a < nc; a++) {
             for (int b = a + 1; b < nc; b++) {
                 uint32_t fa = (uint32_t)v->cluster_file[a], fb2 = (uint32_t)v->cluster_file[b];
@@ -1129,14 +1125,83 @@ static void draw_viewer(Viewer *v, FB *fb) {
                 int tot = cnt_mut + cnt_read + cnt_call;
                 if (!tot) continue;
                 uint32_t col = cnt_mut ? COL_EDGE_MUT : (cnt_read ? COL_EDGE_READ : COL_EDGE_CALL);
-                fb_line(fb, bcx[a], bcy[a], bcx[b], bcy[b], col_dim(col), 0);
-                fb_line(fb, bcx[a], bcy[a] + 1, bcx[b], bcy[b] + 1, col_dim(col), 0);
-                char lbl[128];
-                snprintf(lbl, sizeof(lbl), "%dR %dM %dC", cnt_read, cnt_mut, cnt_call);
-                int mx = (bcx[a] + bcx[b]) / 2, my = (bcy[a] + bcy[b]) / 2;
+                /* Edge-to-edge (box borders), not center-to-center:
+                   lines stay in the gutters and never cross box text. */
+                int ax0 = bx0i + (a % cols) * (bw2 + 12), ay0 = by0i + (a / cols) * (bh2 + 16);
+                int bx2 = bx0i + (b % cols) * (bw2 + 12), by2 = by0i + (b / cols) * (bh2 + 16);
+                int ex0 = bcx[a], ey0 = bcy[a], ex1 = bcx[b], ey1 = bcy[b];
+                int dx = ex1 - ex0, dy = ey1 - ey0;
+                if (dx != 0 || dy != 0) {
+                    double t = 1.0;
+                    if (dx > 0) { double tt = ((ax0 + bw2) - ex0) / (double)dx; if (tt < t) t = tt; }
+                    if (dx < 0) { double tt = (ax0 - ex0) / (double)dx; if (tt < t) t = tt; }
+                    if (dy > 0) { double tt = ((ay0 + bh2) - ey0) / (double)dy; if (tt < t) t = tt; }
+                    if (dy < 0) { double tt = (ay0 - ey0) / (double)dy; if (tt < t) t = tt; }
+                    if (t < 0) t = 0; if (t > 1) t = 1;
+                    ex0 += (int)(dx * t); ey0 += (int)(dy * t);
+                    t = 1.0;
+                    if (dx > 0) { double tt = (bx2 - ex1) / (double)dx; if (tt < t) t = tt; }
+                    if (dx < 0) { double tt = ((bx2 + bw2) - ex1) / (double)dx; if (tt < t) t = tt; }
+                    if (dy > 0) { double tt = (by2 - ey1) / (double)dy; if (tt < t) t = tt; }
+                    if (dy < 0) { double tt = ((by2 + bh2) - ey1) / (double)dy; if (tt < t) t = tt; }
+                    if (t < 0) t = 0; if (t > 1) t = 1;
+                    ex1 -= (int)(dx * t); ey1 -= (int)(dy * t);
+                }
+                fb_line(fb, ex0, ey0, ex1, ey1, col_dim(col), 0);
+                fb_line(fb, ex0, ey0 + 1, ex1, ey1 + 1, col_dim(col), 0);
+                int mx = (ex0 + ex1) / 2, my = (ey0 + ey1) / 2;
+                if (mx < 44) mx = 44; if (mx > fb->w - 44) mx = fb->w - 44;
+                if (my < 70) my = 70; if (my > fb->h - 60) my = fb->h - 60;
+                char lbl2[128];
+                snprintf(lbl2, sizeof(lbl2), "%dR %dM %dC", cnt_read, cnt_mut, cnt_call);
                 fb_rect(fb, mx - 40, my - 8, 80, 16, COL_PANEL);
-                fb_text_px(fb, mx - 36, my - 4, lbl, COL_TEXT, 12.0f);
+                fb_text_px(fb, mx - 36, my - 4, lbl2, COL_TEXT, 12.0f);
             }
+        }
+        for (int ci = 0; ci < nc; ci++) {
+            int bx = bx0i + (ci % cols) * (bw2 + 12);
+            int by = by0i + (ci / cols) * (bh2 + 16);
+            uint32_t want = (uint32_t)v->cluster_file[ci];
+            int nstructs = 0, nfuncs = 0;
+            for (int i = 0; i < v->nnodes; i++) {
+                uint32_t ncl = persisted ? node_cluster(v, i) : v->file_of_node[i];
+                if (ncl != want) continue;
+                if (v->nodes[i].is_struct) nstructs++; else nfuncs++;
+            }
+            fb_rect(fb, bx, by, bw2, bh2, COL_HULL);
+            fb_border(fb, bx, by, bw2, bh2, COL_HULL_LBL);
+            char lbl[256], eb[256];
+            if (persisted && want < v->idx.cluster_count) {
+                const ClusterRow *cr = &v->idx.clusters[want];
+                double Q = cr->modularity_x1000 / 1000.0;
+                snprintf(lbl, sizeof(lbl), "%s  %uF %uS in=%u out=%u Q=%.2f",
+                         cr->name, cr->file_count, (uint32_t)nstructs,
+                         cr->internal_weight, cr->external_weight, Q);
+            } else {
+                char base[128];
+                file_base(idx->files[want].path, base, sizeof(base));
+                snprintf(lbl, sizeof(lbl), "%s  %uF %dS %dFn", base, 1u, nstructs, nfuncs);
+            }
+            elide_px(eb, sizeof(eb), lbl, bw2 - 16, 13.0f);
+            fb_text_px(fb, bx + 8, by + 8, eb, COL_HULL_LBL, 13.0f);
+            /* member chips: first few struct names */
+            int py = by + 28, shown = 0;
+            for (int i = 0; i < v->nnodes && shown < 6; i++) {
+                if (!v->nodes[i].is_struct) continue;
+                uint32_t ncl = persisted ? node_cluster(v, i) : v->file_of_node[i];
+                if (ncl != want) continue;
+                char eb2[128];
+                elide_px(eb2, sizeof(eb2), idx->structs[v->nodes[i].idx].name, bw2 - 16, 12.0f);
+                fb_text_px(fb, bx + 8, py, eb2, COL_TEXT, 12.0f);
+                py += 15; shown++;
+            }
+            if (nstructs > shown) {
+                char more[32]; snprintf(more, sizeof(more), "+%d more", nstructs - shown);
+                fb_text_px(fb, bx + 8, py, more, COL_DIM, 12.0f);
+            }
+            /* stash box rect in world coords for hit-testing via a^{-1}:
+               store screen rect in bcx/bcy arrays encoded in node pan? Simpler:
+               recompute in hit path from same formula (see l1_box_at). */
         }
         free(bcx); free(bcy);
         /* L1 done: skip edges+nodes (boxes/bundles only). */
@@ -1198,9 +1263,15 @@ l1_footer:
                 char extra[64];
                 snprintf(extra, sizeof(extra), "%u fields", sr->field_count);
                 /* labelbuf elided to the SCREEN box, then sized to fit */
-                elide(labelbuf, sizeof(labelbuf), sr->name, (sw - 12) * 2);
-                float tpx = fit_text_px(labelbuf, sw - 12);
-                if (tpx > 0 && sh >= text_height_px(tpx) + 6) {
+                /* Pick the largest size fitting the box first, THEN
+                   elide at that size (eliding at 12px and upscaling
+                   re-overflowed the box and clipped the text). */
+                /* Two lines (name + fields): budget each line to half
+                   the box height so text never spills outside. */
+                float tpx0 = fit_text_px_h(sr->name, sw - 12, (sh - 10) / 2);
+                float tpx = tpx0 > 0 ? tpx0 : 11.0f;
+                elide_px(labelbuf, sizeof(labelbuf), sr->name, sw - 12, tpx);
+                if (tpx0 > 0) {
                     int th = text_height_px(tpx);
                     int lw = text_width_px(labelbuf, tpx);
                     fb_text_px(fb, sx - lw / 2, sy - th - 2, labelbuf, COL_TEXT, tpx);
@@ -1216,15 +1287,18 @@ l1_footer:
         } else {
             fill = idx->funcs[n->idx].is_public ? COL_FUNC_PUB : COL_FUNC;
             if (!hl && has_focus) fill = col_dim(fill);
-            elide(labelbuf, sizeof(labelbuf), idx->funcs[n->idx].name, (sw - 12) * 2);
+            {
+                float tpx0 = fit_text_px_h(idx->funcs[n->idx].name, sw - 12, sh - 8);
+                elide_px(labelbuf, sizeof(labelbuf), idx->funcs[n->idx].name, sw - 12, tpx0 > 0 ? tpx0 : 11.0f);
+            }
         }
         if (is_focus) border = COL_ACCENT;
         if (is_pinned(v, i)) border = COL_BADGE;
         fb_rect(fb, sx - sw / 2, sy - sh / 2, sw, sh, fill);
         fb_border(fb, sx - sw / 2, sy - sh / 2, sw, sh, border);
         if (v->mode >= 1) {
-            float tpx = fit_text_px(labelbuf, sw - 12);
-            if (tpx > 0 && sh >= text_height_px(tpx) + 4) {
+            float tpx = fit_text_px_h(labelbuf, sw - 12, sh - 8);
+            if (tpx > 0) {
                 int th = text_height_px(tpx);
                 int lw = text_width_px(labelbuf, tpx);
                 fb_text_px(fb, sx - lw / 2, sy - th / 2, labelbuf, COL_TEXT, tpx);
@@ -1250,26 +1324,26 @@ l1_footer:
                  v->show_all_edges ? " [all-edges]" : "");
         char hbuf[512];
         int lx = fb->w - insp_w - 380;
-        elide(hbuf, sizeof(hbuf), hdr, (fb->w - insp_w - 380 - 20) * 2);
-        fb_text(fb, 10, 10, hbuf, COL_TEXT, 2);
-        fb_text(fb, lx, 10, "READ ", COL_EDGE_READ, 2);
-        fb_text(fb, lx + 90, 10, "MUTATE ", COL_EDGE_MUT, 2);
-        fb_text(fb, lx + 230, 10, "CALL ", COL_EDGE_CALL, 2);
-        fb_text(fb, lx + 320, 10, "INDIR.", COL_EDGE_IND, 2);
+        elide_px(hbuf, sizeof(hbuf), hdr, fb->w - insp_w - 380 - 20, 16.0f);
+        fb_text_px(fb, 10, 10, hbuf, COL_TEXT, 16.0f);
+        fb_text_px(fb, lx, 10, "READ ", COL_EDGE_READ, 16.0f);
+        fb_text_px(fb, lx + 90, 10, "MUTATE ", COL_EDGE_MUT, 16.0f);
+        fb_text_px(fb, lx + 230, 10, "CALL ", COL_EDGE_CALL, 16.0f);
+        fb_text_px(fb, lx + 320, 10, "INDIR.", COL_EDGE_IND, 16.0f);
     }
     {
         const char *hints = v->typing_note ? "typing note: Enter=save Esc=cancel"
                             : v->searching ? "search: Enter=jump Esc=cancel"
                             : "[1/2/3][F fit][/][Tab][N annot][click insp][drag pan][^C pack][Bksp][Esc]";
         char hb[256];
-        elide(hb, sizeof(hb), hints, fb->w - insp_w - 24);
-        fb_text(fb, 10, 32, hb, COL_DIM, 1);
+        elide_px(hb, sizeof(hb), hints, fb->w - insp_w - 24, 12.0f);
+        fb_text_px(fb, 10, 30, hb, COL_DIM, 12.0f);
     }
 
     /* Breadcrumb history (top-left under header). */
     if (v->hist_len > 0) {
         int bx = 10, by = 62;
-        fb_text(fb, bx, by, "hist:", COL_DIM, 1);
+        fb_text_px(fb, bx, by, "hist:", COL_DIM, 12.0f);
         bx += 40;
         for (int i = 0; i < v->hist_len && bx < fb->w - insp_w - 120; i++) {
             int nd = v->hist[i];
@@ -1278,28 +1352,28 @@ l1_footer:
                                                     : idx->funcs[v->nodes[nd].idx].name;
             char tmp[128]; char eb[128];
             snprintf(tmp, sizeof(tmp), "%s%s", i == v->hist_pos ? ">" : "", nm);
-            elide(eb, sizeof(eb), tmp, 140);
+            elide_px(eb, sizeof(eb), tmp, 140, 12.0f);
             uint32_t col = (i == v->hist_pos) ? COL_ACCENT : COL_TEXT;
-            fb_text(fb, bx, by, eb, col, 1);
-            bx += text_width(eb, 1) + 14;
-            if (i + 1 < v->hist_len) fb_text(fb, bx, by, "/", COL_DIM, 1), bx += 10;
+            fb_text_px(fb, bx, by, eb, col, 12.0f);
+            bx += text_width_px(eb, 12.0f) + 14;
+            if (i + 1 < v->hist_len) { fb_text_px(fb, bx, by, "/", COL_DIM, 12.0f); bx += 10; }
         }
     }
 
     /* Pinned tray (top-right under header, click pins to unpin). */
     if (v->npins > 0) {
         int tx = fb->w - insp_w - 10, ty = 62;
-        fb_text(fb, tx - text_width("pinned:", 1), ty, "pinned:", COL_DIM, 1);
+        fb_text_px(fb, tx - text_width_px("pinned:", 12.0f), ty, "pinned:", COL_DIM, 12.0f);
         tx -= 8;
         for (int i = v->npins - 1; i >= 0 && tx > fb->w / 2; i--) {
             int nd = v->pins[i];
             if (nd < 0 || nd >= v->nnodes) continue;
             const char *nm = v->nodes[nd].is_struct ? idx->structs[v->nodes[nd].idx].name
                                                     : idx->funcs[v->nodes[nd].idx].name;
-            char eb[128]; elide(eb, sizeof(eb), nm, 120);
-            int w = text_width(eb, 1) + 16;
-            fb_rect(fb, tx - w, ty - 4, w, 16, COL_BADGE);
-            fb_text(fb, tx - w + 8, ty, eb, COL_TEXT, 1);
+            char eb[128]; elide_px(eb, sizeof(eb), nm, 120, 12.0f);
+            int w = text_width_px(eb, 12.0f) + 16;
+            fb_rect(fb, tx - w, ty - 4, w, 20, COL_BADGE);
+            fb_text_px(fb, tx - w + 8, ty, eb, COL_TEXT, 12.0f);
             tx -= w + 6;
         }
     }
@@ -1312,14 +1386,14 @@ l1_footer:
         fb_rect(fb, ix, iy, iw, ih, COL_PANEL);
         fb_border(fb, ix, iy, iw, ih, COL_ACCENT);
         int py = iy + 12;
-        fb_text(fb, ix + 12, py, "INSPECTOR", COL_ACCENT, 2); py += 24;
+        fb_text_px(fb, ix + 12, py, "INSPECTOR", COL_ACCENT, 16.0f); py += 22;
         char eb[256];
-        elide(eb, sizeof(eb), fr->signature, 2 * (iw - 28));
-        fb_text(fb, ix + 12, py, eb, COL_TEXT, 2); py += 22;
+        elide_px(eb, sizeof(eb), fr->signature, iw - 28, 16.0f);
+        fb_text_px(fb, ix + 12, py, eb, COL_TEXT, 16.0f); py += 22;
         { char tmp[256]; snprintf(tmp, sizeof(tmp), "%s:%u  src=%u rows", fr->file_sid, fr->line, fr->src_count);
-          elide(eb, sizeof(eb), tmp, iw - 28); }
-        fb_text(fb, ix + 12, py, eb, COL_DIM, 1); py += 20;
-        fb_text(fb, ix + 12, py, "port rows (? branch, R loop):", COL_DIM, 1); py += 16;
+          elide_px(eb, sizeof(eb), tmp, iw - 28, 12.0f); }
+        fb_text_px(fb, ix + 12, py, eb, COL_DIM, 12.0f); py += 18;
+        fb_text_px(fb, ix + 12, py, "port rows (? branch, R loop):", COL_DIM, 12.0f); py += 18;
         int shown = 0;
         for (uint32_t k = 0; k < fr->src_count && py < iy + ih - 90; k++) {
             uint32_t si = fr->src_start + k;
@@ -1334,18 +1408,18 @@ l1_footer:
                 snprintf(tmp, sizeof(tmp), "%s [%u]", line, sr->grouped_count);
                 snprintf(line, sizeof(line), "%s", tmp);
             }
-            elide(eb, sizeof(eb), line, 2 * (iw - 28));
-            fb_text(fb, ix + 12, py, eb, COL_TEXT, 1);
-            py += 11; shown++;
+            elide_px(eb, sizeof(eb), line, iw - 28, 12.0f);
+            fb_text_px(fb, ix + 12, py, eb, COL_TEXT, 12.0f);
+            py += 15; shown++;
         }
         if (fr->src_count > 0 && shown < (int)fr->src_count)
-            fb_text(fb, ix + 12, py, "(PgUp/PgDn scroll)", COL_DIM, 1);
+            fb_text_px(fb, ix + 12, py, "(PgUp/PgDn scroll)", COL_DIM, 12.0f);
     }
 
     /* Annotate-mode banner. */
     if (v->annotate_mode) {
         const char *m = "ANNOTATE: click adds a note";
-        fb_text(fb, fb->w - insp_w - text_width(m, 1) - 12, 84, m, COL_ACCENT, 1);
+        fb_text_px(fb, fb->w - insp_w - text_width_px(m, 12.0f) - 12, 84, m, COL_ACCENT, 12.0f);
     }
 
     /* Selection detail (bottom bar, above Pack button row). */
@@ -1375,12 +1449,12 @@ l1_footer:
         }
         if (have) {
             char dbuf[1024];
-            elide(dbuf, sizeof(dbuf), detail, fb->w - insp_w - 200);
-            int dw = text_width(dbuf, 2) + 20;
+            elide_px(dbuf, sizeof(dbuf), detail, fb->w - insp_w - 200, 16.0f);
+            int dw = text_width_px(dbuf, 16.0f) + 20;
             if (dw > fb->w - insp_w - 190) dw = fb->w - insp_w - 190;
             fb_rect(fb, 8, fb->h - 44, dw, 36, COL_PANEL);
             fb_border(fb, 8, fb->h - 44, dw, 36, COL_DIM);
-            fb_text(fb, 16, fb->h - 34, dbuf, v->typing_note || v->searching ? COL_ACCENT : COL_TEXT, 2);
+            fb_text_px(fb, 16, fb->h - 34, dbuf, v->typing_note || v->searching ? COL_ACCENT : COL_TEXT, 16.0f);
         }
     }
 
@@ -1390,7 +1464,7 @@ l1_footer:
         int px0 = fb->w - insp_w - pw - 10;
         fb_rect(fb, px0, 64, pw, ph, COL_PANEL);
         fb_border(fb, px0, 64, pw, ph, COL_ACCENT);
-        fb_text(fb, px0 + 8, 72, "PROMPT (Ctrl+C copies)", COL_ACCENT, 2);
+        fb_text_px(fb, px0 + 8, 72, "PROMPT (Ctrl+C copies)", COL_ACCENT, 16.0f);
         int py = 102;
         const char *p = v->prompt_buf;
         int lines = 0;
@@ -1402,9 +1476,9 @@ l1_footer:
             memcpy(line, p, len); line[len] = '\0';
             for (int i2 = 0; line[i2]; i2++) if ((unsigned char)line[i2] >= 128) line[i2] = '?';
             char ebuf[256];
-            elide(ebuf, sizeof(ebuf), line, pw - 20);
-            fb_text(fb, px0 + 8, py, ebuf, COL_TEXT, 2);
-            py += 15; lines++;
+            elide_px(ebuf, sizeof(ebuf), line, pw - 20, 16.0f);
+            fb_text_px(fb, px0 + 8, py, ebuf, COL_TEXT, 16.0f);
+            py += 19; lines++;
             p = e ? e + 1 : p + strlen(p);
         }
     }
@@ -1412,15 +1486,15 @@ l1_footer:
     /* Pack & Copy button. */
     {
         const char *bl = "Pack & Copy";
-        int bw2 = text_width(bl, 2) + 28;
+        int bw2 = text_width_px(bl, 16.0f) + 28;
         fb_rect(fb, fb->w - insp_w - bw2 - 10, fb->h - 44, bw2, 36, COL_STRUCT);
         fb_border(fb, fb->w - bw2 - 10, fb->h - 44, bw2, 36, COL_TEXT);
-        fb_text(fb, fb->w - insp_w - bw2 - 10 + 14, fb->h - 34, bl, COL_TEXT, 2);
+        fb_text_px(fb, fb->w - insp_w - bw2 - 10 + 14, fb->h - 34, bl, COL_TEXT, 16.0f);
     }
 }
 
 static int pack_button_hit(int mx, int my, int fbw, int fbh) {
-    int bw2 = text_width("Pack & Copy", 2) + 28;
+    int bw2 = text_width_px("Pack & Copy", 16.0f) + 28;
     return mx >= fbw - bw2 - 10 && mx <= fbw - 10 && my >= fbh - 44 && my <= fbh - 8;
 }
 
@@ -1439,7 +1513,7 @@ static int hit_edge(Viewer *v, int sx, int sy) {
     /* Search ONLY the currently drawn (visible) edges. Anything not in
        the visible list is not clickable — invisible connections cannot
        be grabbed. */
-    refresh_visible_edges(v, 1280, 800);
+    refresh_visible_edges(v, v->win_w > 0 ? v->win_w : 1280, v->win_h > 0 ? v->win_h : 800);
     int best = -1; double bestd = 1e18;
     for (int vi = 0; vi < v->nvis_edges; vi++) {
         uint32_t e = v->vis_edges[vi];
@@ -1526,7 +1600,7 @@ static void input_key(InputState *in, Viewer *v, int sym, int ctrl) {
                 for (int i = 0; i < v->nnodes; i++) {
                     const char *nm = v->nodes[i].is_struct ? v->idx.structs[v->nodes[i].idx].name
                                                             : v->idx.funcs[v->nodes[i].idx].name;
-                    if (strstr(nm, v->search_buf)) { select_node(v, i); center_on(v, i, 1280, 800); break; }
+                    if (strstr(nm, v->search_buf)) { select_node(v, i); center_on(v, i, v->win_w, v->win_h); break; }
                 }
             }
         } else if (sym == SDLK_BACKSPACE) {
@@ -1540,15 +1614,19 @@ static void input_key(InputState *in, Viewer *v, int sym, int ctrl) {
             v->focus_node = -1; v->sel_node = -1; v->sel_edge = -1; v->insp_edge = -1;
             v->inspector_open = 0; v->mode = 1;
         } else in->quit = 1;
-    } else if (sym == SDLK_1) { v->mode = 0; fit_view(v, 1280, 800); }
-    else if (sym == SDLK_2) { v->mode = 1; if (v->focus_node >= 0) frame_focus(v, 1280, 800); }
+    } else if (sym == SDLK_1) { v->mode = 0; fit_view(v, v->win_w, v->win_h); camera_snap(v); }
+    else if (sym == SDLK_2) { v->mode = 1; if (v->focus_node >= 0) frame_focus(v, v->win_w, v->win_h); }
     else if (sym == SDLK_3) { v->mode = 2; v->inspector_open = v->focus_node >= 0; }
     else if (ctrl && sym == SDLK_c) {
         rebuild_prompt(v);
         in->pack_requested = 1;
         v->show_prompt = 1;
     } else if (sym == SDLK_f) {
-        fit_view(v, 1280, 800);
+        fit_view(v, v->win_w, v->win_h);
+    } else if (sym == SDLK_EQUALS || sym == SDLK_KP_PLUS) {
+        camera_zoom_at(v, v->win_w * 0.5f, v->win_h * 0.5f, 1.25f);
+    } else if (sym == SDLK_MINUS || sym == SDLK_KP_MINUS) {
+        camera_zoom_at(v, v->win_w * 0.5f, v->win_h * 0.5f, 0.8f);
     } else if (sym == SDLK_TAB || sym == SDLK_RIGHT || sym == SDLK_DOWN) {
         cycle_selection(v, +1);
     } else if (sym == SDLK_LEFT || sym == SDLK_UP) {
@@ -1600,7 +1678,7 @@ static void input_mouse_down(InputState *in, Viewer *v, int sx, int sy, int fbw,
         rebuild_prompt(v);
         in->pack_requested = 1;
         v->show_prompt = 1;
-        in->down_on_node = 0;
+        in->down_on_node = -2; /* pack-click sentinel: never deselects */
         return;
     }
     if (v->mode == 0) {
@@ -1636,14 +1714,15 @@ static void input_mouse_down(InputState *in, Viewer *v, int sx, int sy, int fbw,
            in annotate mode using the down-point node. */
         select_node(v, hn);
     } else {
-        in->down_on_node = 0;
-        int he = v->show_all_edges || v->sel_node >= 0 ? hit_edge(v, sx, sy) : -1;
+        int he = v->show_all_edges || v->sel_node >= 0 ? hit_edge(v, sx, sy) : hit_edge(v, sx, sy);
         if (he >= 0) {
             v->sel_edge = he; v->sel_node = -1; v->insp_edge = he;
             if (v->annotate_mode && !v->typing_note) begin_annotate(v, -1, he);
         } else {
+            /* empty space: click (no travel) deselects on release;
+               drag pans. Record now, decide in mouse_up. */
             in->panning = 1; in->pan_sx = sx; in->pan_sy = sy;
-            in->pan0x = v->pan_x; in->pan0y = v->pan_y;
+            in->pan0x = v->tgt_pan_x; in->pan0y = v->tgt_pan_y;
         }
     }
 }
@@ -1654,53 +1733,69 @@ static void input_mouse_motion(InputState *in, Viewer *v, int sx, int sy) {
     if (in->mdown) {
         if (!in->panning) {
             in->panning = 1; in->pan_sx = in->click_sx; in->pan_sy = in->click_sy;
-            in->pan0x = v->pan_x; in->pan0y = v->pan_y;
+            in->pan0x = v->tgt_pan_x; in->pan0y = v->tgt_pan_y;
         }
         v->tgt_pan_x = in->pan0x + (sx - in->pan_sx);
         v->tgt_pan_y = in->pan0y + (sy - in->pan_sy);
-        /* pan follows immediately while dragging (no lag on drag) */
-        v->pan_x = v->tgt_pan_x; v->pan_y = v->tgt_pan_y;
+        /* no direct current writes: easing in camera_tick follows fast
+           enough that drags feel attached without fighting zoom. */
     }
 }
 
 static void input_mouse_up(InputState *in, Viewer *v, int sx, int sy) {
     (void)sx; (void)sy;
     int travelled = abs(in->mx - in->click_sx) + abs(in->my - in->click_sy);
+    int was_pan_click = in->panning && in->down_on_node == -1;
     in->mdown = 0; in->panning = 0;
     if (v->annotate_mode && travelled <= 6 && !v->typing_note && in->down_on_node >= 0)
         begin_annotate(v, in->down_on_node, -1);
+    else if (was_pan_click && travelled <= 6 && !v->typing_note && !v->searching) {
+        /* Click on empty space: deselect everything (focus/selection/
+           inspector cleared). Dragging from empty space only pans. */
+        v->sel_node = -1; v->sel_edge = -1; v->insp_edge = -1;
+        v->focus_node = -1; v->inspector_open = 0;
+        if (v->mode == 2) v->mode = 1;
+        v->vis_state_hash = 0;
+    }
     in->down_on_node = -1;
 }
 
 /* Wheel with float precision: exp zoom toward cursor. Sets TARGETS;
    the render loop eases current->target each frame (smooth zoom). */
-static void input_wheel(InputState *in, Viewer *v, float precise) {
+static void input_wheel(InputState *in, Viewer *v, float precise, int mx, int my) {
     float wheel = precise;
     if (wheel == 0) wheel = 1.0f;
-    /* world point under cursor at TARGET camera */
-    float wx = (in->mx - v->tgt_pan_x) / v->tgt_zoom;
-    float wy = (in->my - v->tgt_pan_y) / v->tgt_zoom;
-    float f = expf(wheel * 0.18f);
-    float nz = v->tgt_zoom * f;
-    if (nz < 0.08f) nz = 0.08f;
-    if (nz > 8.0f) nz = 8.0f;
-    v->tgt_zoom = nz;
-    v->tgt_pan_x = in->mx - wx * nz;
-    v->tgt_pan_y = in->my - wy * nz;
-    if (nz < 0.30f) v->zoom_level = 1;
-    else if (nz < 1.2f) v->zoom_level = 2;
-    else v->zoom_level = 3;
+    in->mx = mx; in->my = my;
+    camera_zoom_at(v, (float)mx, (float)my, expf(wheel * 0.18f));
 }
 
-/* Ease current camera toward targets (called once per frame). */
+/* Ease current camera toward targets (called once per frame).
+   Zoom and pan ease coupled through the anchor point: the world point
+   under the anchor screen point stays fixed at every intermediate
+   step (no cursor drift while settling). Dragging pans set targets
+   directly and are followed exactly (see input_mouse_motion). */
 static void camera_tick(Viewer *v, float dt) {
     const float K = 14.0f; /* smoothing rate (1/s) */
     float a = 1.0f - expf(-K * dt);
-    float lz = logf(v->zoom > 0 ? v->zoom : 0.001f);
-    float ltz = logf(v->tgt_zoom > 0 ? v->tgt_zoom : 0.001f);
-    v->zoom = expf(lz + (ltz - lz) * a);
-    v->pan_x += (v->tgt_pan_x - v->pan_x) * a;
-    v->pan_y += (v->tgt_pan_y - v->pan_y) * a;
+    if (v->cam_anchor) {
+        /* Coupled homothety about the anchor: pan is derived from the
+           anchor world point every frame, so the point under the
+           cursor never drifts while zoom settles. */
+        float wx = (v->cam_ax - v->pan_x) / v->zoom;
+        float wy = (v->cam_ay - v->pan_y) / v->zoom;
+        float lz = logf(v->zoom > 0 ? v->zoom : 0.001f);
+        float ltz = logf(v->tgt_zoom > 0 ? v->tgt_zoom : 0.001f);
+        v->zoom = expf(lz + (ltz - lz) * a);
+        v->pan_x = v->cam_ax - wx * v->zoom;
+        v->pan_y = v->cam_ay - wy * v->zoom;
+        if (fabsf(logf(v->zoom) - ltz) < 1e-4f) v->cam_anchor = 0;
+    } else {
+        float lz = logf(v->zoom > 0 ? v->zoom : 0.001f);
+        float ltz = logf(v->tgt_zoom > 0 ? v->tgt_zoom : 0.001f);
+        v->zoom = expf(lz + (ltz - lz) * a);
+        v->pan_x += (v->tgt_pan_x - v->pan_x) * a;
+        v->pan_y += (v->tgt_pan_y - v->pan_y) * a;
+    }
     if (v->zoom < 0.30f) v->zoom_level = 1;
     else if (v->zoom < 1.2f) v->zoom_level = 2;
     else v->zoom_level = 3;
@@ -1722,7 +1817,7 @@ static int shot(TestCtx *tc, Viewer *v, const char *name) {
     char path[1024];
     snprintf(path, sizeof(path), "%s_%s.ppm", tc->prefix, name);
     FB fb; memset(&fb, 0, sizeof(fb));
-    fb.w = 1280; fb.h = 800;
+    fb.w = v->win_w > 0 ? v->win_w : 1280; fb.h = v->win_h > 0 ? v->win_h : 800;
     fb.px = calloc((size_t)fb.w * fb.h, sizeof(uint32_t));
     if (!fb.px) return 0;
     draw_viewer(v, &fb);
@@ -1752,9 +1847,16 @@ static int viewer_test(Viewer *v, const char *prefix) {
     InputState in; memset(&in, 0, sizeof(in));
     printf("viewer --test (prefix %s)\n", prefix);
 
+    /* Simulated resize to a small window: screenshots and framing
+       must follow win_w/win_h, not fixed 1280x800. */
+    v->win_w = 900; v->win_h = 600;
+    frame_focus(v, v->win_w, v->win_h);
+    camera_snap(v);
+    tcheck(&tc, shot(&tc, v, "00_startup"), "startup screenshot (900x600)");
+
     /* T1: startup = focus-first (hub focused, L2, framed). */
-    tcheck(&tc, shot(&tc, v, "00_startup"), "startup screenshot");
-    printf("  mode=%d zoom=%.2f focus=%d overlaps=%d\n", v->mode, v->zoom, v->focus_node, count_overlaps(v));
+    printf("  mode=%d zoom=%.2f focus=%d overlaps=%d win=%dx%d\n", v->mode, v->zoom, v->focus_node, count_overlaps(v), v->win_w, v->win_h);
+    tcheck(&tc, v->focus_node >= 0 && v->mode == 1, "startup framed at live window size");
     { refresh_visible_edges(v,1280,800); printf("  vis_edges=%d/%u\n", v->nvis_edges, v->idx.edge_count); }
     tcheck(&tc, v->focus_node >= 0, "startup focuses hub node");
     tcheck(&tc, v->mode == 1, "startup mode is L2 graph");
@@ -1829,6 +1931,7 @@ static int viewer_test(Viewer *v, const char *prefix) {
     tcheck(&tc, v->show_all_edges == 1, "e shows all edges");
     input_key(&in, v, SDLK_e, 0);
     input_key(&in, v, SDLK_f, 0);
+    camera_snap(v);
     tcheck(&tc, shot(&tc, v, "04_refit"), "refit screenshot");
 
     /* T9: filtered-out edges are not clickable (mask off MUTATE).
@@ -1892,9 +1995,10 @@ static int viewer_test(Viewer *v, const char *prefix) {
 
     /* T12: smooth zoom — wheel sets targets; tick eases current->target. */
     {
-        in.mx = 640; in.my = 400;
+        int cxp = 640, cyp = 400;
+        in.mx = cxp; in.my = cyp;
         float z0 = v->tgt_zoom;
-        input_wheel(&in, v, 1.0f);
+        input_wheel(&in, v, 1.0f, cxp, cyp);
         tcheck(&tc, v->tgt_zoom > z0, "wheel raises zoom target");
         float zc0 = v->zoom;
         for (int f = 0; f < 60; f++) camera_tick(v, 1.0f/60.0f);
@@ -1902,14 +2006,76 @@ static int viewer_test(Viewer *v, const char *prefix) {
                "camera eases to target (smooth zoom)");
         float zc1 = v->zoom;
         tcheck(&tc, zc1 > zc0, "zoom actually increased after ticking");
-        /* cursor anchor: world point under cursor stays put */
-        input_wheel(&in, v, -1.0f);
+        /* Cursor anchor: the same world point must remain under the
+           cursor after zooming in AND easing to the target — checked
+           at every intermediate frame, not just the end. (This is the
+           check the zoom-drift bug failed: pan and zoom eased
+           independently toward a target computed from stale state.) */
+        {
+            float wx0 = (in.mx - v->pan_x) / v->zoom;
+            float wy0 = (in.my - v->pan_y) / v->zoom;
+            input_wheel(&in, v, 1.0f, cxp, cyp);
+            float maxdrift = 0.0f;
+            for (int f = 0; f < 60; f++) {
+                camera_tick(v, 1.0f/60.0f);
+                int sx2, sy2; world_to_screen(v, wx0, wy0, &sx2, &sy2);
+                float drift = sqrtf((float)(sx2 - in.mx) * (sx2 - in.mx) +
+                                    (float)(sy2 - in.my) * (sy2 - in.my));
+                if (drift > maxdrift) maxdrift = drift;
+            }
+            printf("  anchor max drift during zoom+ease: %.2f px\n", maxdrift);
+            tcheck(&tc, maxdrift < 2.0f, "zoom stays anchored at cursor during easing");
+        }
+        input_wheel(&in, v, -1.0f, cxp, cyp);
         for (int f = 0; f < 60; f++) camera_tick(v, 1.0f/60.0f);
     }
     /* T13: font atlas loaded (not legacy) when a TTF exists. */
     tcheck(&tc, g_font.ready == 1, "font atlas initialized");
     printf("  font: %s adv17=%.1f\n", g_font.legacy ? "legacy-5x7" : "ttf-atlas",
            g_font.legacy ? 0.0 : g_font.advance[2]);
+
+    /* T14: empty-space click deselects; empty drag pans without deselecting. */
+    {
+        select_node(v, snode); v->mode = 1;
+        int ex = -1, ey = -1;
+        for (int yy = 700; yy > 80 && ex < 0; yy -= 17)
+            for (int xx = 60; xx < 1220; xx += 17)
+                if (hit_node(v, xx, yy) < 0 && hit_edge(v, xx, yy) < 0) { ex = xx; ey = yy; break; }
+        tcheck(&tc, ex >= 0, "found an empty point for deselect probe");
+        if (ex >= 0) {
+            input_mouse_down(&in, v, ex, ey, 1280, 800);
+            input_mouse_up(&in, v, ex, ey);
+            tcheck(&tc, v->sel_node < 0 && v->focus_node < 0 && v->sel_edge < 0 &&
+                        v->insp_edge < 0 && !v->inspector_open,
+                   "empty-space click deselects");
+            select_node(v, snode);
+            input_mouse_down(&in, v, ex, ey, 1280, 800);
+            input_mouse_motion(&in, v, ex + 50, ey + 20);
+            input_mouse_up(&in, v, ex + 50, ey + 20);
+            tcheck(&tc, v->sel_node == snode, "empty drag pans without deselecting");
+        }
+    }
+
+    /* T15: text budgets — every elide_px result fits its budget at its px. */
+    {
+        static const char *samples[] = {
+            "Builder", "arcane_long_function_name_that_goes_on_and_on",
+            "struct:ClusterRow  file:include/schema.h  400B  fields=6",
+            "R 529 [LOOP] for (uint32_t e = 0; e < idx->edge_count; e++) { [4]",
+            "", "x"
+        };
+        static const float pxs[] = { 12.0f, 13.0f, 16.0f };
+        static const int budgets[] = { 60, 120, 300, 700 };
+        int bad = 0;
+        for (unsigned si = 0; si < sizeof(samples)/sizeof(samples[0]); si++)
+            for (unsigned pi = 0; pi < 3; pi++)
+                for (unsigned bi = 0; bi < 4; bi++) {
+                    char out[1024];
+                    elide_px(out, sizeof(out), samples[si], budgets[bi], pxs[pi]);
+                    if (text_width_px(out, pxs[pi]) > budgets[bi]) bad++;
+                }
+        tcheck(&tc, bad == 0, "elide_px output fits budget at same px");
+    }
 
     /* T8: Ctrl+C packs; Backspace undoes; Esc layers. */
     in.pack_requested = 0;
@@ -1948,7 +2114,8 @@ int main(int argc, char **argv) {
     v->func_node = malloc(sizeof(int) * (v->idx.function_count ? v->idx.function_count : 1));
     v->sel_node = -1; v->sel_edge = -1; v->drag_node = -1;
     v->focus_node = -1; v->insp_edge = -1; v->mode = 1; v->zoom_level = 2;
-    v->tgt_zoom = 1.0f;
+    v->tgt_zoom = 1.0f; v->zoom = 1.0f;
+    v->win_w = 1280; v->win_h = 800;
     v->edge_filter_mask = 0xFFFFFFFFu;
     layout_graph(v);
     /* Focus-first startup: focus first struct of the largest file cluster
@@ -1979,7 +2146,7 @@ int main(int argc, char **argv) {
                 if (score > hubscore) { hubscore = score; hub = i; }
             }
             if (hub >= 0) select_node(v, hub);
-            frame_focus(v, 1280, 800);
+            frame_focus(v, v->win_w, v->win_h);
             v->mode = 1;
         }
     }
@@ -2012,7 +2179,7 @@ int main(int argc, char **argv) {
     }
     SDL_Window *win = SDL_CreateWindow("ManagerC viewer — Phase 1 (L2 graph + prompt packer)",
                                        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                                       1280, 800, SDL_WINDOW_SHOWN);
+                                       1280, 800, SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE);
     if (!win) { fprintf(stderr, "window: %s\n", SDL_GetError()); return 1; }
     SDL_Renderer *ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
     if (!ren) ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
@@ -2030,6 +2197,34 @@ int main(int argc, char **argv) {
         while (SDL_PollEvent(&ev)) {
             switch (ev.type) {
             case SDL_QUIT: running = 0; break;
+            case SDL_WINDOWEVENT:
+                if (ev.window.event == SDL_WINDOWEVENT_RESIZED) {
+                    int nw = ev.window.data1, nh = ev.window.data2;
+                    if (nw >= 480 && nh >= 360 && (nw != fb.w || nh != fb.h)) {
+                        /* Keep the world point at the OLD window center
+                           fixed at the NEW window center. Both current
+                           and target pans shift by the same delta so an
+                           in-flight ease stays coherent. */
+                        float cxw = (fb.w * 0.5f - v->tgt_pan_x) / v->tgt_zoom;
+                        float cyw = (fb.h * 0.5f - v->tgt_pan_y) / v->tgt_zoom;
+                        float ccx = (fb.w * 0.5f - v->pan_x) / v->zoom;
+                        float ccy = (fb.h * 0.5f - v->pan_y) / v->zoom;
+                        free(fb.px);
+                        fb.w = nw; fb.h = nh;
+                        fb.px = calloc((size_t)fb.w * fb.h, sizeof(uint32_t));
+                        if (!fb.px) { running = 0; break; }
+                        if (fb.tex) SDL_DestroyTexture(fb.tex);
+                        fb.tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, fb.w, fb.h);
+                        if (!fb.tex) { running = 0; break; }
+                        v->win_w = nw; v->win_h = nh;
+                        v->tgt_pan_x = nw * 0.5f - cxw * v->tgt_zoom;
+                        v->tgt_pan_y = nh * 0.5f - cyw * v->tgt_zoom;
+                        v->pan_x = nw * 0.5f - ccx * v->zoom;
+                        v->pan_y = nh * 0.5f - ccy * v->zoom;
+                        v->vis_state_hash = 0;
+                    }
+                }
+                break;
             case SDL_KEYDOWN: {
                 input_key(&in, v, ev.key.keysym.sym,
                           (SDL_GetModState() & KMOD_CTRL) != 0);
@@ -2062,9 +2257,12 @@ int main(int argc, char **argv) {
             case SDL_MOUSEMOTION:
                 input_mouse_motion(&in, v, ev.motion.x, ev.motion.y);
                 break;
-            case SDL_MOUSEWHEEL:
-                input_wheel(&in, v, ev.wheel.preciseY != 0 ? ev.wheel.preciseY : (float)ev.wheel.y);
+            case SDL_MOUSEWHEEL: {
+                int wmx, wmy; SDL_GetMouseState(&wmx, &wmy);
+                float pw = ev.wheel.preciseY != 0 ? ev.wheel.preciseY : (float)ev.wheel.y;
+                input_wheel(&in, v, pw, wmx, wmy);
                 break;
+            }
             }
         }
         if (in.quit) running = 0;
