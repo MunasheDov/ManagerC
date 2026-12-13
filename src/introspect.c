@@ -78,6 +78,27 @@ static char *read_file(const char *path) {
     return b.buf;
 }
 
+/* Cached file contents so body_visitor doesn't re-read from disk per line. */
+typedef struct { char *path; char *content; } FileCacheEntry;
+static FileCacheEntry *g_file_cache = NULL;
+static size_t g_file_cache_len = 0, g_file_cache_cap = 0;
+
+static const char *read_file_cached(const char *path) {
+    if (!path || !path[0]) return NULL;
+    for (size_t i = 0; i < g_file_cache_len; i++) {
+        if (!strcmp(g_file_cache[i].path, path)) return g_file_cache[i].content;
+    }
+    char *content = read_file(path);
+    if (g_file_cache_len >= g_file_cache_cap) {
+        g_file_cache_cap = g_file_cache_cap ? g_file_cache_cap * 2 : 32;
+        g_file_cache = xrealloc(g_file_cache, g_file_cache_cap * sizeof(FileCacheEntry));
+    }
+    g_file_cache[g_file_cache_len].path = xstrdup(path);
+    g_file_cache[g_file_cache_len].content = content;
+    g_file_cache_len++;
+    return content;
+}
+
 /* Canonical absolute path (realpath, falling back to cwd-join). */
 static char *canon_path(const char *path, const char *base_dir) {
     char *rp = realpath(path, NULL);
@@ -218,8 +239,9 @@ static CXCursor canon_of(CXCursor c) { return clang_getCanonicalCursor(c); }
 static uint32_t find_func_at2(Builder *b, const char *name, uint32_t file_idx, uint32_t line, CXCursor cur) {
     /* Same-entity pass: header decl <-> .c definition (non-static),
        matched by USR string (cursors dangle after TU disposal; USRs
-       are stable owned copies). */
-    if (!cursor_is_static(cur)) {
+       are stable owned copies). Never merge distinct `main()` entry points
+       across different translation units. */
+    if (!cursor_is_static(cur) && strcmp(name, "main") != 0) {
         CXString us = clang_getCursorUSR(clang_getCanonicalCursor(cur));
         const char *uss = clang_getCString(us);
         char usbuf[1024];
@@ -554,8 +576,7 @@ static enum CXChildVisitResult body_visitor(CXCursor cur, CXCursor parent, void 
         ws->branch_depth++;
     ctx->loop_depth = ws->loop_depth; ctx->branch_depth = ws->branch_depth;
     LocInfo li; loc_of(cur, &li);
-    /* Fetch line text lazily when the line changes (cheap cache: the
-       file is re-read per statement line; fine at this scale). */
+    /* Fetch line text lazily when the line changes (cached per file path). */
     if (li.line && li.line != ctx->cur_line_no) {
         /* Find the spelling file for this line. */
         CXSourceLocation loc = clang_getCursorLocation(cur);
@@ -564,7 +585,7 @@ static enum CXChildVisitResult body_visitor(CXCursor cur, CXCursor parent, void 
         const char *path = "";
         CXString fs;
         if (f) { fs = clang_getFileName(f); path = clang_getCString(fs); }
-        char *content = f ? read_file(path) : NULL;
+        const char *content = f ? read_file_cached(path) : NULL;
         ctx->cur_line_text[0] = '\0';
         if (content) {
             const char *p = content;
@@ -582,7 +603,6 @@ static enum CXChildVisitResult body_visitor(CXCursor cur, CXCursor parent, void 
                 while (*s == ' ' || *s == '\t') s++;
                 if (s != ctx->cur_line_text) memmove(ctx->cur_line_text, s, strlen(s) + 1);
             }
-            free(content);
         }
         if (f) clang_disposeString(fs);
         ctx->cur_line_no = li.line;
@@ -680,12 +700,7 @@ static enum CXChildVisitResult body_visitor(CXCursor cur, CXCursor parent, void 
             if (toks) clang_disposeTokens(clang_Cursor_getTranslationUnit(cur), toks, nt);
         }
         if (is_assign) {
-            /* Collect direct children in order via a tiny collector. */
             CXCursor kids[16]; unsigned nkids = 0;
-            /* Inline collector: use a nested visitor through a struct. */
-            typedef struct { CXCursor *kids; unsigned *n; unsigned cap; CXCursor parent; } CollectCtx;
-            /* (Defined at file scope below as collect_children.) */
-            extern void mc_collect_children(CXCursor c, CXCursor *out, unsigned *n, unsigned cap);
             mc_collect_children(cur, kids, &nkids, 16);
             for (unsigned ci = 0; ci < nkids; ci++) {
                 WalkState sub = *ws;
@@ -989,12 +1004,13 @@ static uint32_t register_struct(AstCtx *ac, CXCursor cur) {
         sr->line = li.line; sr->col = li.col;
         sr->is_public = is_header_path(li.file) ? 1 : 0;
         (void)0;
-        /* Size/align from CXType. */
+        /* Size/align from CXType (negative values are CXTypeLayoutError_* codes). */
         CXType t = clang_getCursorType(cur);
-        sr->size_bytes = (uint32_t)clang_Type_getSizeOf(t);
-        sr->align_bytes = (uint32_t)clang_Type_getAlignOf(t);
-        if (sr->size_bytes == (uint32_t)-1) { sr->size_bytes = 0; sr->is_opaque = 1; }
-        if (sr->align_bytes == (uint32_t)-1) sr->align_bytes = 0;
+        long long sz_ll = clang_Type_getSizeOf(t);
+        long long al_ll = clang_Type_getAlignOf(t);
+        if (sz_ll < 0) { sr->size_bytes = 0; sr->is_opaque = 1; }
+        else sr->size_bytes = (uint32_t)sz_ll;
+        sr->align_bytes = (al_ll < 0) ? 0 : (uint32_t)al_ll;
         sr->field_start = b->nfields;
         sr->field_count = 0;
     }
@@ -1269,9 +1285,12 @@ static enum CXChildVisitResult decl_visitor(CXCursor cur, CXCursor parent, void 
         if (sys) return CXChildVisit_Recurse;
         uint32_t si = register_struct(ac, cur);
         if (si == INDEX_INVALID_IDX) return CXChildVisit_Recurse;
-        /* Register fields. */
-        FieldCtx fc = { ac, si };
-        clang_visitChildren(cur, field_visitor, &fc);
+        /* Register fields once (prevents exponential duplication across TUs). */
+        if (b->structs[si].field_count == 0) {
+            b->structs[si].field_start = b->nfields;
+            FieldCtx fc = { ac, si };
+            clang_visitChildren(cur, field_visitor, &fc);
+        }
         return CXChildVisit_Recurse;
     }
     case CXCursor_TypedefDecl: {
@@ -1287,7 +1306,8 @@ static enum CXChildVisitResult decl_visitor(CXCursor cur, CXCursor parent, void 
             free(tli.file);
             if (!sys) {
                 uint32_t si = register_struct(ac, underlying);
-                if (si != INDEX_INVALID_IDX) {
+                if (si != INDEX_INVALID_IDX && b->structs[si].field_count == 0) {
+                    b->structs[si].field_start = b->nfields;
                     FieldCtx fc = { ac, si };
                     clang_visitChildren(underlying, field_visitor, &fc);
                 }
@@ -1819,6 +1839,7 @@ int main(int argc, char **argv) {
     double cluster_gamma = 0; /* 0 = auto (sweep below) */
     int do_cluster = 1;
     char **file_list = NULL; uint32_t nfiles_list = 0;
+    const char *extra_inc[64]; uint32_t nextra_inc = 0;
 
     const char *pos[16]; int npos = 0;
     for (int i = 1; i < argc; i++) {
@@ -1840,6 +1861,8 @@ int main(int argc, char **argv) {
             cluster_gamma = atof(argv[++i]);
         } else if (!strcmp(argv[i], "--no-cluster")) {
             do_cluster = 0;
+        } else if (argv[i][0] == '-' && argv[i][1] == 'I') {
+            if (nextra_inc < 64) extra_inc[nextra_inc++] = argv[i];
         } else if (argv[i][0] == '-' && argv[i][1]) {
             fprintf(stderr, "introspect: unknown option %s\n", argv[i]);
             usage(argv[0]);
@@ -1861,12 +1884,18 @@ int main(int argc, char **argv) {
         list_entries = xmalloc(nfiles_list * sizeof(TUEntry));
         memset(list_entries, 0, nfiles_list * sizeof(TUEntry));
         for (uint32_t i = 0; i < nfiles_list; i++) {
+            int is_cpp = has_suffix(file_list[i], ".cpp") || has_suffix(file_list[i], ".cc") || has_suffix(file_list[i], ".cxx");
+            uint32_t extra_cpp = is_cpp ? 1u : 0u;
             list_entries[i].file = xstrdup(file_list[i]);
             list_entries[i].directory = xstrdup(".");
-            list_entries[i].args = xmalloc(2 * sizeof(char *));
-            list_entries[i].args[0] = xstrdup("cc");
-            list_entries[i].args[1] = xstrdup(file_list[i]);
-            list_entries[i].nargs = 2;
+            list_entries[i].args = xmalloc((2 + nextra_inc + extra_cpp) * sizeof(char *));
+            uint32_t a = 0;
+            list_entries[i].args[a++] = xstrdup(is_cpp ? "c++" : "cc");
+            if (is_cpp) list_entries[i].args[a++] = xstrdup("-std=c++17");
+            for (uint32_t k = 0; k < nextra_inc; k++)
+                list_entries[i].args[a++] = xstrdup(extra_inc[k]);
+            list_entries[i].args[a++] = xstrdup(file_list[i]);
+            list_entries[i].nargs = a;
         }
         entries = list_entries; nentries = nfiles_list;
     } else {

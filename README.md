@@ -1,57 +1,88 @@
 # ManagerC — C Codebase Introspection & Spatial Prompting
 
-Native, zero-token codebase X-ray per
-[docs/c_codebase_introspection_spatial_prompting_design_doc.md](docs/c_codebase_introspection_spatial_prompting_design_doc.md):
-libclang-based `introspect` writes `codebase_index.marshal`; a lean
-SDL2 `viewer` renders the struct-centric graph and packs click
-annotations into a clipboard-ready Markdown prompt. All interchange is
-Eskil Steenberg's Marshall binary (vendored, see
-[third_party/VENDORED.md](third_party/VENDORED.md)).
+Native, zero-token C/C++ codebase X-ray and spatial prompt compiler based on
+[docs/c_codebase_introspection_spatial_prompting_design_doc.md](docs/c_codebase_introspection_spatial_prompting_design_doc.md).
+`introspect` parses C/C++ translation units with `libclang` into a compact binary
+`codebase_index.marshal` (Eskil Steenberg's Marshall format — see
+[third_party/VENDORED.md](third_party/VENDORED.md)); `viewer` renders an interactive,
+GPU-accelerated spatial canvas with Dear ImGui + SDL2/OpenGL3 and packs spatial
+annotations into token-lean Markdown prompts.
 
 ## Build
 
-    make            # bin/introspect, bin/viewer, bin/mc_dump
-    make test       # introspect samples/packet_demo + dump checks
+```sh
+make            # bin/introspect, bin/viewer, bin/mc_dump, bin/diff_contracts
+make test       # introspect samples/packet_demo + mc_dump + viewer headless check
+```
 
-Needs: clang + libclang 14 runtime (`/usr/lib/llvm-14/lib/libclang.so.1`;
-headers are vendored in `third_party/clang-c/`), SDL2 (`pkg-config sdl2`).
+Needs: `clang`/`gcc`/`g++`, `libclang` runtime (`/usr/lib/llvm-14/lib/libclang.so.1`;
+headers are vendored in `third_party/clang-c/`), SDL2 (`pkg-config sdl2`), and OpenGL (`-lGL`).
+Dear ImGui (`v1.91.8`), Marshall, and `stb` headers are vendored in `third_party/`.
 
 ## Use
 
-    # From a build dir with compile_commands.json:
-    ./bin/introspect <path/to/compile_commands.json> codebase_index.marshal
-    # Or ad-hoc files:
-    ./bin/introspect --files a.c b.c --out codebase_index.marshal [--src-root DIR] [--cluster-resolution G] [--no-cluster]
+```sh
+# Open a project directory directly (auto-indexes via compile_commands.json or recursive C/C++ scan):
+./bin/viewer /path/to/c_project
 
-    ./bin/mc_dump codebase_index.marshal [--fn NAME]
-    ./bin/viewer codebase_index.marshal   # click inspect, N annotate, Ctrl+C pack
+# Open an existing .marshal index (or launch with no args to open the project picker):
+./bin/viewer codebase_index.marshal [--diff contracts.diff] [--script test.script]
 
-## Phase 1 status
+# Index manually from compile_commands.json or explicit source files:
+./bin/introspect <path/to/compile_commands.json> codebase_index.marshal [--src-root DIR]
+./bin/introspect --files a.c b.c --out codebase_index.marshal [--src-root DIR] [-I...]
 
-Done: vendored Marshall + libclang headers; `introspect` (structs/fields
-with offsets+sizes, functions decl/def merged by USR, CALL/READ/MUTATE/
-INDIRECT/CALLBACK edges from body walks, port-row source lines with
-`?`/`↻` context, assert rows); `viewer` (deterministic struct-centric
-layout, L1/L2/L3 zoom labels, click/drag/pan/zoom, annotate + Pack &
-Copy via `core_pack_prompt`); `mc_dump` headless audit tool;
-`samples/packet_demo` fixture with `make test` checks.
+# Inspect an index or diff two snapshots from the CLI:
+./bin/mc_dump codebase_index.marshal [--fn NAME]
+./bin/diff_contracts old.marshal new.marshal [--out diff.txt]
+```
 
-Not yet (Phase 2/3 per design doc): `diff_contracts` + 4-event diff
-overlay, Louvain subsystems + thread/process boundary colouring,
-`pins.marshal` UI pinning (forbidden edges, Sync/Channel boundaries,
-orphaned-pin rebind), compound-assign READ+MUTATE refinement, OUT-edge
-out-param analysis, Personalized PageRank context ranking (1-hop
-neighbours ship), multi-config platform merging.
+## Viewer Features
 
-### Known Phase-1 limits
+- **Unified Continuous World-Space Zoom:** One continuous coordinate space from macro
+  overview (`<30%`, clean file/struct summary cards) to mid-level structure cards (`30%–55%`)
+  to full detail (`>=55%`), anchored smoothly under the mouse cursor.
+- **Two Composable Views (`1` / `2`):**
+  - **File / TU View:** Files grouped with `#include` headers, multi-column structs on a
+    top shelf, and functions masonry-packed below by LOC.
+  - **Struct Primacy View:** Structs as primary containers with their mutating/reading
+    functions clustered directly underneath, plus per-file standalone utility buckets.
+- **Full-Field Struct Memory Cards:** Structs sized by byte size (auto-formatted `B`/`KB`)
+  with a top memory-layout ribbon and automatic 1/2/3-column field tables displaying every
+  field offset, size, and alignment padding hole at LOD 2 with zero truncation.
+- **Inline Real C Source & Inspector:** Zooming into a function card reveals its real C
+  body inline; clicking any node opens its live C source, callers/callees, struct readers/mutators,
+  and field table in the Inspector panel.
+- **Build Target Filtering:** Automatically parses the project's `Makefile` (falling back
+  to `main()` call-graph reachability) to populate a **Target** dropdown that dims or hides
+  files, structs, and functions excluded from the selected build target.
+- **Signal Highlighting & Noise Controls:** Entry points (green), I/O gateways (amber),
+  single-use static helper structs (muted slate-violet), unused `static` functions & unused
+  structs (dimmed), multi-thread mutation hazard detection, `Hide unused` / `Hide static` /
+  `All Edges` toggles, and calm unselected default canvas.
+- **Prospero-Style Open Dialog & Recent Projects (`Ctrl+O`):** Keyboard-first modal path
+  picker with live directory completion, ranked case-insensitive substring matching,
+  character-level highlight, `Tab`/`Up`/`Down`/`Enter`/`Esc` navigation, and a persistent
+  Recent Projects list saved to `~/.config/managerc/recent.txt` (also accessible from the
+  toolbar **Recent** menu).
+- **Spatial Prompt Compiler (`Pack & Copy` / `Ctrl+C`):** Annotate structs, fields, or
+  functions, compute shortest paths (`Shift+Click`), rank related context via Personalized
+  PageRank, and copy crisp deduplicated Markdown + C slices directly via SDL clipboard.
+- **Sticky Pins & Contract Diff Overlay:** Save/load node positions and pins in
+  `pins.marshal` (with orphaned-pin detection), and overlay structural diffs from
+  `diff_contracts` (`--diff`).
+- **Scripted Visual Verification (`--script`):** Play line-separated camera/UI/target/dialog
+  commands, dump structured state (`dump_state`), and export OpenGL PNG screenshots.
 
-- Marshal TEXT buffers cap at 256 bytes in this build: paths, signatures
-  and evidence lines truncate at 256 (C-side twins keep room for more).
-- `assert(x)` shows as a CALL edge to `assert`; port rows mark it ASSERT.
-- System headers (`/usr/include`, clang's own) are excluded from the index.
-- Function-pointer *calls* (`panel->draw(...)`) record a CALLBACK edge to
-  the field; target resolution needs points-to analysis (Phase 2).
-- Louvain runs on the file graph (CALL=1 READ=1 MUTATE=3 INIT/DESTROY=2);
-  gamma auto-sweeps 1..3 for 2..8 communities (override with
-  `--cluster-resolution G`, disable with `--no-cluster`).
-- Index v1 files load unchanged (viewer falls back to per-file wells).
+## Architecture
+
+- `include/schema.h`, `include/core.h`, `src/core.c`: Marshall binary schema (`Index v2`),
+  loader/writer, Personalized PageRank, and `core_pack_prompt()` Markdown compiler.
+- `src/introspect.c`: `libclang` AST indexer (structs, field offsets/sizes/padding,
+  USR-merged functions, CALL/READ/MUTATE/INIT/DESTROY/INDIRECT/CALLBACK edges, source
+  rows, and Louvain file clustering).
+- `src/viewer/`: Modular C++17 Dear ImGui + SDL2/OpenGL3 viewer (`main.cpp`,
+  `viewer_state.h`, `graph_layout.cpp`, `canvas.cpp`, `panels.cpp`, `targets.cpp`,
+  `pins.cpp`, `file_dialog.cpp`).
+- `src/mc_dump.c`, `src/diff_contracts.c`: Headless CLI index inspector and 4-event
+  architectural contract differ.

@@ -11,10 +11,14 @@
 #               with LIBCLANG_INC=/path/to/clang-c if you install libclang-dev)
 
 CC      ?= clang
+CXX     ?= clang++
 CFLAGS  ?= -O0 -g -Wall -Wextra -Wno-unused-parameter
+CXXFLAGS ?= -O2 -g -std=c++17 -Wall -Wextra -Wno-unused-parameter
 INC     := -Iinclude -Ithird_party/marshal -Ithird_party -Ithird_party/stb
+IMGUI_INC := -Ithird_party/imgui -Ithird_party/imgui/backends
 SDL_CFLAGS := $(shell pkg-config --cflags sdl2 2>/dev/null)
 SDL_LIBS   := $(shell pkg-config --libs sdl2 2>/dev/null || echo -lSDL2)
+GL_LIBS    := $(shell pkg-config --libs gl 2>/dev/null || echo -lGL)
 # Link the system libclang runtime directly (only libclang.so.1 is
 # installed here, no -dev symlink). LIBCLANG_PATH overridable.
 LIBCLANG_PATH ?= /usr/lib/llvm-14/lib
@@ -42,8 +46,18 @@ CORE_OBJ := $(BUILD)/core.o
 MARS_OBJ := $(patsubst third_party/marshal/%.c,$(BUILD)/marshal/%.o,$(MARSHAL_SRCS))
 LIBMARS := $(BUILD)/libmarshal.a
 
+IMGUI_SRCS := third_party/imgui/imgui.cpp \
+              third_party/imgui/imgui_draw.cpp \
+              third_party/imgui/imgui_tables.cpp \
+              third_party/imgui/imgui_widgets.cpp \
+              third_party/imgui/backends/imgui_impl_sdl2.cpp \
+              third_party/imgui/backends/imgui_impl_opengl3.cpp
+IMGUI_OBJ  := $(patsubst third_party/imgui/%.cpp,$(BUILD)/imgui/%.o,$(IMGUI_SRCS))
+VIEWER_SRCS := src/viewer/main.cpp src/viewer/graph_layout.cpp src/viewer/canvas.cpp src/viewer/panels.cpp src/viewer/pins.cpp src/viewer/targets.cpp src/viewer/file_dialog.cpp
+VIEWER_OBJ  := $(patsubst src/viewer/%.cpp,$(BUILD)/viewer/%.o,$(VIEWER_SRCS))
+
 .PHONY: all clean test distclean
-all: $(BIN)/introspect $(BIN)/viewer $(BIN)/mc_dump
+all: $(BIN)/introspect $(BIN)/viewer $(BIN)/mc_dump $(BIN)/diff_contracts
 
 $(BUILD)/marshal/%.o: third_party/marshal/%.c
 	@mkdir -p $(BUILD)/marshal
@@ -61,19 +75,32 @@ $(BIN)/introspect: src/introspect.c $(CORE_OBJ) $(LIBMARS)
 	@mkdir -p $(BIN)
 	$(CC) $(CFLAGS) $(INC) $(LIBCLANG_INC) -o $@ src/introspect.c $(CORE_OBJ) $(LIBMARS) $(LIBCLANG) -lm -lpthread -ldl
 
-$(BIN)/viewer: src/viewer.c src/font5x7.inc third_party/stb/stb_truetype.h $(CORE_OBJ) $(LIBMARS)
+$(BUILD)/imgui/%.o: third_party/imgui/%.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -w $(IMGUI_INC) $(SDL_CFLAGS) -c $< -o $@
+
+$(BUILD)/viewer/%.o: src/viewer/%.cpp src/viewer/viewer_state.h include/core.h include/schema.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(INC) $(IMGUI_INC) $(SDL_CFLAGS) -c $< -o $@
+
+$(BIN)/viewer: $(VIEWER_OBJ) $(IMGUI_OBJ) $(CORE_OBJ) $(LIBMARS)
 	@mkdir -p $(BIN)
-	$(CC) $(CFLAGS) $(INC) $(SDL_CFLAGS) -o $@ src/viewer.c $(CORE_OBJ) $(LIBMARS) $(SDL_LIBS) -lm -lpthread -ldl
+	$(CXX) $(CXXFLAGS) -o $@ $(VIEWER_OBJ) $(IMGUI_OBJ) $(CORE_OBJ) $(LIBMARS) $(SDL_LIBS) $(GL_LIBS) -lm -lpthread -ldl
 
 $(BIN)/mc_dump: src/mc_dump.c $(CORE_OBJ) $(LIBMARS)
 	@mkdir -p $(BIN)
 	$(CC) $(CFLAGS) $(INC) -o $@ src/mc_dump.c $(CORE_OBJ) $(LIBMARS) -lm -lpthread -ldl
 
+$(BIN)/diff_contracts: src/diff_contracts.c $(CORE_OBJ) $(LIBMARS)
+	@mkdir -p $(BIN)
+	$(CC) $(CFLAGS) $(INC) -o $@ src/diff_contracts.c $(CORE_OBJ) $(LIBMARS) -lm -lpthread -ldl
+
 test: all
-	./bin/introspect --files samples/packet_demo/sim.c samples/packet_demo/ui.c --out /tmp/prospero-1000/20261212-195435-6da7/packet_demo.marshal
-	./bin/mc_dump /tmp/prospero-1000/20261212-195435-6da7/packet_demo.marshal --fn sim_step
-	./bin/mc_dump /tmp/prospero-1000/20261212-195435-6da7/packet_demo.marshal --fn ui_render
-	SDL_VIDEODRIVER=dummy ./bin/viewer /tmp/prospero-1000/20261212-195435-6da7/packet_demo.marshal --test /tmp/prospero-1000/20261212-195435-6da7/viewertest
+	@mkdir -p $(BUILD)/test
+	./bin/introspect --files samples/packet_demo/sim.c samples/packet_demo/ui.c --out $(BUILD)/test/packet_demo.marshal
+	./bin/mc_dump $(BUILD)/test/packet_demo.marshal --fn sim_step
+	./bin/mc_dump $(BUILD)/test/packet_demo.marshal --fn ui_render
+	./bin/viewer $(BUILD)/test/packet_demo.marshal --headless-check
 
 clean:
 	rm -rf $(BUILD) $(BIN)

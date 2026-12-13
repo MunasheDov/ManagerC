@@ -1,8 +1,13 @@
 #ifndef MANAGERC_CORE_H
 #define MANAGERC_CORE_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include "schema.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 /*
  * In-memory, Marshall-free view of a codebase_index.marshal file.
@@ -74,5 +79,9 @@ long core_estimate_tokens(const char *text);
 
 /* Copy `text` to the system clipboard. Returns 1 on success. */
 int core_clipboard_copy(const char *text);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* MANAGERC_CORE_H */
