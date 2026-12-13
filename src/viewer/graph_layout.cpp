@@ -172,18 +172,40 @@ static uint32_t find_param_struct(const CodebaseIndex &idx, const FuncRow &fr) {
     return INDEX_INVALID_IDX;
 }
 
+static bool struct_layout_is_valid(const CodebaseIndex &idx, const StructRow &sr) {
+    if (sr.is_opaque || sr.size_bytes == 0 || sr.field_count == 0) return false;
+    for (uint32_t k = 0; k < sr.field_count; k++) {
+        uint32_t fi = sr.field_start + k;
+        if (fi >= idx.field_count) break;
+        const FieldRow &fr = idx.fields[fi];
+        if (fr.offset == INDEX_INVALID_IDX || fr.offset > sr.size_bytes) return false;
+    }
+    return true;
+}
+
+static uint32_t field_byte_end(const StructRow &sr, const FieldRow &fr) {
+    uint32_t sz = fr.is_bitfield ? ((fr.bitfield_width + 7u) / 8u) : fr.size_bytes;
+    if (fr.is_bitfield && sz == 0 && fr.bitfield_width > 0) sz = 1u;
+    uint32_t end = fr.offset + sz;
+    return (end > sr.size_bytes) ? sr.size_bytes : end;
+}
+
 static uint32_t count_struct_display_rows(const CodebaseIndex &idx, uint32_t si) {
     const StructRow &sr = idx.structs[si];
+    bool valid = struct_layout_is_valid(idx, sr);
     uint32_t rows = 0, cur = 0;
     for (uint32_t k = 0; k < sr.field_count; k++) {
         uint32_t fi = sr.field_start + k;
         if (fi >= idx.field_count) break;
         const FieldRow &fr = idx.fields[fi];
-        if (fr.offset > cur) rows++; /* internal padding row */
-        rows++;                      /* field row */
-        if (fr.offset + fr.size_bytes > cur) cur = fr.offset + fr.size_bytes;
+        if (valid && fr.offset > cur) rows++; /* internal padding row */
+        rows++;                               /* field row */
+        if (valid) {
+            uint32_t fend = field_byte_end(sr, fr);
+            if (fend > cur) cur = fend;
+        }
     }
-    if (sr.size_bytes > cur && sr.field_count > 0) rows++; /* tail padding row */
+    if (valid && sr.size_bytes > cur) rows++; /* tail padding row */
     return rows;
 }
 

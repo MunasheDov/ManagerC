@@ -1020,54 +1020,38 @@ static uint32_t register_struct(AstCtx *ac, CXCursor cur) {
 }
 
 /* Field registration visitor data. */
-typedef struct { AstCtx *ac; uint32_t struct_idx; } FieldCtx;
+typedef struct { AstCtx *ac; uint32_t struct_idx; CXType outer_type; } FieldCtx;
 static enum CXChildVisitResult field_visitor(CXCursor cur, CXCursor parent, void *data) {
     (void)parent;
     FieldCtx *fc = (FieldCtx *)data;
     AstCtx *ac = fc->ac; Builder *b = ac->b;
-    if (clang_getCursorKind(cur) != CXCursor_FieldDecl &&
-        clang_getCursorKind(cur) != CXCursor_UnionDecl &&
-        clang_getCursorKind(cur) != CXCursor_StructDecl)
-        return CXChildVisit_Recurse;
-    if (clang_getCursorKind(cur) == CXCursor_StructDecl ||
-        clang_getCursorKind(cur) == CXCursor_UnionDecl) {
-        /* Nested anonymous struct/union: register as its own struct and
-           flatten its fields into the parent (they share storage). */
-        LocInfo nli; loc_of(cur, &nli);
-        if (is_system_path(nli.file)) { free(nli.file); return CXChildVisit_Recurse; }
-        free(nli.file);
-        uint32_t nested = register_struct(ac, cur);
-        if (nested == INDEX_INVALID_IDX) return CXChildVisit_Recurse;
-        StructRow *sr = &b->structs[fc->struct_idx];
-        StructRow *nr = &b->structs[nested];
-        for (uint32_t k = 0; k < nr->field_count; k++) {
-            /* Copy field rows (they keep their own Struct.field sid;
-               for flattened access we also add parent-sid aliases below). */
-            uint32_t src = nr->field_start + k;
-            if (src >= b->nfields) break;
-            FieldRow copy = b->fields[src];
-            uint32_t nf = b_add_field(b);
-            b->fields[nf] = copy;
-            snprintf(b->fields[nf].sid, sizeof(b->fields[nf].sid),
-                     "field:%s.%s", sr->name, copy.name);
-            sr->field_count++;
+    enum CXCursorKind ck = clang_getCursorKind(cur);
+    if (ck == CXCursor_StructDecl || ck == CXCursor_UnionDecl) {
+        /* Only flatten true anonymous struct/union members (C11/C++ anonymous records
+           with no field name). Named nested type declarations (e.g. `struct Inner { ... };`)
+           and unnamed records used as the type of a named field (e.g. `union { ... } u;`)
+           must NOT be flattened into the outer struct's field list. */
+        if (clang_Cursor_isAnonymousRecordDecl(cur)) {
+            return CXChildVisit_Recurse;
         }
-        (void)sr;
-        return CXChildVisit_Recurse;
+        return CXChildVisit_Continue;
     }
+    if (ck != CXCursor_FieldDecl)
+        return CXChildVisit_Continue;
+
     /* FieldDecl */
     {
         CXString fname = clang_getCursorSpelling(cur);
         const char *fname_s = clang_getCString(fname);
         char fb[128]; copy_trunc(fb, sizeof(fb), fname_s ? fname_s : "");
         clang_disposeString(fname);
-        if (!fb[0]) return CXChildVisit_Recurse;
+        if (!fb[0]) return CXChildVisit_Continue;
         StructRow *sr = &b->structs[fc->struct_idx];
         /* Skip duplicates (same name already in this struct). */
         for (uint32_t k = 0; k < sr->field_count; k++) {
             uint32_t fi = sr->field_start + k;
             if (fi < b->nfields && !strcmp(b->fields[fi].name, fb))
-                return CXChildVisit_Recurse;
+                return CXChildVisit_Continue;
         }
         uint32_t fi = b_add_field(b);
         FieldRow *fr = &b->fields[fi];
@@ -1081,14 +1065,23 @@ static enum CXChildVisitResult field_visitor(CXCursor cur, CXCursor parent, void
         clang_disposeString(fts);
         long long fsize = clang_Type_getSizeOf(ft);
         fr->size_bytes = (fsize < 0) ? 0 : (uint32_t)fsize;
-        fr->offset = (uint32_t)clang_Cursor_getOffsetOfField(cur) / 8;
-        fr->is_bitfield = 0; fr->bitfield_width = 0;
-        /* Bitfield width: children AST for FieldDecl has no width node in
-           libclang C API pre-... use type size vs decl? clang_getFieldType is
-           same. Bitfields: detect via extent text containing ':'. */
+        /* Use outer_type offset first so fields flattened from anonymous structs/unions
+           get their true offset relative to the outer struct (not 0). Guard negative
+           CXTypeLayoutError_* codes so they never wrap to uint32_t (536870911). */
+        long long bit_off = clang_Type_getOffsetOf(fc->outer_type, fb);
+        if (bit_off < 0) bit_off = clang_Cursor_getOffsetOfField(cur);
+        fr->offset = (bit_off < 0) ? INDEX_INVALID_IDX : (uint32_t)(bit_off / 8);
+        if (clang_Cursor_isBitField(cur)) {
+            int bw = clang_getFieldDeclBitWidth(cur);
+            fr->is_bitfield = 1;
+            fr->bitfield_width = (bw > 0) ? (uint32_t)bw : 0;
+        } else {
+            fr->is_bitfield = 0;
+            fr->bitfield_width = 0;
+        }
         sr->field_count++;
     }
-    return CXChildVisit_Recurse;
+    return CXChildVisit_Continue;
 }
 
 /* Declaration visitor: registers structs/functions, walks definitions. */
@@ -1288,7 +1281,7 @@ static enum CXChildVisitResult decl_visitor(CXCursor cur, CXCursor parent, void 
         /* Register fields once (prevents exponential duplication across TUs). */
         if (b->structs[si].field_count == 0) {
             b->structs[si].field_start = b->nfields;
-            FieldCtx fc = { ac, si };
+            FieldCtx fc = { ac, si, clang_getCursorType(cur) };
             clang_visitChildren(cur, field_visitor, &fc);
         }
         return CXChildVisit_Recurse;
@@ -1308,7 +1301,7 @@ static enum CXChildVisitResult decl_visitor(CXCursor cur, CXCursor parent, void 
                 uint32_t si = register_struct(ac, underlying);
                 if (si != INDEX_INVALID_IDX && b->structs[si].field_count == 0) {
                     b->structs[si].field_start = b->nfields;
-                    FieldCtx fc = { ac, si };
+                    FieldCtx fc = { ac, si, clang_getCursorType(underlying) };
                     clang_visitChildren(underlying, field_visitor, &fc);
                 }
             }
@@ -1881,17 +1874,46 @@ int main(int argc, char **argv) {
     TUEntry *entries = NULL; uint32_t nentries = 0;
     TUEntry *list_entries = NULL;
     if (file_list) {
+        /* Discover system C++ stdlib include dirs once for .cpp/.cc files */
+        char cpp_inc1[256] = {0}, cpp_inc2[256] = {0};
+        for (int ver = 15; ver >= 8; ver--) {
+            char cand1[256], cand2[256];
+            snprintf(cand1, sizeof(cand1), "/usr/include/c++/%d", ver);
+            struct stat st1;
+            if (stat(cand1, &st1) == 0 && S_ISDIR(st1.st_mode)) {
+                copy_trunc(cpp_inc1, sizeof(cpp_inc1), cand1);
+                snprintf(cand2, sizeof(cand2), "/usr/include/x86_64-linux-gnu/c++/%d", ver);
+                if (stat(cand2, &st1) == 0 && S_ISDIR(st1.st_mode))
+                    copy_trunc(cpp_inc2, sizeof(cpp_inc2), cand2);
+                else {
+                    snprintf(cand2, sizeof(cand2), "/usr/include/aarch64-linux-gnu/c++/%d", ver);
+                    if (stat(cand2, &st1) == 0 && S_ISDIR(st1.st_mode))
+                        copy_trunc(cpp_inc2, sizeof(cpp_inc2), cand2);
+                }
+                break;
+            }
+        }
         list_entries = xmalloc(nfiles_list * sizeof(TUEntry));
         memset(list_entries, 0, nfiles_list * sizeof(TUEntry));
         for (uint32_t i = 0; i < nfiles_list; i++) {
             int is_cpp = has_suffix(file_list[i], ".cpp") || has_suffix(file_list[i], ".cc") || has_suffix(file_list[i], ".cxx");
-            uint32_t extra_cpp = is_cpp ? 1u : 0u;
+            uint32_t extra_cpp = is_cpp ? (1u + (cpp_inc1[0] ? 2u : 0u) + (cpp_inc2[0] ? 2u : 0u)) : 0u;
             list_entries[i].file = xstrdup(file_list[i]);
             list_entries[i].directory = xstrdup(".");
             list_entries[i].args = xmalloc((2 + nextra_inc + extra_cpp) * sizeof(char *));
             uint32_t a = 0;
             list_entries[i].args[a++] = xstrdup(is_cpp ? "c++" : "cc");
-            if (is_cpp) list_entries[i].args[a++] = xstrdup("-std=c++17");
+            if (is_cpp) {
+                list_entries[i].args[a++] = xstrdup("-std=c++17");
+                if (cpp_inc1[0]) {
+                    list_entries[i].args[a++] = xstrdup("-isystem");
+                    list_entries[i].args[a++] = xstrdup(cpp_inc1);
+                }
+                if (cpp_inc2[0]) {
+                    list_entries[i].args[a++] = xstrdup("-isystem");
+                    list_entries[i].args[a++] = xstrdup(cpp_inc2);
+                }
+            }
             for (uint32_t k = 0; k < nextra_inc; k++)
                 list_entries[i].args[a++] = xstrdup(extra_inc[k]);
             list_entries[i].args[a++] = xstrdup(file_list[i]);

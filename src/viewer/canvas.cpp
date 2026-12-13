@@ -527,8 +527,22 @@ void viewer_draw_canvas(ViewerState &st) {
                 float bottom_lim = p1.y - 6.0f;
                 float strip_w = bw - 14.0f;
 
+                bool valid_layout = (!sr.is_opaque && sr.size_bytes > 0 && sr.field_count > 0);
+                for (uint32_t k = 0; valid_layout && k < sr.field_count; k++) {
+                    uint32_t fi = sr.field_start + k;
+                    if (fi >= st.idx.field_count) break;
+                    if (st.idx.fields[fi].offset == INDEX_INVALID_IDX || st.idx.fields[fi].offset > sr.size_bytes)
+                        valid_layout = false;
+                }
+                auto field_end = [&](const FieldRow &fr) -> uint32_t {
+                    uint32_t sz = fr.is_bitfield ? ((fr.bitfield_width + 7u) / 8u) : fr.size_bytes;
+                    if (fr.is_bitfield && sz == 0 && fr.bitfield_width > 0) sz = 1u;
+                    uint32_t e = fr.offset + sz;
+                    return (e > sr.size_bytes) ? sr.size_bytes : e;
+                };
+
                 /* Proportional memory-layout strip (blue = fields, amber = padding) */
-                if (sr.size_bytes > 0 && fy + 10.0f < bottom_lim) {
+                if (valid_layout && fy + 10.0f < bottom_lim) {
                     float sx = p0.x + 7.0f;
                     dl->AddRectFilled(ImVec2(sx, fy), ImVec2(sx + strip_w, fy + 8.0f), IM_COL32(24, 30, 42, alpha), 2.0f);
                     uint32_t cur = 0;
@@ -542,11 +556,12 @@ void viewer_draw_canvas(ViewerState &st) {
                             dl->AddRectFilled(ImVec2(px0, fy), ImVec2(std::max(px0 + 1.5f, px1), fy + 8.0f),
                                               IM_COL32(235, 150, 65, alpha));
                         }
+                        uint32_t fend = field_end(fr);
                         float fx0 = sx + strip_w * ((float)fr.offset / sr.size_bytes);
-                        float fx1 = sx + strip_w * ((float)(fr.offset + fr.size_bytes) / sr.size_bytes);
+                        float fx1 = sx + strip_w * ((float)fend / sr.size_bytes);
                         ImU32 fcol = (k & 1) ? IM_COL32(75, 135, 210, alpha) : IM_COL32(55, 105, 175, alpha);
                         dl->AddRectFilled(ImVec2(fx0, fy), ImVec2(std::max(fx0 + 1.0f, fx1 - 0.5f), fy + 8.0f), fcol);
-                        if (fr.offset + fr.size_bytes > cur) cur = fr.offset + fr.size_bytes;
+                        if (fend > cur) cur = fend;
                     }
                     if (sr.size_bytes > cur) {
                         float px0 = sx + strip_w * ((float)cur / sr.size_bytes);
@@ -563,20 +578,29 @@ void viewer_draw_canvas(ViewerState &st) {
                     uint32_t fi = sr.field_start + k;
                     if (fi >= st.idx.field_count) break;
                     const FieldRow &fr = st.idx.fields[fi];
-                    if (fr.offset > cursor) {
-                        char ptxt[64];
-                        snprintf(ptxt, sizeof(ptxt), "+%-4u [pad %u B]", cursor, fr.offset - cursor);
+                    if (valid_layout && fr.offset > cursor) {
+                        char ptxt[64], pbstr[32];
+                        viewer_format_bytes(fr.offset - cursor, pbstr, sizeof(pbstr));
+                        snprintf(ptxt, sizeof(ptxt), "+%-4u [pad %s]", cursor, pbstr);
                         rows.push_back({true, ptxt});
                     }
                     char ftxt[192], fbstr[32];
-                    viewer_format_bytes(fr.size_bytes, fbstr, sizeof(fbstr));
-                    snprintf(ftxt, sizeof(ftxt), "+%-4u %-14s %s", fr.offset, fr.name, fbstr);
+                    if (fr.is_bitfield) snprintf(fbstr, sizeof(fbstr), ":%u", fr.bitfield_width);
+                    else viewer_format_bytes(fr.size_bytes, fbstr, sizeof(fbstr));
+                    if (valid_layout)
+                        snprintf(ftxt, sizeof(ftxt), "+%-4u %-14s %s", fr.offset, fr.name, fbstr);
+                    else
+                        snprintf(ftxt, sizeof(ftxt), "+?    %-14s %s", fr.name, fbstr);
                     rows.push_back({false, ftxt});
-                    if (fr.offset + fr.size_bytes > cursor) cursor = fr.offset + fr.size_bytes;
+                    if (valid_layout) {
+                        uint32_t fend = field_end(fr);
+                        if (fend > cursor) cursor = fend;
+                    }
                 }
-                if (sr.size_bytes > cursor && sr.field_count > 0) {
-                    char ptxt[64];
-                    snprintf(ptxt, sizeof(ptxt), "+%-4u [tail pad %u B]", cursor, sr.size_bytes - cursor);
+                if (valid_layout && sr.size_bytes > cursor) {
+                    char ptxt[64], pbstr[32];
+                    viewer_format_bytes(sr.size_bytes - cursor, pbstr, sizeof(pbstr));
+                    snprintf(ptxt, sizeof(ptxt), "+%-4u [tail pad %s]", cursor, pbstr);
                     rows.push_back({true, ptxt});
                 }
 

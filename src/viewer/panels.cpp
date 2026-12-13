@@ -262,12 +262,19 @@ void viewer_draw_inspector(ViewerState &st) {
                 ImGui::TableSetupColumn("Type");
                 ImGui::TableSetupColumn("Off/Sz", ImGuiTableColumnFlags_WidthFixed, 78.0f);
                 ImGui::TableHeadersRow();
+                bool valid_layout = (!sr.is_opaque && sr.size_bytes > 0 && sr.field_count > 0);
+                for (uint32_t k = 0; valid_layout && k < sr.field_count; k++) {
+                    uint32_t fi = sr.field_start + k;
+                    if (fi >= st.idx.field_count) break;
+                    if (st.idx.fields[fi].offset == INDEX_INVALID_IDX || st.idx.fields[fi].offset > sr.size_bytes)
+                        valid_layout = false;
+                }
                 uint32_t cursor = 0;
                 for (uint32_t k = 0; k < sr.field_count; k++) {
                     uint32_t fi = sr.field_start + k;
                     if (fi >= st.idx.field_count) break;
                     const FieldRow &fr = st.idx.fields[fi];
-                    if (fr.offset > cursor) {
+                    if (valid_layout && fr.offset > cursor) {
                         ImGui::TableNextRow();
                         ImGui::TableSetColumnIndex(0);
                         ImGui::TextColored(ImVec4(0.95f, 0.65f, 0.35f, 1.0f), "[padding]");
@@ -280,10 +287,19 @@ void viewer_draw_inspector(ViewerState &st) {
                     if (ImGui::Selectable(fr.name, sel, ImGuiSelectableFlags_SpanAllColumns))
                         st.note_field_idx = sel ? INDEX_INVALID_IDX : fi;
                     ImGui::TableSetColumnIndex(1); ImGui::TextUnformatted(fr.type_spelling);
-                    ImGui::TableSetColumnIndex(2); ImGui::Text("+%u/%uB", fr.offset, fr.size_bytes);
-                    if (fr.offset + fr.size_bytes > cursor) cursor = fr.offset + fr.size_bytes;
+                    ImGui::TableSetColumnIndex(2);
+                    if (valid_layout) {
+                        if (fr.is_bitfield) ImGui::Text("+%u/:%ub", fr.offset, fr.bitfield_width);
+                        else ImGui::Text("+%u/%uB", fr.offset, fr.size_bytes);
+                        uint32_t sz = fr.is_bitfield ? ((fr.bitfield_width + 7u) / 8u) : fr.size_bytes;
+                        if (fr.is_bitfield && sz == 0 && fr.bitfield_width > 0) sz = 1u;
+                        uint32_t fend = std::min(sr.size_bytes, fr.offset + sz);
+                        if (fend > cursor) cursor = fend;
+                    } else {
+                        ImGui::Text("+?/%uB", fr.size_bytes);
+                    }
                 }
-                if (sr.size_bytes > cursor) {
+                if (valid_layout && sr.size_bytes > cursor) {
                     ImGui::TableNextRow();
                     ImGui::TableSetColumnIndex(0);
                     ImGui::TextColored(ImVec4(0.95f, 0.65f, 0.35f, 1.0f), "[tail pad]");
