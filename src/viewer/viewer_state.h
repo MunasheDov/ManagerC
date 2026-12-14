@@ -17,6 +17,36 @@ enum class ViewMode {
     Buoyancy = 5
 };
 
+enum class DiffScope {
+    WorkingTree = 0,   /* HEAD vs working tree */
+    LastCommit  = 1,   /* HEAD~1..HEAD */
+    BranchVsMain = 2,  /* merge-base(main/master, HEAD)..HEAD */
+    CustomRange = 3    /* custom ref A..B */
+};
+
+enum class DiffKind : uint8_t {
+    Unchanged = 0,
+    Added     = 1,
+    Modified  = 2,
+    Deleted   = 3
+};
+
+struct AgentWatchdogReport {
+    int touched_subsystems = 0;
+    int added_unused_count = 0;
+    int bloated_structs = 0;
+    int bloated_funcs = 0;
+    int wall_crossings = 0;
+    int thrashing_files = 0;
+    std::vector<int> orphan_nodes;
+    std::vector<int> bloated_nodes;
+    std::vector<std::string> deleted_files;
+};
+
+struct FileLineDiff {
+    std::vector<uint32_t> added_lines;    /* 1-based line numbers added/modified in new file */
+    std::vector<uint32_t> del_at_lines;   /* 1-based line numbers where lines were deleted */
+};
 enum class ColorLens {
     Role = 0,
     DiffStatus = 1,
@@ -300,11 +330,17 @@ struct ViewerState {
     /* Live Git Diff Change Overlay, Git History, Lenses & Filters */
     bool auto_watch = true;
     bool filter_changed_only = false;
+    DiffScope diff_scope = DiffScope::WorkingTree;
+    std::string diff_ref_a;
+    std::string diff_ref_b;
     int  changed_file_count = 0;
     int  changed_node_count = 0;
-    std::vector<uint8_t> file_changed;       /* indexed by idx.file_count */
-    std::vector<uint8_t> node_changed;       /* indexed by st.nodes.size() */
+    std::vector<uint8_t> file_changed;       /* indexed by idx.file_count (DiffKind values) */
+    std::vector<uint8_t> node_changed;       /* indexed by st.nodes.size() (DiffKind values) */
     std::vector<uint8_t> node_blast_radius;  /* 1-hop neighbors of changed nodes */
+    std::vector<uint8_t> edge_wall_crossing; /* indexed by st.agg_edges.size() */
+    std::vector<FileLineDiff> file_line_diffs; /* indexed by idx.file_count */
+    AgentWatchdogReport watchdog;
     std::string git_diff_summary;
 
     ColorLens color_lens = ColorLens::Role;

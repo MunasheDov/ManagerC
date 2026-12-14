@@ -599,6 +599,23 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
     ImGui::Checkbox("Edges", &st.show_all_edges);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show all node-level edges (E)");
 
+    /* Diff Scope selector + Changed toggle */
+    if (st.git_history.is_git_repo || st.changed_file_count > 0 || st.changed_node_count > 0) {
+        ImGui::SameLine();
+        static const char *scope_names[4] = { "Diff: HEAD", "Diff: Last", "Diff: Branch", "Diff: Custom" };
+        ImGui::SetNextItemWidth(96.0f);
+        if (ImGui::BeginCombo("##diff_scope", scope_names[(int)st.diff_scope])) {
+            static const char *scope_full[3] = { "Working Tree (HEAD)", "Last Commit (HEAD~1..HEAD)", "Branch vs main/master" };
+            for (int si = 0; si < 3; si++) {
+                if (ImGui::Selectable(scope_full[si], (int)st.diff_scope == si)) {
+                    st.diff_scope = (DiffScope)si;
+                    viewer_refresh_git_diff(st);
+                }
+            }
+            ImGui::EndCombo();
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Select git diff comparison scope");
+    }
     if (st.changed_file_count > 0 || st.changed_node_count > 0) {
         ImGui::SameLine();
         char ch_lbl[48];
@@ -808,15 +825,31 @@ static void draw_real_source_box(ViewerState &st, uint32_t file_idx, uint32_t fn
         }
     }
 
+    const FileLineDiff *fld = (file_idx < st.file_line_diffs.size()) ? &st.file_line_diffs[file_idx] : nullptr;
+    auto is_line_added = [&](uint32_t ln) -> bool {
+        if (!fld || fld->added_lines.empty()) return false;
+        return std::binary_search(fld->added_lines.begin(), fld->added_lines.end(), ln);
+    };
+    auto has_del_at = [&](uint32_t ln) -> bool {
+        if (!fld || fld->del_at_lines.empty()) return false;
+        for (uint32_t dl : fld->del_at_lines) if (dl == ln) return true;
+        return false;
+    };
+
     ImGui::BeginChild("##real_src", ImVec2(0, height), true, ImGuiWindowFlags_HorizontalScrollbar);
     if (st.code_font) ImGui::PushFont(st.code_font);
     if (s_cache_ok) {
         for (const auto &kv : s_cache_lines) {
             uint32_t ln = kv.first;
             const std::string &ltxt = kv.second;
+            bool l_add = is_line_added(ln);
+            bool l_del = has_del_at(ln);
+            char diff_ch = l_add ? '+' : (l_del ? '~' : ' ');
+            if (l_add)      ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.55f, 0.96f, 0.68f, 1.0f));
+            else if (l_del) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.96f, 0.72f, 0.45f, 1.0f));
             if (allow_line_select) {
                 char row_txt[1088];
-                snprintf(row_txt, sizeof(row_txt), "%4u | %s", ln, ltxt.c_str());
+                snprintf(row_txt, sizeof(row_txt), "%4u %c| %s", ln, diff_ch, ltxt.c_str());
                 bool in_sel = (has_sel && ln >= sel_lo && ln <= sel_hi);
                 ImGui::PushID((int)ln);
                 if (ImGui::Selectable(row_txt, in_sel, ImGuiSelectableFlags_SpanAllColumns)) {
@@ -832,8 +865,9 @@ static void draw_real_source_box(ViewerState &st, uint32_t file_idx, uint32_t fn
                 }
                 ImGui::PopID();
             } else {
-                ImGui::Text("%4u | %s", ln, ltxt.c_str());
+                ImGui::Text("%4u %c| %s", ln, diff_ch, ltxt.c_str());
             }
+            if (l_add || l_del) ImGui::PopStyleColor();
         }
     } else {
         ImGui::TextDisabled("Cannot open %s", fpath);
@@ -1172,6 +1206,45 @@ void viewer_draw_inspector(ViewerState &st) {
         ImGui::TextDisabled("Codebase Overview  (Right-click any node/edge to annotate)");
         ImGui::Text("%u files  |  %u structs  |  %u funcs (%d unused)",
                     st.idx.file_count, st.idx.struct_count, st.idx.function_count, st.cached_unused_count);
+        if (st.git_history.ready && st.git_history.is_git_repo) {
+            ImGui::TextDisabled("Git: %zu commits | %zu authors | %d fossils | %d thrashing (%.0fms)",
+                                st.git_history.commits.size(), st.git_history.authors.size(),
+                                st.git_history.fossil_count, st.git_history.thrash_count,
+                                st.git_history.last_load_ms);
+        }
+        if (st.changed_file_count > 0 || !st.watchdog.deleted_files.empty()) {
+            ImGui::Spacing();
+            ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.38f, 1.0f), "Agent Watchdog (%s):", st.git_diff_summary.c_str());
+            ImGui::Text("  Blast: %d clusters | Crossings: %d | Orphans: %d | Bloat: %dS/%dF",
+                        st.watchdog.touched_subsystems, st.watchdog.wall_crossings,
+                        st.watchdog.added_unused_count, st.watchdog.bloated_structs, st.watchdog.bloated_funcs);
+            if (!st.watchdog.orphan_nodes.empty()) {
+                ImGui::TextDisabled("  New unused:");
+                for (size_t k = 0; k < std::min<size_t>(st.watchdog.orphan_nodes.size(), 5); k++) {
+                    ImGui::SameLine();
+                    int ni = st.watchdog.orphan_nodes[k];
+                    ImGui::PushID(ni + 71000);
+                    if (ImGui::SmallButton(viewer_node_name(st, ni))) viewer_select_node(st, ni, true);
+                    ImGui::PopID();
+                }
+            }
+            if (!st.watchdog.bloated_nodes.empty()) {
+                ImGui::TextDisabled("  Large deltas:");
+                for (size_t k = 0; k < std::min<size_t>(st.watchdog.bloated_nodes.size(), 5); k++) {
+                    ImGui::SameLine();
+                    int ni = st.watchdog.bloated_nodes[k];
+                    ImGui::PushID(ni + 72000);
+                    if (ImGui::SmallButton(viewer_node_name(st, ni))) viewer_select_node(st, ni, true);
+                    ImGui::PopID();
+                }
+            }
+            if (!st.watchdog.deleted_files.empty()) {
+                ImGui::TextColored(ImVec4(0.92f, 0.45f, 0.45f, 1.0f), "  Deleted files (%zu): %s%s",
+                                   st.watchdog.deleted_files.size(),
+                                   st.watchdog.deleted_files[0].c_str(),
+                                   st.watchdog.deleted_files.size() > 1 ? ", ..." : "");
+            }
+        }
         ImGui::Spacing();
 
         const auto &ep_nodes = st.cached_entry_points;

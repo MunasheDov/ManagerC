@@ -49,3 +49,14 @@
     viewer:      0.98 s   peak_rss=334.7 MB
   Async git log (500 commits): MC(--numstat)=86.7 ms | RAM(--name-status)=25.2 ms
   Verdict: PASS — zero viewer timing regression (0.10s MC, 0.98s RAM); +5.9 MB MC viewer RSS (well under +50 MB threshold); +0.39s cold introspect is solely from adding git_history.cpp as TU #18.
+
+[2026-12-14] Phase 2: Multi-Scope Structural Diff + Wall-Crossing Highlights + Agent Watchdog + Inline Diff
+  ManagerC introspect (18 TUs):
+    cold:        3.83 s   cpu=336%   peak_rss=438.0 MB
+    warm:        0.19 s   cpu=103%   peak_rss=113.8 MB
+  ManagerC viewer --headless-check (428 nodes, 1,243 agg edges):
+    load+layout: 0.10 s   peak_rss=64.9 MB   (+0.9 MB vs Phase 1)
+  Ramshackle (1,187 .cs + 1,752 YAML):
+    introspect:  2.76 s   peak_rss=412.5 MB
+    viewer:      1.00 s   peak_rss=334.8 MB  (+0.1 MB vs Phase 1)
+  Verdict: PASS — zero timing or memory regression across both ManagerC and Ramshackle.

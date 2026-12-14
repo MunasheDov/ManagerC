@@ -275,6 +275,9 @@ void viewer_draw_command_palette(ViewerState &st, float canvas_w, float canvas_h
     add_cmd("Filter: Toggle Fossils Only (>180d)", "Highlight ancient load-bearing files", "", 78, [&]() { st.filters.fossils_only = !st.filters.fossils_only; });
     add_cmd("Filter: Toggle Hide vs Dim", "Hide filtered-out items instead of dimming them", "", 78, [&]() { st.filters.hide_filtered = !st.filters.hide_filtered; });
     add_cmd("Filter: Clear All Filters", "Reset all active filters and language/diff masks", "", 82, [&]() { st.filters.clear(); st.filter_changed_only = false; st.active_lang = 0; });
+    add_cmd("Diff: Working Tree (HEAD)", "Compare working tree against HEAD", "", 83, [&]() { st.diff_scope = DiffScope::WorkingTree; viewer_refresh_git_diff(st); });
+    add_cmd("Diff: Last Commit (HEAD~1..HEAD)", "Inspect changes in the most recent commit", "", 83, [&]() { st.diff_scope = DiffScope::LastCommit; st.color_lens = ColorLens::DiffStatus; viewer_refresh_git_diff(st); });
+    add_cmd("Diff: Branch vs main/master", "Inspect all changes on current branch", "", 82, [&]() { st.diff_scope = DiffScope::BranchVsMain; st.color_lens = ColorLens::DiffStatus; viewer_refresh_git_diff(st); });
     add_cmd("View: Struct Primacy (Dataflow)", "Producer -> State -> Consumer dataflow graph", "2", 99, [&]() {
         viewer_nav_record_before_move(st); st.view_mode = ViewMode::StructPrimacy; viewer_build_layout(st); viewer_fit_view(st, canvas_w, canvas_h); viewer_nav_record_after_move(st);
     });

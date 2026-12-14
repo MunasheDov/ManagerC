@@ -638,12 +638,18 @@ void viewer_draw_canvas(ViewerState &st) {
             return;
         }
         if (st.color_lens == ColorLens::DiffStatus) {
-            if (c_mod) {
-                out_fill   = is_hov ? IM_COL32(58, 96, 54, alpha) : IM_COL32(34, 68, 42, alpha);
-                out_border = is_hov ? IM_COL32(140, 248, 165, 255) : IM_COL32(82, 212, 124, alpha);
+            uint8_t dk = (!c.is_struct_container && c.id < st.file_changed.size()) ? st.file_changed[c.id]
+                       : (c.is_struct_container && c.id < st.struct_to_node.size() && st.struct_to_node[c.id] >= 0 &&
+                          (size_t)st.struct_to_node[c.id] < st.node_changed.size() ? st.node_changed[st.struct_to_node[c.id]] : 0);
+            if (dk == (uint8_t)DiffKind::Added) {
+                out_fill   = is_hov ? IM_COL32(42, 108, 66, alpha) : IM_COL32(24, 74, 46, alpha);
+                out_border = is_hov ? IM_COL32(130, 255, 175, 255) : IM_COL32(72, 226, 134, alpha);
+            } else if (c_mod || dk == (uint8_t)DiffKind::Modified) {
+                out_fill   = is_hov ? IM_COL32(98, 76, 36, alpha) : IM_COL32(64, 50, 24, alpha);
+                out_border = is_hov ? IM_COL32(255, 215, 110, 255) : IM_COL32(232, 178, 68, alpha);
             } else {
-                out_fill   = is_hov ? IM_COL32(36, 40, 50, alpha) : IM_COL32(20, 23, 30, std::min(alpha, 160));
-                out_border = is_hov ? IM_COL32(110, 130, 165, 220) : IM_COL32(52, 58, 72, std::min(alpha, 160));
+                out_fill   = is_hov ? IM_COL32(36, 40, 50, alpha) : IM_COL32(20, 23, 30, std::min(alpha, 150));
+                out_border = is_hov ? IM_COL32(110, 130, 165, 220) : IM_COL32(52, 58, 72, std::min(alpha, 150));
             }
             return;
         }
@@ -1141,11 +1147,13 @@ void viewer_draw_canvas(ViewerState &st) {
                 }
             }
             if (draw_mod_pill) {
-                ImVec2 ts = sf->CalcTextSizeA(10.0f, FLT_MAX, 0.0f, "MOD");
+                bool is_add = (!c.is_struct_container && c.id < st.file_changed.size() && st.file_changed[c.id] == (uint8_t)DiffKind::Added);
+                const char *badge = is_add ? "ADD" : "MOD";
+                ImVec2 ts = sf->CalcTextSizeA(10.0f, FLT_MAX, 0.0f, badge);
                 ImVec2 mb0(p1.x - ts.x - 10.0f, p1.y - 16.0f);
                 ImVec2 mb1(p1.x - 4.0f, p1.y - 4.0f);
-                dl->AddRectFilled(mb0, mb1, IM_COL32(36, 138, 82, 235), 3.0f);
-                dl->AddText(sf, 10.0f, ImVec2(mb0.x + 3.0f, mb0.y + 1.0f), IM_COL32(235, 255, 242, 255), "MOD");
+                dl->AddRectFilled(mb0, mb1, is_add ? IM_COL32(34, 156, 88, 235) : IM_COL32(178, 122, 34, 235), 3.0f);
+                dl->AddText(sf, 10.0f, ImVec2(mb0.x + 3.0f, mb0.y + 1.0f), IM_COL32(250, 252, 246, 255), badge);
             }
 
             /* Stacked author-ownership bar along bottom edge in BlameAuthor lens */
@@ -1687,9 +1695,12 @@ void viewer_draw_canvas(ViewerState &st) {
             return;
 
         bool is_hov_e = ((int)i == hov_agg_edge);
-        bool dim = (st.focused_node >= 0) ? (!incident && !is_sel && !has_note) : (!st.show_all_edges && !is_codepath && !has_note);
-        ImU32 col = ae.is_backedge ? IM_COL32(235, 165, 68, dim ? 55 : 210) : edge_color_u32(ae.kind, is_sel || is_hov_e, dim);
-        float thick = (is_sel || is_hov_e) ? 3.2f : (incident ? 2.2f : (has_note ? 2.4f : (is_codepath ? 1.5f : 1.1f)));
+        bool is_wall = (i < st.edge_wall_crossing.size() && st.edge_wall_crossing[i] != 0) &&
+                       (st.color_lens == ColorLens::DiffStatus || st.filter_changed_only);
+        bool dim = (st.focused_node >= 0) ? (!incident && !is_sel && !has_note && !is_wall) : (!st.show_all_edges && !is_codepath && !has_note && !is_wall);
+        ImU32 col = is_wall ? IM_COL32(92, 236, 148, 235)
+                  : (ae.is_backedge ? IM_COL32(235, 165, 68, dim ? 55 : 210) : edge_color_u32(ae.kind, is_sel || is_hov_e, dim));
+        float thick = (is_sel || is_hov_e) ? 3.2f : (is_wall ? 2.4f : (incident ? 2.2f : (has_note ? 2.4f : (is_codepath ? 1.5f : 1.1f))));
         bool dashed = (ae.kind == EDGE_CALLBACK || ae.kind == EDGE_INDIRECT || ae.is_backedge);
         const char *lbl = (is_sel || is_hov_e) ? ae.label.c_str() : nullptr;
         std::string epill = has_note ? format_note_pill(en_it->second.first_note, en_it->second.count) : "";
