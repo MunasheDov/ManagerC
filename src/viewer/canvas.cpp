@@ -613,6 +613,99 @@ void viewer_draw_canvas(ViewerState &st) {
         ImGui::EndTooltip();
     };
 
+    /* Helper: compute container fill & border color for the active ColorLens */
+    auto compute_container_lens_colors = [&](const ContainerBox &c, bool is_hov, bool c_mod, int alpha,
+                                             ImU32 &out_fill, ImU32 &out_border) {
+        LangKind clk = viewer_container_lang(st, c);
+        uint32_t fid = (!c.is_struct_container && c.id < st.idx.file_count) ? c.id
+                     : (c.is_struct_container && c.id < st.idx.struct_count ? st.idx.structs[c.id].file_idx : INDEX_INVALID_IDX);
+        const FileHistoryStats *hs = (st.git_history.ready && fid < st.git_history.file_stats.size())
+                                   ? &st.git_history.file_stats[fid] : nullptr;
+
+        if (st.color_lens == ColorLens::ActivityHeat && hs) {
+            out_fill   = viewer_heat_fill_col(hs->heat_score, alpha);
+            out_border = is_hov ? IM_COL32(255, 235, 160, 255) : viewer_heat_border_col(hs->heat_score, alpha);
+            return;
+        }
+        if (st.color_lens == ColorLens::AgeSediment && hs) {
+            out_fill   = viewer_age_fill_col(hs->recency_score, alpha);
+            out_border = is_hov ? IM_COL32(255, 240, 175, 255) : viewer_age_border_col(hs->recency_score, alpha);
+            return;
+        }
+        if (st.color_lens == ColorLens::BlameAuthor && hs) {
+            out_fill   = viewer_author_fill_col(hs->dominant_author, st.git_history, alpha);
+            out_border = is_hov ? IM_COL32(255, 255, 255, 255) : viewer_author_border_col(hs->dominant_author, st.git_history, alpha);
+            return;
+        }
+        if (st.color_lens == ColorLens::DiffStatus) {
+            if (c_mod) {
+                out_fill   = is_hov ? IM_COL32(58, 96, 54, alpha) : IM_COL32(34, 68, 42, alpha);
+                out_border = is_hov ? IM_COL32(140, 248, 165, 255) : IM_COL32(82, 212, 124, alpha);
+            } else {
+                out_fill   = is_hov ? IM_COL32(36, 40, 50, alpha) : IM_COL32(20, 23, 30, std::min(alpha, 160));
+                out_border = is_hov ? IM_COL32(110, 130, 165, 220) : IM_COL32(52, 58, 72, std::min(alpha, 160));
+            }
+            return;
+        }
+        if (st.color_lens == ColorLens::Language && clk != LangKind::Unknown) {
+            ImU32 lc = lang_accent_col(clk, alpha);
+            int r = (lc >> IM_COL32_R_SHIFT) & 0xFF;
+            int g = (lc >> IM_COL32_G_SHIFT) & 0xFF;
+            int b = (lc >> IM_COL32_B_SHIFT) & 0xFF;
+            out_fill   = IM_COL32(18 + r / 5, 18 + g / 5, 22 + b / 5, alpha);
+            out_border = is_hov ? IM_COL32(255, 255, 255, 255) : lc;
+            return;
+        }
+        /* Default Role lens */
+        bool is_entry_file = ((st.view_mode == ViewMode::FileTU || st.view_mode == ViewMode::Buoyancy) &&
+                              c.has_entry && !c.is_header && !c.is_struct_container);
+        out_fill = (c.is_header || c.is_struct_container)
+            ? (is_hov ? IM_COL32(40, 60, 92, alpha) : IM_COL32(28, 41, 64, alpha))
+            : (is_entry_file
+                ? (is_hov ? IM_COL32(34, 68, 54, alpha) : IM_COL32(24, 48, 39, alpha))
+                : (is_hov ? IM_COL32(40, 48, 66, alpha) : IM_COL32(25, 31, 45, alpha)));
+        out_border = is_hov ? IM_COL32(130, 205, 255, 255)
+                     : (is_entry_file ? IM_COL32(88, 205, 138, alpha)
+                     : ((c.is_header || c.is_struct_container) ? IM_COL32(85, 142, 215, alpha) : IM_COL32(68, 84, 114, alpha)));
+    };
+
+    /* Helper: draw compact lens legend pill at bottom-left of canvas */
+    auto draw_lens_legend = [&]() {
+        if (st.color_lens == ColorLens::Role) return;
+        ImFont *lf = pick_font(st, 11.0f);
+        float lh = 22.0f;
+        float lx = origin.x + 12.0f;
+        float ly = clip_max.y - lh - 12.0f;
+        if (st.color_lens == ColorLens::ActivityHeat || st.color_lens == ColorLens::AgeSediment) {
+            bool is_heat = (st.color_lens == ColorLens::ActivityHeat);
+            const char *title = is_heat ? "Heat:" : "Age:";
+            const char *lo_s  = is_heat ? "Cold" : "Ancient";
+            const char *hi_s  = is_heat ? "Hot"  : "Recent";
+            float bw = 216.0f;
+            dl->AddRectFilled(ImVec2(lx, ly), ImVec2(lx + bw, ly + lh), IM_COL32(16, 18, 24, 232), 4.0f);
+            dl->AddRect(ImVec2(lx, ly), ImVec2(lx + bw, ly + lh), IM_COL32(64, 74, 98, 200), 4.0f, 0, 1.0f);
+            dl->AddText(lf, 11.0f, ImVec2(lx + 7.0f, ly + 4.5f), IM_COL32(215, 224, 238, 245), title);
+            dl->AddText(lf, 10.0f, ImVec2(lx + 44.0f, ly + 5.0f), IM_COL32(145, 165, 195, 230), lo_s);
+            float gx0 = lx + (is_heat ? 74.0f : 86.0f), gx1 = lx + bw - 44.0f;
+            int steps = 12;
+            float sw = (gx1 - gx0) / (float)steps;
+            for (int k = 0; k < steps; k++) {
+                float t = (float)k / (float)(steps - 1);
+                ImU32 sc = is_heat ? viewer_heat_border_col(t, 240) : viewer_age_border_col(t, 240);
+                dl->AddRectFilled(ImVec2(gx0 + k * sw, ly + 6.0f), ImVec2(gx0 + (k + 1) * sw + 0.5f, ly + lh - 6.0f), sc);
+            }
+            dl->AddText(lf, 10.0f, ImVec2(gx1 + 4.0f, ly + 5.0f), IM_COL32(240, 210, 145, 240), hi_s);
+        } else {
+            char ltxt[128];
+            snprintf(ltxt, sizeof(ltxt), "Lens: %s%s", viewer_lens_name(st.color_lens),
+                     st.git_history.shallow_clone ? " (shallow clone: 1 commit)" : "");
+            ImVec2 ts = lf->CalcTextSizeA(11.0f, FLT_MAX, 0.0f, ltxt);
+            dl->AddRectFilled(ImVec2(lx, ly), ImVec2(lx + ts.x + 16.0f, ly + lh), IM_COL32(16, 18, 24, 232), 4.0f);
+            dl->AddRect(ImVec2(lx, ly), ImVec2(lx + ts.x + 16.0f, ly + lh), IM_COL32(64, 74, 98, 200), 4.0f, 0, 1.0f);
+            dl->AddText(lf, 11.0f, ImVec2(lx + 8.0f, ly + 4.5f), IM_COL32(215, 224, 238, 245), ltxt);
+        }
+    };
+
     /* 0. Continuous World-Space Macro Facade (zoom < 30%, unfocused):
        Uses the EXACT SAME world coords (x0,y0,x1,y1) so mouse-wheel zoom & pan
        ALWAYS move smoothly with zero teleports! */
@@ -840,17 +933,11 @@ void viewer_draw_canvas(ViewerState &st) {
                 else if (c.is_struct_container && c.id < st.struct_to_node.size() && st.struct_to_node[c.id] >= 0 &&
                          (size_t)st.struct_to_node[c.id] < st.node_changed.size() && st.node_changed[st.struct_to_node[c.id]]) c_mod = true;
                 LangKind clk = viewer_container_lang(st, c);
-                bool lang_ok = (st.active_lang == 0 || (int)clk == st.active_lang);
-                int alpha = (!in_tgt || !lang_ok || (st.filter_changed_only && !c_mod)) ? 36 : 240;
-                bool is_entry_file = (st.view_mode == ViewMode::FileTU && c.has_entry && !c.is_header && !c.is_struct_container);
-                ImU32 fill = (c.is_header || c.is_struct_container)
-                    ? (is_hov ? IM_COL32(40, 60, 92, alpha) : IM_COL32(28, 41, 64, alpha))
-                    : (is_entry_file
-                        ? (is_hov ? IM_COL32(34, 68, 54, alpha) : IM_COL32(24, 48, 39, alpha))
-                        : (is_hov ? IM_COL32(40, 48, 66, alpha) : IM_COL32(25, 31, 45, alpha)));
-                ImU32 border = is_hov ? IM_COL32(130, 205, 255, 255)
-                             : (is_entry_file ? IM_COL32(88, 205, 138, alpha)
-                             : ((c.is_header || c.is_struct_container) ? IM_COL32(85, 142, 215, alpha) : IM_COL32(68, 84, 114, alpha)));
+                bool passes = viewer_container_passes_filter(st, c);
+                if (!passes && st.filters.hide_filtered) continue;
+                int alpha = (!in_tgt || !passes) ? 32 : 240;
+                ImU32 fill = 0, border = 0;
+                compute_container_lens_colors(c, is_hov, c_mod, alpha, fill, border);
                 bool draw_mod_pill = c_mod && cw >= 80.0f && ch >= 32.0f;
 
                 SdfRectInstance ri = {};
@@ -889,21 +976,15 @@ void viewer_draw_canvas(ViewerState &st) {
             else if (c.is_struct_container && c.id < st.struct_to_node.size() && st.struct_to_node[c.id] >= 0 &&
                      (size_t)st.struct_to_node[c.id] < st.node_changed.size() && st.node_changed[st.struct_to_node[c.id]]) c_mod = true;
             LangKind clk = viewer_container_lang(st, c);
-            bool lang_ok = (st.active_lang == 0 || (int)clk == st.active_lang);
-            int alpha = (!in_tgt || !lang_ok || (st.filter_changed_only && !c_mod)) ? 36 : 240;
+            bool passes = viewer_container_passes_filter(st, c);
+            if (!passes && st.filters.hide_filtered) continue;
+            int alpha = (!in_tgt || !passes) ? 32 : 240;
             bool draw_mod_pill = c_mod && cw >= 80.0f && ch >= 32.0f;
             bool draw_lang_pill = (clk != LangKind::Unknown && cw >= 84.0f && ch >= 58.0f);
 
             if (!use_sdf) {
-                bool is_entry_file = (st.view_mode == ViewMode::FileTU && c.has_entry && !c.is_header && !c.is_struct_container);
-                ImU32 fill = (c.is_header || c.is_struct_container)
-                    ? (is_hov ? IM_COL32(40, 60, 92, alpha) : IM_COL32(28, 41, 64, alpha))
-                    : (is_entry_file
-                        ? (is_hov ? IM_COL32(34, 68, 54, alpha) : IM_COL32(24, 48, 39, alpha))
-                        : (is_hov ? IM_COL32(40, 48, 66, alpha) : IM_COL32(25, 31, 45, alpha)));
-                ImU32 border = is_hov ? IM_COL32(130, 205, 255, 255)
-                             : (is_entry_file ? IM_COL32(88, 205, 138, alpha)
-                             : ((c.is_header || c.is_struct_container) ? IM_COL32(85, 142, 215, alpha) : IM_COL32(68, 84, 114, alpha)));
+                ImU32 fill = 0, border = 0;
+                compute_container_lens_colors(c, is_hov, c_mod, alpha, fill, border);
 
                 /* Fast geometric LOD: emit sharp 2-triangle rects for tiny zoomed-out cards
                    (cuts ImGui vertex count by ~35x at 2% zoom on 3,480 containers!) */
@@ -1066,6 +1147,20 @@ void viewer_draw_canvas(ViewerState &st) {
                 dl->AddRectFilled(mb0, mb1, IM_COL32(36, 138, 82, 235), 3.0f);
                 dl->AddText(sf, 10.0f, ImVec2(mb0.x + 3.0f, mb0.y + 1.0f), IM_COL32(235, 255, 242, 255), "MOD");
             }
+
+            /* Stacked author-ownership bar along bottom edge in BlameAuthor lens */
+            if (st.color_lens == ColorLens::BlameAuthor && !c.is_struct_container &&
+                st.git_history.ready && c.id < st.git_history.file_stats.size() && cw >= 24.0f && ch >= 16.0f) {
+                const auto &shares = st.git_history.file_stats[c.id].author_shares;
+                float bx = p0.x + 3.0f, bw_bar = cw - 6.0f;
+                for (size_t ai = 0; ai < shares.size() && ai < 5; ai++) {
+                    float sw = bw_bar * shares[ai].second;
+                    if (sw < 1.5f) continue;
+                    ImU32 acol = viewer_author_border_col(shares[ai].first, st.git_history, alpha);
+                    dl->AddRectFilled(ImVec2(bx, p1.y - 4.5f), ImVec2(bx + sw, p1.y - 1.5f), acol);
+                    bx += sw;
+                }
+            }
         }
 
         /* 0e. Flow Column / Band Labels drawn as crisp pills on top so cards never obscure them */
@@ -1129,6 +1224,19 @@ void viewer_draw_canvas(ViewerState &st) {
                 ImGui::Text("%s | %d fields | %d funcs (click to zoom in)", bstr, c.struct_count, c.func_count);
             } else {
                 ImGui::Text("%d LOC | %d funcs | %d structs (click to zoom in)", c.total_loc, c.func_count, c.struct_count);
+                if (st.git_history.ready && c.id < st.git_history.file_stats.size()) {
+                    const auto &hs = st.git_history.file_stats[c.id];
+                    if (hs.commit_count > 0) {
+                        char age_s[32]; viewer_format_age(hs.age_days, age_s, sizeof(age_s));
+                        const char *anm = (hs.dominant_author >= 0 && hs.dominant_author < (int)st.git_history.authors.size())
+                                        ? st.git_history.authors[hs.dominant_author].name.c_str() : "?";
+                        ImGui::TextColored(ImVec4(0.88f, 0.78f, 0.52f, 1.0f),
+                                           "Git: %s | %d commits (+%d/-%d) | %s%s%s",
+                                           age_s, hs.commit_count, hs.lines_added, hs.lines_deleted, anm,
+                                           hs.is_fossil ? " [FOSSIL]" : "",
+                                           hs.thrash_score >= 0.6f ? " [THRASH]" : "");
+                    }
+                }
                 int shown_out = 0;
                 for (const auto &fe : st.file_agg_edges) {
                     if (fe.from_container == hit_container && shown_out < 6) {
@@ -1170,6 +1278,7 @@ void viewer_draw_canvas(ViewerState &st) {
                 ImGui::OpenPopup("##canvas_ctx");
             }
         }
+        draw_lens_legend();
         draw_canvas_context_menu();
         dl->PopClipRect();
         return;
@@ -1614,11 +1723,10 @@ void viewer_draw_canvas(ViewerState &st) {
 
         bool in_tgt = viewer_node_in_active_target(st, (int)i);
         LangKind nlk = viewer_node_lang(st, (int)i);
-        bool lang_ok = (st.active_lang == 0 || (int)nlk == st.active_lang);
+        bool passes = viewer_node_passes_filter(st, (int)i);
+        if (!passes && st.filters.hide_filtered && !is_sel && !is_foc) return;
         bool is_mod = (i < st.node_changed.size() && st.node_changed[i] != 0);
-        bool in_blast = (i < st.node_blast_radius.size() && st.node_blast_radius[i] != 0);
-        bool dimmed_by_diff = st.filter_changed_only && !is_mod && !in_blast && !is_sel && !is_foc;
-        int alpha = (!in_tgt || !lang_ok || dimmed_by_diff) ? 34 : (n.is_unused ? (active ? 115 : 45) : (active ? 245 : 80));
+        int alpha = (!in_tgt || (!passes && !is_sel && !is_foc)) ? 34 : (n.is_unused ? (active ? 115 : 45) : (active ? 245 : 80));
         float bw = p1.x - p0.x, bh = p1.y - p0.y;
         bool show_node_mod_pill = is_mod && bw > 68.0f && bh >= 34.0f;
 
@@ -2263,6 +2371,7 @@ void viewer_draw_canvas(ViewerState &st) {
         }
     }
 
+    draw_lens_legend();
     draw_canvas_context_menu();
 
     dl->PopClipRect();

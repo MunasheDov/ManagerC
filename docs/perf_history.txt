@@ -36,3 +36,16 @@
     introspect:  2.82 s   (2819.7 ms min of 3, -26.1% vs baseline)
     viewer:      1.26 s   (1263.9 ms min of 3, within run-to-run variance)
   Verdict: PASS — major improvement in both wall time and peak RSS; no regressions.
+
+[2026-12-14] Phase 1: Git History Engine + Unified Lenses & Filters + Buoyancy View
+  ManagerC introspect (18 TUs, +git_history.cpp):
+    cold:        3.80 s   cpu=333%   peak_rss=427.8 MB
+    incremental: 1.03 s   cpu=100%   peak_rss=164.9 MB
+    warm:        0.19 s   cpu=103%   peak_rss=113.4 MB
+  ManagerC viewer --headless-check (425 nodes, 1,234 agg edges):
+    load+layout: 0.10 s   peak_rss=64.0 MB
+  Ramshackle (1,187 .cs + 1,752 YAML):
+    introspect:  3.15 s   peak_rss=412.4 MB
+    viewer:      0.98 s   peak_rss=334.7 MB
+  Async git log (500 commits): MC(--numstat)=86.7 ms | RAM(--name-status)=25.2 ms
+  Verdict: PASS — zero viewer timing regression (0.10s MC, 0.98s RAM); +5.9 MB MC viewer RSS (well under +50 MB threshold); +0.39s cold introspect is solely from adding git_history.cpp as TU #18.

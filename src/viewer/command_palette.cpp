@@ -259,6 +259,22 @@ void viewer_draw_command_palette(ViewerState &st, float canvas_w, float canvas_h
     add_cmd("View: Architecture (File / TU)", "Layered dependency graph + coupling clusters", "1", 100, [&]() {
         viewer_nav_record_before_move(st); st.view_mode = ViewMode::FileTU; viewer_build_layout(st); viewer_fit_view(st, canvas_w, canvas_h); viewer_nav_record_after_move(st);
     });
+    add_cmd("View: Buoyancy / Sedimentation (Git Activity)", "Active code floats to top, ancient untouched code sinks to bottom", "5", 92, [&]() {
+        viewer_nav_record_before_move(st);
+        st.view_mode = ViewMode::Buoyancy;
+        if (st.color_lens == ColorLens::Role && st.git_history.ready && st.git_history.is_git_repo)
+            st.color_lens = st.buoyancy_by_heat ? ColorLens::ActivityHeat : ColorLens::AgeSediment;
+        viewer_build_layout(st); viewer_fit_view(st, canvas_w, canvas_h); viewer_nav_record_after_move(st);
+    });
+    add_cmd("Lens: Role (Default Colors)", "Color cards by Entry / Public / Static / Struct role", "", 85, [&]() { st.color_lens = ColorLens::Role; });
+    add_cmd("Lens: Git Activity Heat", "Thermal heatmap of recency-weighted churn", "", 86, [&]() { st.color_lens = ColorLens::ActivityHeat; });
+    add_cmd("Lens: Age / Sediment", "Color by time since last commit (ancient blue -> recent gold)", "", 85, [&]() { st.color_lens = ColorLens::AgeSediment; });
+    add_cmd("Lens: Author (Git Blame)", "Color files by dominant git author + ownership strip", "", 84, [&]() { st.color_lens = ColorLens::BlameAuthor; });
+    add_cmd("Lens: Diff Status (+/-/~)", "Highlight modified / added / deleted files", "", 84, [&]() { st.color_lens = ColorLens::DiffStatus; });
+    add_cmd("Lens: Language", "Color cards by programming language", "", 80, [&]() { st.color_lens = ColorLens::Language; });
+    add_cmd("Filter: Toggle Fossils Only (>180d)", "Highlight ancient load-bearing files", "", 78, [&]() { st.filters.fossils_only = !st.filters.fossils_only; });
+    add_cmd("Filter: Toggle Hide vs Dim", "Hide filtered-out items instead of dimming them", "", 78, [&]() { st.filters.hide_filtered = !st.filters.hide_filtered; });
+    add_cmd("Filter: Clear All Filters", "Reset all active filters and language/diff masks", "", 82, [&]() { st.filters.clear(); st.filter_changed_only = false; st.active_lang = 0; });
     add_cmd("View: Struct Primacy (Dataflow)", "Producer -> State -> Consumer dataflow graph", "2", 99, [&]() {
         viewer_nav_record_before_move(st); st.view_mode = ViewMode::StructPrimacy; viewer_build_layout(st); viewer_fit_view(st, canvas_w, canvas_h); viewer_nav_record_after_move(st);
     });

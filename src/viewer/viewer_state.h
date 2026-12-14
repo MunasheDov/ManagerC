@@ -5,6 +5,7 @@
 #include <vector>
 #include <cstdint>
 #include "core.h"
+#include "git_history.h"
 
 struct ImFont;
 
@@ -12,7 +13,38 @@ enum class ViewMode {
     FileTU = 1,
     StructPrimacy = 2,
     Codepath = 3,
-    Classes = 4
+    Classes = 4,
+    Buoyancy = 5
+};
+
+enum class ColorLens {
+    Role = 0,
+    DiffStatus = 1,
+    ActivityHeat = 2,
+    AgeSediment = 3,
+    BlameAuthor = 4,
+    Language = 5
+};
+
+struct FilterState {
+    bool hide_filtered = false;      /* false = dim (alpha 36), true = hide */
+    bool unused_only = false;
+    bool mt_hazard_only = false;
+    bool has_notes_only = false;
+    bool has_doc_only = false;
+    bool fossils_only = false;
+    int  author_idx = -1;            /* -1 = All, -2 = AI Agents, >=0 = specific author */
+    float max_age_days = 0.0f;       /* >0: keep files touched within N days */
+    float min_age_days = 0.0f;       /* >0: keep files untouched for >= N days */
+    int  min_loc = 0;
+    int  min_struct_bytes = 0;
+
+    bool any_active() const {
+        return unused_only || mt_hazard_only || has_notes_only || has_doc_only ||
+               fossils_only || author_idx != -1 || max_age_days > 0.0f ||
+               min_age_days > 0.0f || min_loc > 0 || min_struct_bytes > 0;
+    }
+    void clear() { *this = FilterState(); }
 };
 
 enum class NodeRole {
@@ -265,7 +297,7 @@ struct ViewerState {
     uint32_t sel_line_a   = 0;
     uint32_t sel_line_b   = 0;
 
-    /* Live Git Diff Change Overlay & Auto-Watch */
+    /* Live Git Diff Change Overlay, Git History, Lenses & Filters */
     bool auto_watch = true;
     bool filter_changed_only = false;
     int  changed_file_count = 0;
@@ -274,6 +306,11 @@ struct ViewerState {
     std::vector<uint8_t> node_changed;       /* indexed by st.nodes.size() */
     std::vector<uint8_t> node_blast_radius;  /* 1-hop neighbors of changed nodes */
     std::string git_diff_summary;
+
+    ColorLens color_lens = ColorLens::Role;
+    FilterState filters;
+    bool buoyancy_by_heat = false;           /* false = sort by Recency, true = sort by Churn Heat */
+    GitHistoryState git_history;
 
     /* Baked multi-size fonts for crisp dynamic zoom (11, 14, 18, 24px) */
     ImFont *fonts[4] = { nullptr, nullptr, nullptr, nullptr };
@@ -323,6 +360,10 @@ struct ViewerState {
 
 /* graph_layout.cpp */
 void viewer_build_layout(ViewerState &st);
+bool viewer_file_passes_filter(const ViewerState &st, uint32_t file_idx);
+bool viewer_node_passes_filter(const ViewerState &st, int node_idx);
+bool viewer_container_passes_filter(const ViewerState &st, const ContainerBox &c);
+const char *viewer_lens_name(ColorLens lens);
 void viewer_start_prewarm(const ViewerState &st);
 void viewer_stop_prewarm();
 void viewer_fit_view(ViewerState &st, float canvas_w, float canvas_h);

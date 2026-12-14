@@ -341,6 +341,7 @@ static bool load_index_into_state(ViewerState &st, const std::string &index_path
     }
 
     viewer_stop_prewarm();
+    viewer_stop_git_history();
     core_free(&st.idx);
     st.idx = next_idx;
     st.index_path = index_path;
@@ -377,7 +378,10 @@ static bool load_index_into_state(ViewerState &st, const std::string &index_path
     }
     update_window_title(window, st);
     if (record_recent && !recent_entry.empty()) viewer_add_recent(st, recent_entry);
-    viewer_start_prewarm(st);
+    if (window) {
+        viewer_start_prewarm(st);
+        viewer_start_git_history(st);
+    }
     return true;
 }
 
@@ -563,6 +567,7 @@ int main(int argc, char **argv) {
         }
         int rc = run_headless_check(st);
         viewer_stop_prewarm();
+        viewer_stop_git_history();
         core_free(&st.idx);
         return rc;
     }
@@ -713,6 +718,13 @@ int main(int argc, char **argv) {
                         int w, h; SDL_GetWindowSize(window, &w, &h);
                         viewer_fit_view(st, (float)w - 440.0f, (float)h - 60.0f);
                         viewer_nav_record_after_move(st);
+                    } else if (k == SDLK_5) {
+                        viewer_nav_record_before_move(st);
+                        st.view_mode = ViewMode::Buoyancy;
+                        viewer_build_layout(st);
+                        int w, h; SDL_GetWindowSize(window, &w, &h);
+                        viewer_fit_view(st, (float)w - 440.0f, (float)h - 60.0f);
+                        viewer_nav_record_after_move(st);
                     } else if (k == SDLK_e) st.show_all_edges = !st.show_all_edges;
                     else if (k == SDLK_SLASH) st.focus_search = true;
                     else if (k == SDLK_f) {
@@ -732,6 +744,8 @@ int main(int argc, char **argv) {
                 }
             }
         }
+
+        viewer_poll_git_history(st);
 
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplSDL2_NewFrame();
@@ -1033,6 +1047,7 @@ int main(int argc, char **argv) {
     }
 
     viewer_stop_prewarm();
+    viewer_stop_git_history();
     sdf_renderer_shutdown();
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplSDL2_Shutdown();

@@ -278,12 +278,13 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
     static ViewMode last_tab_mode = ViewMode::FileTU;
     bool mode_changed_ext = (last_tab_mode != st.view_mode);
 
-    ImGui::BeginChild("##tab_strip", ImVec2(390.0f, 28.0f), false, ImGuiWindowFlags_NoScrollbar);
+    ImGui::BeginChild("##tab_strip", ImVec2(465.0f, 28.0f), false, ImGuiWindowFlags_NoScrollbar);
     if (ImGui::BeginTabBar("##views_tabbar", ImGuiTabBarFlags_NoCloseWithMiddleMouseButton)) {
         ImGuiTabItemFlags f_arch = (mode_changed_ext && st.view_mode == ViewMode::FileTU) ? ImGuiTabItemFlags_SetSelected : 0;
         ImGuiTabItemFlags f_st   = (mode_changed_ext && st.view_mode == ViewMode::StructPrimacy) ? ImGuiTabItemFlags_SetSelected : 0;
         ImGuiTabItemFlags f_cls  = (mode_changed_ext && st.view_mode == ViewMode::Classes) ? ImGuiTabItemFlags_SetSelected : 0;
         ImGuiTabItemFlags f_cp   = (mode_changed_ext && st.view_mode == ViewMode::Codepath) ? ImGuiTabItemFlags_SetSelected : 0;
+        ImGuiTabItemFlags f_buoy = (mode_changed_ext && st.view_mode == ViewMode::Buoyancy) ? ImGuiTabItemFlags_SetSelected : 0;
 
         if (ImGui::BeginTabItem("Architecture", nullptr, f_arch)) {
             if (st.view_mode != ViewMode::FileTU && !mode_changed_ext) {
@@ -319,6 +320,18 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
             if (st.view_mode != ViewMode::Codepath && !mode_changed_ext) {
                 viewer_nav_record_before_move(st);
                 st.view_mode = ViewMode::Codepath;
+                viewer_build_layout(st);
+                viewer_fit_view(st, canvas_w, canvas_h);
+                viewer_nav_record_after_move(st);
+            }
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Buoyancy", nullptr, f_buoy)) {
+            if (st.view_mode != ViewMode::Buoyancy && !mode_changed_ext) {
+                viewer_nav_record_before_move(st);
+                st.view_mode = ViewMode::Buoyancy;
+                if (st.color_lens == ColorLens::Role && st.git_history.ready && st.git_history.is_git_repo)
+                    st.color_lens = st.buoyancy_by_heat ? ColorLens::ActivityHeat : ColorLens::AgeSediment;
                 viewer_build_layout(st);
                 viewer_fit_view(st, canvas_w, canvas_h);
                 viewer_nav_record_after_move(st);
@@ -481,6 +494,100 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
         ImGui::SameLine();
         ImGui::Checkbox("Flow", &st.show_file_edges);
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show bundled File->File dependency arrows at macro zoom");
+    } else if (st.view_mode == ViewMode::Buoyancy) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton(st.buoyancy_by_heat ? "Sort: Heat" : "Sort: Recency")) {
+            st.buoyancy_by_heat = !st.buoyancy_by_heat;
+            viewer_build_layout(st);
+            viewer_fit_view(st, canvas_w, canvas_h);
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Toggle Buoyancy strata between Recency (age) and Churn Heat");
+    }
+
+    /* Unified Color Lens selector */
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(112.0f);
+    if (ImGui::BeginCombo("##lens", viewer_lens_name(st.color_lens))) {
+        for (int li = 0; li <= 5; li++) {
+            ColorLens cl = (ColorLens)li;
+            if (ImGui::Selectable(viewer_lens_name(cl), st.color_lens == cl)) st.color_lens = cl;
+        }
+        if (st.git_history.ready && st.git_history.is_git_repo) {
+            ImGui::Separator();
+            ImGui::TextDisabled("Heat/Age window:");
+            static const float taus[4] = { 7.0f, 30.0f, 90.0f, 365.0f };
+            static const char *tnames[4] = { "7d", "30d", "90d", "1y" };
+            for (int ti = 0; ti < 4; ti++) {
+                if (ti > 0) ImGui::SameLine();
+                bool sel = std::abs(st.git_history.tau_days - taus[ti]) < 0.5f;
+                if (sel) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.24f, 0.50f, 0.80f, 1.0f));
+                if (ImGui::SmallButton(tnames[ti])) {
+                    st.git_history.tau_days = taus[ti];
+                    viewer_recompute_history_metrics(st);
+                    if (st.view_mode == ViewMode::Buoyancy) viewer_build_layout(st);
+                }
+                if (sel) ImGui::PopStyleColor();
+            }
+        }
+        ImGui::EndCombo();
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Color overlay lens (Role, Diff, Activity Heat, Age, Blame Author, Language)");
+
+    /* Composable Filters popup (Dim vs Hide) */
+    ImGui::SameLine();
+    bool has_flt = st.filters.any_active();
+    if (has_flt) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.48f, 0.72f, 1.0f));
+    if (ImGui::SmallButton(has_flt ? "Filters*" : "Filters")) ImGui::OpenPopup("##filters_popup");
+    if (has_flt) ImGui::PopStyleColor();
+    if (ImGui::BeginPopup("##filters_popup")) {
+        ImGui::Checkbox("Hide non-matching (instead of dim)", &st.filters.hide_filtered);
+        ImGui::Separator();
+        ImGui::Checkbox("Unused only", &st.filters.unused_only);
+        ImGui::Checkbox("MT Hazards only", &st.filters.mt_hazard_only);
+        ImGui::Checkbox("Has Notes only", &st.filters.has_notes_only);
+        ImGui::Checkbox("Has Doc comment only", &st.filters.has_doc_only);
+        if (st.git_history.ready && st.git_history.is_git_repo) {
+            ImGui::Separator();
+            char flbl[64];
+            snprintf(flbl, sizeof(flbl), "Fossils only (>180d, %d)", st.git_history.fossil_count);
+            ImGui::Checkbox(flbl, &st.filters.fossils_only);
+            bool rec7 = (st.filters.max_age_days > 0.0f && st.filters.max_age_days <= 7.5f);
+            if (ImGui::Checkbox("Touched in last 7 days", &rec7)) {
+                st.filters.max_age_days = rec7 ? 7.0f : 0.0f;
+                if (rec7) st.filters.min_age_days = 0.0f;
+            }
+            bool old90 = (st.filters.min_age_days >= 89.0f);
+            if (ImGui::Checkbox("Untouched > 90 days", &old90)) {
+                st.filters.min_age_days = old90 ? 90.0f : 0.0f;
+                if (old90) st.filters.max_age_days = 0.0f;
+            }
+            if (!st.git_history.authors.empty()) {
+                const char *cur_a = (st.filters.author_idx == -1) ? "All Authors"
+                                  : (st.filters.author_idx == -2) ? "AI Agents"
+                                  : st.git_history.authors[st.filters.author_idx].name.c_str();
+                ImGui::SetNextItemWidth(160.0f);
+                if (ImGui::BeginCombo("Author", cur_a)) {
+                    if (ImGui::Selectable("All Authors", st.filters.author_idx == -1)) st.filters.author_idx = -1;
+                    if (ImGui::Selectable("AI Agents", st.filters.author_idx == -2)) st.filters.author_idx = -2;
+                    for (size_t ai = 0; ai < st.git_history.authors.size(); ai++) {
+                        char albl[128];
+                        snprintf(albl, sizeof(albl), "%s (%d)%s",
+                                 st.git_history.authors[ai].name.c_str(),
+                                 st.git_history.authors[ai].total_commits,
+                                 st.git_history.authors[ai].is_agent ? " [AI]" : "");
+                        if (ImGui::Selectable(albl, st.filters.author_idx == (int)ai)) st.filters.author_idx = (int)ai;
+                    }
+                    ImGui::EndCombo();
+                }
+            }
+        }
+        ImGui::Separator();
+        if (ImGui::SmallButton("Clear All Filters")) {
+            st.filters.clear();
+            st.filter_changed_only = false;
+            st.active_lang = 0;
+        }
+        ImGui::EndPopup();
     }
     ImGui::SameLine();
     ImGui::Checkbox("Unused", &st.hide_unused);

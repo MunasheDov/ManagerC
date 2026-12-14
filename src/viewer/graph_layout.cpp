@@ -60,6 +60,93 @@ static std::string basename_of(const char *path) {
     return s ? std::string(s + 1) : std::string(path);
 }
 
+const char *viewer_lens_name(ColorLens lens) {
+    switch (lens) {
+        case ColorLens::Role:         return "Role (Default)";
+        case ColorLens::DiffStatus:   return "Diff (+/-/~)";
+        case ColorLens::ActivityHeat: return "Activity Heat";
+        case ColorLens::AgeSediment:  return "Age / Sediment";
+        case ColorLens::BlameAuthor:  return "Author (Blame)";
+        case ColorLens::Language:     return "Language";
+        default:                      return "Role";
+    }
+}
+
+bool viewer_file_passes_filter(const ViewerState &st, uint32_t file_idx) {
+    if (file_idx >= st.idx.file_count) return true;
+    const FilterState &f = st.filters;
+    if (st.active_lang != 0) {
+        if ((int)viewer_file_lang(st.idx.files[file_idx].path) != st.active_lang) return false;
+    }
+    if (st.filter_changed_only) {
+        if (file_idx >= st.file_changed.size() || !st.file_changed[file_idx]) return false;
+    }
+    if (st.git_history.ready && file_idx < st.git_history.file_stats.size()) {
+        const FileHistoryStats &hs = st.git_history.file_stats[file_idx];
+        if (f.fossils_only && !hs.is_fossil) return false;
+        if (f.max_age_days > 0.0f && (hs.last_touch_ts == 0 || hs.age_days > f.max_age_days)) return false;
+        if (f.min_age_days > 0.0f && hs.last_touch_ts > 0 && hs.age_days < f.min_age_days) return false;
+        if (f.author_idx == -2) {
+            if (hs.dominant_author < 0 || hs.dominant_author >= (int)st.git_history.authors.size() ||
+                !st.git_history.authors[hs.dominant_author].is_agent) return false;
+        } else if (f.author_idx >= 0) {
+            if (hs.dominant_author != f.author_idx) return false;
+        }
+    } else if (f.fossils_only || f.author_idx != -1 || f.max_age_days > 0.0f || f.min_age_days > 0.0f) {
+        return false;
+    }
+    return true;
+}
+
+bool viewer_node_passes_filter(const ViewerState &st, int node_idx) {
+    if (node_idx < 0 || node_idx >= (int)st.nodes.size()) return true;
+    const GraphNode &n = st.nodes[node_idx];
+    const FilterState &f = st.filters;
+    uint32_t fidx = n.is_struct ? st.idx.structs[n.row_idx].file_idx : st.idx.funcs[n.row_idx].file_idx;
+    if (st.active_lang != 0 && (int)viewer_node_lang(st, node_idx) != st.active_lang) return false;
+    if (st.filter_changed_only) {
+        bool chg = (size_t)node_idx < st.node_changed.size() && st.node_changed[node_idx];
+        bool bl  = (size_t)node_idx < st.node_blast_radius.size() && st.node_blast_radius[node_idx];
+        if (!chg && !bl) return false;
+    }
+    if (f.unused_only && !n.is_unused) return false;
+    if (f.mt_hazard_only && !n.mt_hazard) return false;
+    if (f.has_doc_only && (!n.doc_loaded || n.doc_comment.empty())) return false;
+    if (f.min_loc > 0 && !n.is_struct && n.loc < f.min_loc) return false;
+    if (f.min_struct_bytes > 0 && n.is_struct && (int)st.idx.structs[n.row_idx].size_bytes < f.min_struct_bytes) return false;
+    if (f.has_notes_only) {
+        bool has_n = false;
+        for (const auto &an : st.annotations) {
+            if (n.is_struct && an.struct_idx == n.row_idx) { has_n = true; break; }
+            if (!n.is_struct && an.fn_idx == n.row_idx) { has_n = true; break; }
+        }
+        if (!has_n) return false;
+    }
+    if (fidx < st.idx.file_count && (f.fossils_only || f.author_idx != -1 || f.max_age_days > 0.0f || f.min_age_days > 0.0f)) {
+        if (!viewer_file_passes_filter(st, fidx)) return false;
+    }
+    return true;
+}
+
+bool viewer_container_passes_filter(const ViewerState &st, const ContainerBox &c) {
+    if (!c.is_struct_container) {
+        if (!viewer_file_passes_filter(st, c.id)) return false;
+        if (st.filters.min_loc > 0 && c.total_loc < st.filters.min_loc) return false;
+        if (st.filters.unused_only || st.filters.mt_hazard_only || st.filters.has_notes_only || st.filters.has_doc_only) {
+            for (int ni : c.node_indices) {
+                if (viewer_node_passes_filter(st, ni)) return true;
+            }
+            return c.node_indices.empty();
+        }
+        return true;
+    } else {
+        if (c.id < st.struct_to_node.size() && st.struct_to_node[c.id] >= 0) {
+            return viewer_node_passes_filter(st, st.struct_to_node[c.id]);
+        }
+        return true;
+    }
+}
+
 static std::string compute_common_root(const CodebaseIndex &idx) {
     if (idx.file_count == 0) return "";
     std::string prefix = idx.files[0].path;
@@ -981,9 +1068,10 @@ void viewer_build_layout(ViewerState &st) {
 
     /* ================================================================== */
     /* VIEW MODE A: LAYERED ARCHITECTURE + COUPLING CLUSTERS (File / TU)  */
+    /*              & VIEW MODE E: BUOYANCY / SEDIMENTATION (Git History) */
     /* ================================================================== */
-    if (st.view_mode == ViewMode::FileTU) {
-        MC_PROF_SCOPE("layout_mode_filetu");
+    if (st.view_mode == ViewMode::FileTU || st.view_mode == ViewMode::Buoyancy) {
+        MC_PROF_SCOPE(st.view_mode == ViewMode::Buoyancy ? "layout_mode_buoyancy" : "layout_mode_filetu");
         struct FileCard {
             uint32_t fid = 0;
             uint32_t cluster_id = 0;
@@ -1151,6 +1239,179 @@ void viewer_build_layout(ViewerState &st) {
             in_deg[cb] += kv.second.weight;
             if (!cards[cb].is_header) out_tu_deg[ca] += kv.second.weight;
         }
+
+        if (st.view_mode == ViewMode::Buoyancy) {
+            /* Horizontal Sedimentation Strata: hottest/most-recent floats to top, bedrock/fossils sink to bottom. */
+            const int NSTRATA = 5;
+            static const char *rec_labels[NSTRATA] = {
+                "SURFACE  (< 24h)",
+                "ACTIVE  (< 7d)",
+                "RECENT  (< 30d)",
+                "SETTLED  (< 6mo)",
+                "BEDROCK / FOSSILS  (> 6mo)"
+            };
+            static const char *heat_labels[NSTRATA] = {
+                "BOILING  (Top Churn / Thrash)",
+                "HOT  (High Activity)",
+                "WARM  (Moderate Activity)",
+                "COOL  (Low Activity)",
+                "COLD / UNTOUCHED"
+            };
+            const char **s_labels = st.buoyancy_by_heat ? heat_labels : rec_labels;
+            std::vector<int> strata[NSTRATA];
+            auto card_score = [&](int ci) -> float {
+                uint32_t fid = cards[ci].fid;
+                if (st.git_history.ready && fid < st.git_history.file_stats.size()) {
+                    const auto &hs = st.git_history.file_stats[fid];
+                    return st.buoyancy_by_heat ? hs.heat_score : hs.recency_score;
+                }
+                return 0.0f;
+            };
+            for (size_t ci = 0; ci < cards.size(); ci++) {
+                uint32_t fid = cards[ci].fid;
+                int s = 4;
+                if (st.git_history.ready && fid < st.git_history.file_stats.size()) {
+                    const auto &hs = st.git_history.file_stats[fid];
+                    if (st.buoyancy_by_heat) {
+                        if      (hs.heat_score >= 0.72f) s = 0;
+                        else if (hs.heat_score >= 0.42f) s = 1;
+                        else if (hs.heat_score >= 0.18f) s = 2;
+                        else if (hs.heat_score >  0.02f) s = 3;
+                        else                             s = 4;
+                    } else if (hs.last_touch_ts > 0) {
+                        if      (hs.age_days <= 1.0f)   s = 0;
+                        else if (hs.age_days <= 7.0f)   s = 1;
+                        else if (hs.age_days <= 30.0f)  s = 2;
+                        else if (hs.age_days <= 180.0f) s = 3;
+                        else                            s = 4;
+                    }
+                } else {
+                    s = 2;
+                }
+                strata[s].push_back((int)ci);
+            }
+
+            float max_band_w = 0.0f;
+            for (int s = 0; s < NSTRATA; s++) {
+                double area = 0.0;
+                float mfw = 0.0f;
+                for (int ci : strata[s]) {
+                    area += (double)(cards[ci].box_w + 56.0f) * (double)(cards[ci].box_h + 56.0f);
+                    mfw = std::max(mfw, cards[ci].box_w + 56.0f);
+                }
+                max_band_w = std::max(max_band_w, std::max(mfw, (float)std::sqrt(area * 2.8)));
+            }
+            float band_w = std::max(1400.0f, max_band_w);
+            const float FILE_GAP = 56.0f;
+            const float BAND_GAP_Y = 140.0f;
+            float cur_y = 80.0f;
+            std::vector<int> card_to_container(cards.size(), -1);
+
+            for (int s = 0; s < NSTRATA; s++) {
+                if (strata[s].empty()) continue;
+                std::sort(strata[s].begin(), strata[s].end(), [&](int a, int b) {
+                    if (cards[a].cluster_id != cards[b].cluster_id) return cards[a].cluster_id < cards[b].cluster_id;
+                    float sa = card_score(a), sb = card_score(b);
+                    if (std::fabs(sa - sb) > 1e-4f) return sa > sb;
+                    return cards[a].total_loc > cards[b].total_loc;
+                });
+
+                float band_y0 = cur_y;
+                float rx = 80.0f, ry = cur_y + 42.0f, row_h = 0.0f, max_x = 80.0f;
+                for (int ci : strata[s]) {
+                    const FileCard &fc = cards[ci];
+                    if (rx > 80.0f && rx + fc.box_w > 80.0f + band_w) {
+                        rx = 80.0f;
+                        ry += row_h + FILE_GAP;
+                        row_h = 0.0f;
+                    }
+                    float px = rx, py = ry;
+                    rx += fc.box_w + FILE_GAP;
+                    row_h = std::max(row_h, fc.box_h);
+                    max_x = std::max(max_x, px + fc.box_w);
+
+                    ContainerBox cbox;
+                    cbox.id = fc.fid;
+                    cbox.title = rel_path_of(common_root, idx.files[fc.fid].path);
+                    cbox.includes = fc.incs;
+                    cbox.is_header = fc.is_header;
+                    cbox.has_entry = fc.has_entry;
+                    cbox.tier = s;
+                    cbox.cluster_id = fc.cluster_id;
+                    cbox.struct_count = fc.struct_count;
+                    cbox.func_count = fc.func_count;
+                    cbox.total_loc = fc.total_loc;
+                    cbox.x0 = px; cbox.y0 = py;
+                    cbox.x1 = px + fc.box_w; cbox.y1 = py + fc.box_h;
+                    card_to_container[ci] = (int)st.containers.size();
+                    st.containers.push_back(cbox);
+
+                    float ox = px + PAD;
+                    float oy = py + PAD + fc.header_h;
+                    for (const auto &cb : fc.blocks) {
+                        float sw, sh; int scols, srows;
+                        compute_struct_dims(idx, cb.si, max_struct_bytes, sw, sh, scols, srows);
+                        GraphNode sn;
+                        sn.is_struct = true;
+                        sn.role = NodeRole::Struct;
+                        sn.row_idx = cb.si;
+                        sn.group_id = fc.fid;
+                        sn.w = sw; sn.h = sh;
+                        sn.struct_field_cols = scols;
+                        sn.struct_display_rows = srows;
+                        sn.x = ox + cb.rx + cb.w * 0.5f;
+                        sn.y = oy + cb.ry + sh * 0.5f;
+                        st.struct_to_node[cb.si] = (int)st.nodes.size();
+                        st.nodes.push_back(sn);
+
+                        float fx0 = ox + cb.rx;
+                        float fy0 = oy + cb.ry + sh + GAP_Y;
+                        for (GraphNode gn : cb.fns) {
+                            gn.x += fx0;
+                            gn.y += fy0;
+                            st.func_to_node[gn.row_idx] = (int)st.nodes.size();
+                            st.nodes.push_back(gn);
+                        }
+                    }
+                    for (GraphNode gn : fc.free_nodes) {
+                        gn.x += ox;
+                        gn.y += oy + fc.free_y0;
+                        st.func_to_node[gn.row_idx] = (int)st.nodes.size();
+                        st.nodes.push_back(gn);
+                    }
+                }
+                float band_y1 = ry + row_h + 24.0f;
+                TierBand tb;
+                tb.tier = s;
+                tb.label = std::string(s_labels[s]) + "  [" + std::to_string(strata[s].size()) + "]";
+                tb.x0 = 56.0f;
+                tb.x1 = max_x + 24.0f;
+                tb.y0 = band_y0;
+                tb.y1 = band_y1;
+                tb.is_column = false;
+                st.tier_bands.push_back(tb);
+                cur_y = band_y1 + BAND_GAP_Y;
+            }
+
+            for (const auto &kv : fedge_map) {
+                int ca = card_to_container[kv.first.first];
+                int cb = card_to_container[kv.first.second];
+                if (ca < 0 || cb < 0 || ca == cb) continue;
+                FileAggEdge fe;
+                fe.from_container = ca;
+                fe.to_container = cb;
+                fe.call_count = kv.second.calls;
+                fe.read_count = kv.second.reads;
+                fe.mutate_count = kv.second.muts;
+                fe.total_weight = kv.second.weight;
+                fe.is_backedge = false;
+                st.file_agg_edges.push_back(fe);
+            }
+            int max_c_loc = 1;
+            for (const auto &c : st.containers) max_c_loc = std::max(max_c_loc, c.total_loc);
+            for (auto &c : st.containers)
+                c.rel_loc = std::sqrt((float)c.total_loc / (float)std::max(1, max_c_loc));
+        } else {
 
         /* Stratify into architectural tiers:
            Tier 0: ENTRY (files with main(), or highest out-degree source files if library)
@@ -1642,6 +1903,7 @@ void viewer_build_layout(ViewerState &st) {
         for (const auto &c : st.containers) max_c_loc = std::max(max_c_loc, c.total_loc);
         for (auto &c : st.containers)
             c.rel_loc = std::sqrt((float)c.total_loc / (float)std::max(1, max_c_loc));
+        } /* end FileTU vs Buoyancy */
     }
     /* ================================================================== */
     /* VIEW MODE C: CODEPATH / EXECUTION FLOW DAG (Call-Site Line Order)  */
