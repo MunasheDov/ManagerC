@@ -278,6 +278,7 @@ void viewer_draw_command_palette(ViewerState &st, float canvas_w, float canvas_h
     add_cmd("Diff: Working Tree (HEAD)", "Compare working tree against HEAD", "", 83, [&]() { st.diff_scope = DiffScope::WorkingTree; viewer_refresh_git_diff(st); });
     add_cmd("Diff: Last Commit (HEAD~1..HEAD)", "Inspect changes in the most recent commit", "", 83, [&]() { st.diff_scope = DiffScope::LastCommit; st.color_lens = ColorLens::DiffStatus; viewer_refresh_git_diff(st); });
     add_cmd("Diff: Branch vs main/master", "Inspect all changes on current branch", "", 82, [&]() { st.diff_scope = DiffScope::BranchVsMain; st.color_lens = ColorLens::DiffStatus; viewer_refresh_git_diff(st); });
+    add_cmd("Timeline: Toggle Commit Scrubber", "Scrub through git history with anchored birth/death animation", "T", 86, [&]() { st.timeline.open = !st.timeline.open; });
     add_cmd("View: Struct Primacy (Dataflow)", "Producer -> State -> Consumer dataflow graph", "2", 99, [&]() {
         viewer_nav_record_before_move(st); st.view_mode = ViewMode::StructPrimacy; viewer_build_layout(st); viewer_fit_view(st, canvas_w, canvas_h); viewer_nav_record_after_move(st);
     });

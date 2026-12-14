@@ -43,6 +43,18 @@ struct AgentWatchdogReport {
     std::vector<std::string> deleted_files;
 };
 
+struct TimelineState {
+    bool  open = false;
+    bool  playing = false;
+    int   cursor = 0;                /* 0 = HEAD (newest), N-1 = oldest */
+    int   last_cursor = -1;
+    float play_speed = 4.0f;         /* commits per second */
+    float play_accum = 0.0f;
+    std::vector<float> file_alpha;   /* smooth [0..1] visibility per file_idx */
+    std::vector<float> file_flash;   /* smooth [0..1] touch highlight per file_idx */
+    std::vector<uint8_t> file_alive; /* 1 if file exists at commits[cursor] */
+    std::vector<uint8_t> file_touched; /* 1 if file modified in commits[cursor] */
+};
 struct FileLineDiff {
     std::vector<uint32_t> added_lines;    /* 1-based line numbers added/modified in new file */
     std::vector<uint32_t> del_at_lines;   /* 1-based line numbers where lines were deleted */
@@ -347,6 +359,7 @@ struct ViewerState {
     FilterState filters;
     bool buoyancy_by_heat = false;           /* false = sort by Recency, true = sort by Churn Heat */
     GitHistoryState git_history;
+    TimelineState timeline;
 
     /* Baked multi-size fonts for crisp dynamic zoom (11, 14, 18, 24px) */
     ImFont *fonts[4] = { nullptr, nullptr, nullptr, nullptr };

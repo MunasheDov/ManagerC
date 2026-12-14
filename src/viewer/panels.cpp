@@ -646,6 +646,13 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
     }
 
     ImGui::SameLine(); ImGui::TextDisabled("|"); ImGui::SameLine();
+    if (st.git_history.ready && st.git_history.is_git_repo && !st.git_history.commits.empty()) {
+        if (st.timeline.open) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.24f, 0.50f, 0.78f, 1.0f));
+        if (ImGui::SmallButton("Timeline")) st.timeline.open = !st.timeline.open;
+        if (st.timeline.open) ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Toggle commit history timeline scrubber (T)");
+        ImGui::SameLine();
+    }
     ImGui::Checkbox("SDF", &st.use_sdf_rects);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Alternative GPU instanced SDF rounded-rectangle renderer");
     ImGui::SameLine(); ImGui::TextDisabled("|"); ImGui::SameLine();

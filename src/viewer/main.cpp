@@ -726,6 +726,18 @@ int main(int argc, char **argv) {
                         viewer_fit_view(st, (float)w - 440.0f, (float)h - 60.0f);
                         viewer_nav_record_after_move(st);
                     } else if (k == SDLK_e) st.show_all_edges = !st.show_all_edges;
+                    else if (k == SDLK_t) st.timeline.open = !st.timeline.open;
+                    else if (k == SDLK_SPACE && st.timeline.open && !st.git_history.commits.empty()) {
+                        if (st.timeline.cursor == 0 && !st.timeline.playing)
+                            st.timeline.cursor = (int)st.git_history.commits.size() - 1;
+                        st.timeline.playing = !st.timeline.playing;
+                    } else if (k == SDLK_LEFTBRACKET && st.timeline.open && !st.git_history.commits.empty()) {
+                        st.timeline.playing = false;
+                        st.timeline.cursor = std::min((int)st.git_history.commits.size() - 1, st.timeline.cursor + 1);
+                    } else if (k == SDLK_RIGHTBRACKET && st.timeline.open && !st.git_history.commits.empty()) {
+                        st.timeline.playing = false;
+                        st.timeline.cursor = std::max(0, st.timeline.cursor - 1);
+                    }
                     else if (k == SDLK_SLASH) st.focus_search = true;
                     else if (k == SDLK_f) {
                         viewer_nav_record_before_move(st);
