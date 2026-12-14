@@ -14,9 +14,8 @@
 #include "marshal.h"
 
 #define CHK(cond, msg) do { if (!(cond)) { if (errmsg && ecap) snprintf(errmsg, ecap, "%s", (msg)); goto fail; } } while (0)
-#define CHKRC(rc, msg) do { if ((rc) != MARSHAL_ARC_SUCCESS && (rc) != MARSHAL_ARC_SUCCESS_CREATED) { if (errmsg && ecap) snprintf(errmsg, ecap, "%s (marshal rc=%d)", (msg), (int)(rc)); goto fail; } } while (0)
-
-static char *xstrdup(const char *s) { return s ? strdup(s) : strdup(""); }
+#define CHKRC(rc, msg) do { MarshalAccessReturnCode _rc = (rc); if (_rc != MARSHAL_ARC_SUCCESS && _rc != MARSHAL_ARC_SUCCESS_CREATED) { if (errmsg && ecap) snprintf(errmsg, ecap, "%s (marshal rc=%d)", (msg), (int)_rc); goto fail; } } while (0)
+#define SET_TEXT(h, id, idx, field, val) CHKRC(marshal_text_index_set((h), (id), (idx), (char *)(field), (char *)(val)), field)
 
 static void copy_str(char *dst, size_t cap, const char *src) {
     if (!src) src = "";
@@ -185,7 +184,6 @@ static void row_mem(MarshalStructMember *m, MarshalTypeID type, uint32_t vector,
 int core_write_index(const char *path, const CodebaseIndex *idx, char *errmsg, size_t ecap) {
     MarshalHandleHeader *h = NULL;
     int ok = 0;
-    MarshalAccessReturnCode rc;
     MarshalAllocationID files_id, structs_id, fields_id, funcs_id, edges_id, srcs_id, clusters_id;
     MarshalTypeID t_file, t_struct, t_field, t_func, t_edge, t_src, t_cluster;
 
@@ -342,17 +340,17 @@ int core_write_index(const char *path, const CodebaseIndex *idx, char *errmsg, s
     uint32_t i;
     for (i = 0; i < idx->file_count; i++) {
         const FileRow *r = &idx->files[i];
-        CHKRC(marshal_text_index_set(h, files_id, i, "sid", r->sid), "file sid");
-        CHKRC(marshal_text_index_set(h, files_id, i, "path", r->path), "file path");
+        SET_TEXT(h, files_id, i, "sid", r->sid);
+        SET_TEXT(h, files_id, i, "path", r->path);
         CHKRC(marshal_uint32_index_set(h, files_id, i, "is_header", r->is_header), "file is_header");
         CHKRC(marshal_uint32_index_set(h, files_id, i, "tu_count", r->tu_count), "file tu_count");
         CHKRC(marshal_uint32_index_set(h, files_id, i, "cluster", r->cluster), "file cluster");
     }
     for (i = 0; i < idx->struct_count; i++) {
         const StructRow *r = &idx->structs[i];
-        CHKRC(marshal_text_index_set(h, structs_id, i, "sid", r->sid), "struct sid");
-        CHKRC(marshal_text_index_set(h, structs_id, i, "name", r->name), "struct name");
-        CHKRC(marshal_text_index_set(h, structs_id, i, "file_sid", r->file_sid), "struct file_sid");
+        SET_TEXT(h, structs_id, i, "sid", r->sid);
+        SET_TEXT(h, structs_id, i, "name", r->name);
+        SET_TEXT(h, structs_id, i, "file_sid", r->file_sid);
         CHKRC(marshal_uint32_index_set(h, structs_id, i, "file_idx", r->file_idx), "struct file_idx");
         CHKRC(marshal_uint32_index_set(h, structs_id, i, "line", r->line), "struct line");
         CHKRC(marshal_uint32_index_set(h, structs_id, i, "col", r->col), "struct col");
@@ -365,9 +363,9 @@ int core_write_index(const char *path, const CodebaseIndex *idx, char *errmsg, s
     }
     for (i = 0; i < idx->field_count; i++) {
         const FieldRow *r = &idx->fields[i];
-        CHKRC(marshal_text_index_set(h, fields_id, i, "sid", r->sid), "field sid");
-        CHKRC(marshal_text_index_set(h, fields_id, i, "name", r->name), "field name");
-        CHKRC(marshal_text_index_set(h, fields_id, i, "type_spelling", r->type_spelling), "field type");
+        SET_TEXT(h, fields_id, i, "sid", r->sid);
+        SET_TEXT(h, fields_id, i, "name", r->name);
+        SET_TEXT(h, fields_id, i, "type_spelling", r->type_spelling);
         CHKRC(marshal_uint32_index_set(h, fields_id, i, "offset", r->offset), "field offset");
         CHKRC(marshal_uint32_index_set(h, fields_id, i, "size_bytes", r->size_bytes), "field size");
         CHKRC(marshal_uint32_index_set(h, fields_id, i, "is_bitfield", r->is_bitfield), "field bitfield");
@@ -375,9 +373,9 @@ int core_write_index(const char *path, const CodebaseIndex *idx, char *errmsg, s
     }
     for (i = 0; i < idx->function_count; i++) {
         const FuncRow *r = &idx->funcs[i];
-        CHKRC(marshal_text_index_set(h, funcs_id, i, "sid", r->sid), "func sid");
-        CHKRC(marshal_text_index_set(h, funcs_id, i, "name", r->name), "func name");
-        CHKRC(marshal_text_index_set(h, funcs_id, i, "file_sid", r->file_sid), "func file_sid");
+        SET_TEXT(h, funcs_id, i, "sid", r->sid);
+        SET_TEXT(h, funcs_id, i, "name", r->name);
+        SET_TEXT(h, funcs_id, i, "file_sid", r->file_sid);
         CHKRC(marshal_uint32_index_set(h, funcs_id, i, "file_idx", r->file_idx), "func file_idx");
         CHKRC(marshal_uint32_index_set(h, funcs_id, i, "line", r->line), "func line");
         CHKRC(marshal_uint32_index_set(h, funcs_id, i, "col", r->col), "func col");
@@ -385,14 +383,14 @@ int core_write_index(const char *path, const CodebaseIndex *idx, char *errmsg, s
         CHKRC(marshal_uint32_index_set(h, funcs_id, i, "is_public", r->is_public), "func is_public");
         CHKRC(marshal_uint32_index_set(h, funcs_id, i, "is_static", r->is_static), "func is_static");
         CHKRC(marshal_uint32_index_set(h, funcs_id, i, "is_definition", r->is_definition), "func is_definition");
-        CHKRC(marshal_text_index_set(h, funcs_id, i, "return_spelling", r->return_spelling), "func return");
-        CHKRC(marshal_text_index_set(h, funcs_id, i, "signature", r->signature), "func signature");
+        SET_TEXT(h, funcs_id, i, "return_spelling", r->return_spelling);
+        SET_TEXT(h, funcs_id, i, "signature", r->signature);
         CHKRC(marshal_uint32_index_set(h, funcs_id, i, "src_start", r->src_start), "func src_start");
         CHKRC(marshal_uint32_index_set(h, funcs_id, i, "src_count", r->src_count), "func src_count");
     }
     for (i = 0; i < idx->edge_count; i++) {
         const EdgeRow *r = &idx->edges[i];
-        CHKRC(marshal_text_index_set(h, edges_id, i, "sid", r->sid), "edge sid");
+        SET_TEXT(h, edges_id, i, "sid", r->sid);
         CHKRC(marshal_uint32_index_set(h, edges_id, i, "kind", r->kind), "edge kind");
         CHKRC(marshal_uint32_index_set(h, edges_id, i, "from_fn", r->from_fn), "edge from_fn");
         CHKRC(marshal_uint32_index_set(h, edges_id, i, "to_fn", r->to_fn), "edge to_fn");
@@ -400,11 +398,11 @@ int core_write_index(const char *path, const CodebaseIndex *idx, char *errmsg, s
         CHKRC(marshal_uint32_index_set(h, edges_id, i, "field_idx", r->field_idx), "edge field_idx");
         CHKRC(marshal_uint32_index_set(h, edges_id, i, "line", r->line), "edge line");
         CHKRC(marshal_uint32_index_set(h, edges_id, i, "col", r->col), "edge col");
-        CHKRC(marshal_text_index_set(h, edges_id, i, "target_name", r->target_name), "edge target_name");
+        SET_TEXT(h, edges_id, i, "target_name", r->target_name);
     }
     for (i = 0; i < idx->source_count; i++) {
         const SourceRow *r = &idx->sources[i];
-        CHKRC(marshal_text_index_set(h, srcs_id, i, "sid", r->sid), "src sid");
+        SET_TEXT(h, srcs_id, i, "sid", r->sid);
         CHKRC(marshal_uint32_index_set(h, srcs_id, i, "fn_idx", r->fn_idx), "src fn_idx");
         CHKRC(marshal_uint32_index_set(h, srcs_id, i, "kind", r->kind), "src kind");
         CHKRC(marshal_uint32_index_set(h, srcs_id, i, "line", r->line), "src line");
@@ -412,13 +410,13 @@ int core_write_index(const char *path, const CodebaseIndex *idx, char *errmsg, s
         CHKRC(marshal_uint32_index_set(h, srcs_id, i, "in_loop", r->in_loop), "src in_loop");
         CHKRC(marshal_uint32_index_set(h, srcs_id, i, "in_branch", r->in_branch), "src in_branch");
         CHKRC(marshal_uint32_index_set(h, srcs_id, i, "grouped_count", r->grouped_count ? r->grouped_count : 1), "src grouped_count");
-        CHKRC(marshal_text_index_set(h, srcs_id, i, "text", r->text), "src text");
+        SET_TEXT(h, srcs_id, i, "text", r->text);
     }
 
     for (i = 0; i < idx->cluster_count; i++) {
         const ClusterRow *r = &idx->clusters[i];
-        CHKRC(marshal_text_index_set(h, clusters_id, i, "sid", r->sid), "cluster sid");
-        CHKRC(marshal_text_index_set(h, clusters_id, i, "name", r->name), "cluster name");
+        SET_TEXT(h, clusters_id, i, "sid", r->sid);
+        SET_TEXT(h, clusters_id, i, "name", r->name);
         CHKRC(marshal_uint32_index_set(h, clusters_id, i, "file_count", r->file_count), "cluster file_count");
         CHKRC(marshal_uint32_index_set(h, clusters_id, i, "internal_weight", r->internal_weight), "cluster internal_weight");
         CHKRC(marshal_uint32_index_set(h, clusters_id, i, "external_weight", r->external_weight), "cluster external_weight");

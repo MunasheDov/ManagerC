@@ -66,7 +66,7 @@ static void sb_reserve(SBuf *b, size_t need) {
 static void sb_addn(SBuf *b, const char *s, size_t n) { sb_reserve(b, n); memcpy(b->buf + b->len, s, n); b->len += n; b->buf[b->len] = '\0'; }
 static void sb_adds(SBuf *b, const char *s) { sb_addn(b, s, strlen(s)); }
 static void sb_addc(SBuf *b, char c) { sb_addn(b, &c, 1); }
-static void sb_printf(SBuf *b, const char *fmt, ...) {
+static __attribute__((unused)) void sb_printf(SBuf *b, const char *fmt, ...) {
     char tmp[4096]; va_list ap; va_start(ap, fmt);
     vsnprintf(tmp, sizeof(tmp), fmt, ap); va_end(ap);
     sb_adds(b, tmp);
@@ -233,19 +233,6 @@ static int cursor_is_static(CXCursor cur) {
     enum CXLinkageKind lk = clang_getCursorLinkage(cur);
     return lk == CXLinkage_Internal;
 }
-
-/* Canonical-cursor equality via USR name (libclang 14 cursor identity
-   is unreliable across instances; USR survives). */
-static int cursors_same_entity(CXCursor a, CXCursor b) {
-    if (clang_equalCursors(a, b)) return 1;
-    CXString ua = clang_getCursorUSR(a);
-    CXString ub = clang_getCursorUSR(b);
-    const char *uas = clang_getCString(ua), *ubs = clang_getCString(ub);
-    int eq = uas && ubs && !strcmp(uas, ubs);
-    clang_disposeString(ua); clang_disposeString(ub);
-    return eq;
-}
-static CXCursor canon_of(CXCursor c) { return clang_getCanonicalCursor(c); }
 
 /* Find a function row by (name,file_idx,line); prefer definitions. */
 static uint32_t find_func_at2(Builder *b, const char *name, uint32_t file_idx, uint32_t line, CXCursor cur) {
@@ -657,7 +644,7 @@ static void edge_add(FnCtx *ctx, uint32_t kind, uint32_t to_fn, uint32_t struct_
         copy_trunc(to_buf, sizeof(to_buf), b->fields[field_idx].sid);
         to_name = to_buf;
     } else if (target_name) to_name = target_name;
-    snprintf(e.sid, sizeof(e.sid), "edge:fn:%s->%s:%s:%u",
+    snprintf(e.sid, sizeof(e.sid), "edge:fn:%.96s->%.96s:%.24s:%u",
              from_name, to_name, edge_kind_name(kind), line);
     b_add_edge_row(b, &e);
 }
@@ -1233,7 +1220,7 @@ static uint32_t register_struct(AstCtx *ac, CXCursor cur) {
         make_rel(ac->src_root, canon, rel, sizeof(rel));
         free(canon);
         snprintf(sr->sid, sizeof(sr->sid), "struct:%s", sr->name);
-        snprintf(sr->file_sid, sizeof(sr->file_sid), "file:%s", rel);
+        snprintf(sr->file_sid, sizeof(sr->file_sid), "file:%.*s", (int)sizeof(sr->file_sid) - 6, rel);
         sr->file_idx = fidx;
         sr->line = li.line; sr->col = li.col;
         sr->is_public = is_header_path(li.file) ? 1 : 0;
@@ -1376,7 +1363,7 @@ static void register_function(AstCtx *ac, CXCursor cur, int in_main_file) {
         char *canon = canon_path(li.file, NULL);
         make_rel(ac->src_root, canon, rel, sizeof(rel));
         free(canon);
-        snprintf(fr->file_sid, sizeof(fr->file_sid), "file:%s", rel);
+        snprintf(fr->file_sid, sizeof(fr->file_sid), "file:%.*s", (int)sizeof(fr->file_sid) - 6, rel);
         fr->file_idx = fidx;
         fr->line = li.line; fr->col = li.col;
         fr->is_public = is_public ? 1 : 0;
@@ -1423,7 +1410,7 @@ static void register_function(AstCtx *ac, CXCursor cur, int in_main_file) {
             char *canon = canon_path(li.file, NULL);
             make_rel(ac->src_root, canon, rel, sizeof(rel));
             free(canon);
-            snprintf(fr->file_sid, sizeof(fr->file_sid), "file:%s", rel);
+            snprintf(fr->file_sid, sizeof(fr->file_sid), "file:%.*s", (int)sizeof(fr->file_sid) - 6, rel);
             CXSourceRange r2 = clang_getCursorExtent(cur);
             CXSourceLocation endloc2 = clang_getRangeEnd(r2);
             LocInfo eli2; loc_of_loc(endloc2, &eli2);
@@ -2066,10 +2053,10 @@ static void run_louvain(Builder *b, double gamma) {
             const char *p = b->files[bestf].path;
             const char *slash = strrchr(p, '/');
             const char *nm = slash ? slash + 1 : p;
-            char tmp[256]; snprintf(tmp, sizeof(tmp), "%s", nm);
+            char tmp[256]; snprintf(tmp, sizeof(tmp), "%.*s", (int)sizeof(tmp) - 1, nm);
             char *dot = strrchr(tmp, '.');
             if (dot && dot != tmp) *dot = '\0';
-            snprintf(r->name, sizeof(r->name), "%s", tmp);
+            snprintf(r->name, sizeof(r->name), "%.*s", (int)sizeof(r->name) - 1, tmp);
         } else snprintf(r->name, sizeof(r->name), "cluster_%d", c);
     }
     for (uint32_t e = 0; e < ne; e++) {

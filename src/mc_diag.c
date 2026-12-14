@@ -187,7 +187,7 @@ void mc_diag_install(const char *app_name) {
     }
     const char *home = getenv("HOME");
     if (home && home[0]) {
-        char dir[512];
+        char dir[480];
         snprintf(dir, sizeof(dir), "%s/.local/state/managerc", home);
         mkdir(dir, 0755);
         snprintf(g_crash_path, sizeof(g_crash_path), "%s/last_crash.txt", dir);

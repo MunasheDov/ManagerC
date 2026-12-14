@@ -158,7 +158,7 @@ static int py_index_files(const IRBuilder *ir, const char **files, uint32_t nfil
                 }
 
                 char sig[256];
-                snprintf(sig, sizeof(sig), "%s", p);
+                snprintf(sig, sizeof(sig), "%.*s", (int)sizeof(sig) - 1, p);
                 int is_priv = (fname[0] == '_' && fname[1] != '_');
                 uint32_t fn = ir->add_func(ir->ctx, fname, pfs[fi].file_idx, pfs[fi].file_sid,
                                            ln + 1, end_ln, sig, !is_priv, is_priv);

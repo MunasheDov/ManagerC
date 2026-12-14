@@ -379,7 +379,7 @@ static void scan_unity_yaml_dir(const char *dir_path, const StrMap *guid_to_clas
                             if (strlen(classes[ci].sample_refs) < 64) {
                                 size_t cur = strlen(classes[ci].sample_refs);
                                 char stem[64];
-                                snprintf(stem, sizeof(stem), "%s", nm);
+                                snprintf(stem, sizeof(stem), "%.*s", (int)sizeof(stem) - 1, nm);
                                 char *dot = strrchr(stem, '.');
                                 if (dot) *dot = '\0';
                                 snprintf(classes[ci].sample_refs + cur, sizeof(classes[ci].sample_refs) - cur,
@@ -504,7 +504,7 @@ static int cs_index_files(const IRBuilder *ir, const char **files, uint32_t nfil
                     if (!strcmp(tok, "class") || !strcmp(tok, "struct") || !strcmp(tok, "record") ||
                         !strcmp(tok, "interface") || !strcmp(tok, "enum")) {
                         found_type_kw = 1;
-                        snprintf(type_kw, sizeof(type_kw), "%s", tok);
+                        snprintf(type_kw, sizeof(type_kw), "%.*s", (int)sizeof(type_kw) - 1, tok);
                         break;
                     }
                     q = t0;
@@ -525,7 +525,7 @@ static int cs_index_files(const IRBuilder *ir, const char **files, uint32_t nfil
                         CsClass *cc = &classes[ci];
                         memset(cc, 0, sizeof(*cc));
                         if (type_sp > 0)
-                            snprintf(cc->name, sizeof(cc->name), "%s.%s", classes[type_stack[type_sp - 1]].short_name, tname);
+                            snprintf(cc->name, sizeof(cc->name), "%.63s.%.62s", classes[type_stack[type_sp - 1]].short_name, tname);
                         else
                             snprintf(cc->name, sizeof(cc->name), "%s", tname);
                         snprintf(cc->short_name, sizeof(cc->short_name), "%s", tname);
@@ -601,7 +601,7 @@ static int cs_index_files(const IRBuilder *ir, const char **files, uint32_t nfil
                                 memset(cm, 0, sizeof(*cm));
                                 snprintf(cm->full_name, sizeof(cm->full_name), "%s.%s", cc->short_name, mname);
                                 snprintf(cm->short_name, sizeof(cm->short_name), "%s", mname);
-                                snprintf(cm->sig, sizeof(cm->sig), "%s", p);
+                                snprintf(cm->sig, sizeof(cm->sig), "%.*s", (int)sizeof(cm->sig) - 1, p);
                                 cm->file_slot = fi;
                                 cm->class_idx = cur_ci;
                                 cm->start_line = ln + 1;
