@@ -2357,17 +2357,27 @@ void viewer_draw_canvas(ViewerState &st) {
             if (show_body && !is_codepath) {
                 dl->PushClipRect(ImVec2(p0.x + 2.0f, p0.y + 2.0f), ImVec2(p1.x - 2.0f, p1.y - 2.0f), true);
                 ensure_body_loaded(st, st.nodes[i]);
+                const FuncRow &bfr = st.idx.funcs[n.row_idx];
+                const FileBlameCache *bc = (st.show_blame_gutter && st.git_history.ready && st.git_history.is_git_repo &&
+                                            bfr.file_idx < st.idx.file_count)
+                                         ? viewer_get_file_blame(st, bfr.file_idx) : nullptr;
                 float fy = ty + g_title_sz + g_sub_sz + 8.0f;
                 float bottom_lim = p1.y - 6.0f;
                 float row_h = g_field_sz + 2.5f;
                 dl->AddLine(ImVec2(p0.x + 6.0f, fy - 3.0f), ImVec2(p1.x - 6.0f, fy - 3.0f),
                             IM_COL32(68, 78, 98, alpha), 1.0f);
                 size_t drawn = 0;
+                float tx_off = bc ? 11.0f : 7.0f;
                 for (size_t li = 0; li < st.nodes[i].body_lines.size(); li++) {
                     bool has_more = (li + 1 < st.nodes[i].body_lines.size());
                     if (fy + row_h + (has_more ? row_h : 0.0f) > bottom_lim) break;
-                    elide_text_exact(code_font, g_field_sz, buf, sizeof(buf), st.nodes[i].body_lines[li].c_str(), bw - 14.0f);
-                    dl->AddText(code_font, g_field_sz, ImVec2(p0.x + 7.0f, fy), IM_COL32(205, 215, 230, alpha), buf);
+                    uint32_t abs_ln = bfr.line + (uint32_t)li;
+                    if (bc && abs_ln > 0 && abs_ln <= bc->lines.size() && !bc->lines[abs_ln - 1].short_hash.empty()) {
+                        ImU32 bcol = viewer_author_border_col(bc->lines[abs_ln - 1].author_idx, st.git_history, std::min(210, alpha));
+                        dl->AddRectFilled(ImVec2(p0.x + 4.5f, fy + 1.0f), ImVec2(p0.x + 8.0f, fy + row_h - 1.0f), bcol);
+                    }
+                    elide_text_exact(code_font, g_field_sz, buf, sizeof(buf), st.nodes[i].body_lines[li].c_str(), bw - tx_off - 7.0f);
+                    dl->AddText(code_font, g_field_sz, ImVec2(p0.x + tx_off, fy), IM_COL32(205, 215, 230, alpha), buf);
                     fy += row_h;
                     drawn++;
                 }

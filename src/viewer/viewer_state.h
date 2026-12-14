@@ -358,6 +358,7 @@ struct ViewerState {
     ColorLens color_lens = ColorLens::Role;
     FilterState filters;
     bool buoyancy_by_heat = false;           /* false = sort by Recency, true = sort by Churn Heat */
+    bool show_blame_gutter = true;           /* Phase 4: line-level git blame gutter in Inspector & zoomed bodies */
     GitHistoryState git_history;
     TimelineState timeline;
 

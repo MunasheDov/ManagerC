@@ -843,15 +843,27 @@ static void draw_real_source_box(ViewerState &st, uint32_t file_idx, uint32_t fn
         return false;
     };
 
+    const FileBlameCache *bc = (st.show_blame_gutter && st.git_history.ready && st.git_history.is_git_repo)
+                             ? viewer_get_file_blame(st, file_idx) : nullptr;
     ImGui::BeginChild("##real_src", ImVec2(0, height), true, ImGuiWindowFlags_HorizontalScrollbar);
     if (st.code_font) ImGui::PushFont(st.code_font);
     if (s_cache_ok) {
+        ImDrawList *sdl = ImGui::GetWindowDrawList();
         for (const auto &kv : s_cache_lines) {
             uint32_t ln = kv.first;
             const std::string &ltxt = kv.second;
             bool l_add = is_line_added(ln);
             bool l_del = has_del_at(ln);
             char diff_ch = l_add ? '+' : (l_del ? '~' : ' ');
+            const BlameLineInfo *bi = (bc && ln > 0 && ln <= bc->lines.size() && !bc->lines[ln - 1].short_hash.empty())
+                                    ? &bc->lines[ln - 1] : nullptr;
+            ImVec2 row_pos = ImGui::GetCursorScreenPos();
+            float row_h = ImGui::GetTextLineHeightWithSpacing();
+            if (bi) {
+                ImU32 bcol = viewer_author_border_col(bi->author_idx, st.git_history, 215);
+                sdl->AddRectFilled(ImVec2(row_pos.x, row_pos.y + 1.0f), ImVec2(row_pos.x + 3.5f, row_pos.y + row_h - 1.0f), bcol);
+                ImGui::SetCursorPosX(ImGui::GetCursorPosX() + 6.0f);
+            }
             if (l_add)      ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.55f, 0.96f, 0.68f, 1.0f));
             else if (l_del) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.96f, 0.72f, 0.45f, 1.0f));
             if (allow_line_select) {
@@ -873,6 +885,17 @@ static void draw_real_source_box(ViewerState &st, uint32_t file_idx, uint32_t fn
                 ImGui::PopID();
             } else {
                 ImGui::Text("%4u %c| %s", ln, diff_ch, ltxt.c_str());
+            }
+            if (bi && ImGui::IsItemHovered()) {
+                const char *anm = (bi->author_idx >= 0 && bi->author_idx < (int)st.git_history.authors.size())
+                                ? st.git_history.authors[bi->author_idx].name.c_str() : "?";
+                float age_d = (bi->timestamp > 0 && st.git_history.now_ts > 0)
+                            ? (float)std::max(0.0, (double)(st.git_history.now_ts - bi->timestamp) / 86400.0) : 9999.0f;
+                char age_s[32]; viewer_format_age(age_d, age_s, sizeof(age_s));
+                ImGui::BeginTooltip();
+                ImGui::TextColored(ImVec4(0.96f, 0.84f, 0.48f, 1.0f), "%s  %s  (%s)", bi->short_hash.c_str(), anm, age_s);
+                if (!bi->summary.empty()) ImGui::TextUnformatted(bi->summary.c_str());
+                ImGui::EndTooltip();
             }
             if (l_add || l_del) ImGui::PopStyleColor();
         }

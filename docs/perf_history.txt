@@ -71,3 +71,15 @@
     introspect:  2.74 s   peak_rss=412.4 MB
     viewer:      0.99 s   peak_rss=334.7 MB  (-0.1 MB vs Phase 2)
   Verdict: PASS — no timing or memory regression; anchored lerp runs in O(visible) SDF rects with zero per-scrub relayout.
+
+[2026-12-14] Phase 4: Visual git blame (Line-Level Blame Gutter in Inspector & Zoomed Function Bodies)
+  ManagerC introspect (18 TUs):
+    cold:        3.85 s   cpu=334%   peak_rss=441.1 MB
+    warm:        0.19 s   cpu=102%   peak_rss=115.6 MB
+  ManagerC viewer --headless-check (429 nodes, 1,261 agg edges):
+    load+layout: 0.10 s   peak_rss=66.3 MB   (+0.5 MB vs Phase 3, +8.2 MB total across Phases 1-4)
+  ManagerC lazy git blame --porcelain (canvas.cpp, ~2,450 lines): 10.7 ms (cached per file)
+  Ramshackle (1,187 .cs + 1,752 YAML):
+    introspect:  2.79 s   peak_rss=412.6 MB
+    viewer:      0.98 s   peak_rss=334.9 MB  (+0.2 MB vs Phase 3)
+  Verdict: PASS — zero timing regression across all 4 phases; total viewer RSS delta +8.2 MB on ManagerC and +0.2 MB on Ramshackle (well under +50 MB threshold).
