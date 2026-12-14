@@ -2,7 +2,7 @@
 
 > **Goal:** Shrink and simplify the codebase first, eliminate confusing modes and UI clutter with a Prospero-inspired overhaul and Tufte visual clarity, make graph analysis and structural diffing 100% trustworthy, unlock huge-codebase and third-party dependency usability for Ramshackle, silo native Linux/Windows platform and rendering layers, and close the live agent supervision loop.
 >
-> **Aligned with:** [Design Doc](c_codebase_introspection_spatial_prompting_design_doc.md), [Tech Debt Refactor Plan](PLAN_TECH_DEBT_REFACTOR.md), [Unity/C# Roadmap](PLAN_UNITY_CSHARP.md), Prospero (`theme.cpp`, `ui.cpp`, `sidebar.cpp`, `config.cpp`), **RAD Debugger (`raddbg`)** (`TCTX` dual scratch arenas, `LaneCtx` + `Barrier`, `mc_anim` keyed animation table, single `McCmdSpec` command table, `DR_Bucket` deferred draw buckets, embedded icon font, flat POD `RDI`-style tables, opaque sync handles, `GuardedRing`, `stale_out` async queries, `R_Rect2DInst`), Casey Muratori's **Semantic Compression** & **Designing Reusable Components**, and Edward Tufte's **The Visual Display of Quantitative Information**.
+> **Aligned with:** [Design Doc](c_codebase_introspection_spatial_prompting_design_doc.md), [Tech Debt Refactor Plan](PLAN_TECH_DEBT_REFACTOR.md), [Unity/C# Roadmap](PLAN_UNITY_CSHARP.md), Prospero (`theme.cpp`, `ui.cpp`, `sidebar.cpp`, `config.cpp`), **RAD Debugger (`raddbg`)** (`TCTX` dual scratch arenas, `LaneCtx` + `Barrier`, `mc_anim` keyed animation table, single `McCmdSpec` command table, `DR_Bucket` deferred draw buckets, embedded icon font, flat POD `RDI`-style tables, opaque sync handles, `GuardedRing`, `stale_out` async queries, `R_Rect2DInst`), **rxi's Simple Undo System** (data-generic diff-snapshot ring buffer, zero Command Pattern), Casey Muratori's **Semantic Compression** & **Designing Reusable Components**, and Edward Tufte's **The Visual Display of Quantitative Information**.
 
 ---
 
@@ -37,7 +37,8 @@
    - Add a ~40-line thread-local `McTctx` (`McArena *scratch[2]` + `scratch_begin(&conflict, 1)` / `scratch_end`, modeled on `raddbg/src/base/base_thread_context.h`) to `include/mc_base.h` so every UI and worker function has zero-allocation scratch memory without threading arena pointers through every signature.
    - Move the remaining raw detached `std::thread`s in `git_history.cpp` (history, blame, timeline node diff) onto `WorkPool` so **zero** ad-hoc threads exist in `src/viewer/`.
    - **Flat Offset/POD Tables (`raddbg` `RDI` philosophy):** Reference `CodebaseIndex`'s flat Marshall arrays directly instead of copying strings/vectors into `std::string`/`std::vector` in `ViewerState`, and replace remaining heavy STL headers (`<filesystem>`, `<thread>`, `<map>`, `<unordered_map>`, `<set>`) across `viewer_state.h`, `graph_layout.cpp`, `canvas.cpp`, `panels.cpp`, `command_palette.cpp`, `file_dialog.cpp`, `git_history.cpp`, and `main.cpp` with `mc_base.h` (`McArena`, `Str`, `Slice`, `StrMap`, `os_proc`) and `WorkPool`.
-   - *Payoff:* Smaller binaries, faster compiles, and much faster `bin/introspect` on ManagerC itself (no libstdc++ header storm).
+   - **rxi-Style Data-Generic Undo/Redo (`src/viewer/mc_undo.h/.c`, ~100 LOC):** Build a fixed-size arena ring buffer storing compact diff/XOR deltas of user-editable state (annotations/notes, pinned nodes/positions, boundary rules — serialized as flat POD/Marshall bytes) via `mc_undo_commit()` / `mc_undo()` (`Ctrl+Z`) / `mc_redo()` (`Ctrl+Shift+Z` / `Ctrl+Y`). Zero Command Pattern boilerplate, strictly bounded circular memory, and automatically covers every future editable state for free.
+   - *Payoff:* Smaller binaries, faster compiles, much faster `bin/introspect` on ManagerC itself (no libstdc++ header storm), and rock-solid undo/redo from day one.
 
 ---
 
@@ -52,7 +53,7 @@
    - Model directly on Prospero's `config.cpp`: `~/.config/managerc/managerc.ini` driven by **one flat schema table** (section, key, type, default, settings-group, description) so a missing/empty file is a complete valid config.
    - Comment-preserving in-place edits (`iniedit`) with atomic write (`.tmp` → rename) and live hot-reload; bad values fall back to defaults with a quiet diagnostic warning.
    - Persists theme, card font scale, preferred editor (`editor`, `editor_line`), default toggles (`hover_edges`, `show_toasts`, `sdf`), window geometry, and future Phase 3/5 settings (`motion_speed`, `diff_cmd`).
-   - Persist per-project last camera position/zoom/view/lens + **atomic auto-save & `Ctrl+Z` undo** for spatial notes/pins in `pins.marshal` (removing the manual `Save Pins` button).
+   - Persist per-project last camera position/zoom/view/lens + **atomic auto-save** for spatial notes/pins in `pins.marshal` (wired directly to Phase 0's `mc_undo` / `mc_redo`, removing the manual `Save Pins` button).
 3. **Clear, Human-Readable Lens Names:**
    - `Role` → **`Structure`**, `DiffStatus` → **`Changes`**, `ActivityHeat` → **`Hotspots`**, `AgeSediment` → **`Recency`**, `BlameAuthor` → **`Author`**, `Language` → **`Language`**.
 4. **Single Declarative Command Table (`McCmdSpec`, `raddbg` pattern) + Kill the Checkbox Mess:**
