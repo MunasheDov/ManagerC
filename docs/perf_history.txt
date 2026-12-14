@@ -117,3 +117,9 @@
   Ramshackle viewer --headless-check (27,390 nodes, 121,493 agg edges):
     load+layout: 0.82 s   peak_rss=335.2 MB  (-0.29 s / -26% vs M3, fastest ever; layout_build_total 131.4 ms vs 459.7 ms pre-M2 = 3.5x faster with zero cache)
   Verdict: PASS — massive speedup across all views on Ramshackle with zero memory regression and zero layout caching.
+
+[2026-12-14] Refactor Milestones 4b, 5 & 6: POD Command Palette + -fno-exceptions + Zero Warnings + ASan Arena Poisoning + make test-stress
+  - Replaced 28k/frame std::function closures in command_palette.cpp with POD PalAction enum + arg; enabled -fno-exceptions -fno-rtti -fno-threadsafe-statics.
+  - Eliminated 100% of compiler warnings across all C/C++ sources (0 warnings under -Wall -Wextra).
+  - Added ASan arena poisoning to mc_base.h and automated ASan+UBSan stress suite (make test-stress: McArena/StrMap/Dtor, os_proc timeout+cap, WorkPool 100-job rapid cancel, --files-from + headless-check).
+  Verdict: PASS — 0 warnings, all ASan/UBSan stress tests green, full 6-milestone refactor plan complete.

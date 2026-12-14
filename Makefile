@@ -57,7 +57,7 @@ IMGUI_OBJ  := $(patsubst third_party/imgui/%.cpp,$(BUILD)/imgui/%.o,$(IMGUI_SRCS
 VIEWER_SRCS := src/viewer/main.cpp src/viewer/graph_layout.cpp src/viewer/canvas.cpp src/viewer/panels.cpp src/viewer/pins.cpp src/viewer/targets.cpp src/viewer/file_dialog.cpp src/viewer/command_palette.cpp src/viewer/git_diff.cpp src/viewer/git_history.cpp src/viewer/sdf_renderer.cpp src/viewer/work_pool.cpp
 VIEWER_OBJ  := $(patsubst src/viewer/%.cpp,$(BUILD)/viewer/%.o,$(VIEWER_SRCS))
 
-.PHONY: all clean test distclean prof debug
+.PHONY: all clean test test-stress distclean prof debug
 all: $(BIN)/introspect $(BIN)/viewer $(BIN)/mc_dump $(BIN)/diff_contracts $(BIN)/mc_prof_dump
 
 $(BUILD)/marshal/%.o: third_party/marshal/%.c
@@ -126,6 +126,19 @@ test: all
 	./bin/mc_dump $(BUILD)/test/packet_demo.marshal --fn ui_render
 	./bin/viewer $(BUILD)/test/packet_demo.marshal --headless-check
 
+test-stress: all
+	@mkdir -p $(BUILD)/test
+	$(CC) -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -Wall -Wextra -Wno-unused-parameter $(INC) -c src/os_proc.c -o $(BUILD)/test/os_proc_asan.o
+	$(CC) -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -Wall -Wextra -Wno-unused-parameter $(INC) -c src/mc_prof.c -o $(BUILD)/test/mc_prof_asan.o
+	$(CXX) -O1 -g -std=c++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-omit-frame-pointer \
+		-fsanitize=address,undefined -Wall -Wextra -Wno-unused-parameter \
+		$(INC) $(SDL_CFLAGS) -o $(BUILD)/test/stress_test \
+		tests/stress_test.cpp src/viewer/work_pool.cpp $(BUILD)/test/os_proc_asan.o $(BUILD)/test/mc_prof_asan.o $(SDL_LIBS) -lpthread
+	ASAN_OPTIONS=detect_leaks=0 $(BUILD)/test/stress_test
+	printf "samples/packet_demo/sim.c\nsamples/packet_demo/ui.c\n" > $(BUILD)/test/files_from.txt
+	./bin/introspect --files-from $(BUILD)/test/files_from.txt --out $(BUILD)/test/packet_demo_from.marshal
+	./bin/viewer $(BUILD)/test/packet_demo_from.marshal --headless-check
+
 clean:
 	rm -rf $(BUILD) $(BIN)
 
@@ -137,6 +150,6 @@ prof:
 
 debug:
 	$(MAKE) clean
-	$(MAKE) CFLAGS="-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fsanitize-trap=undefined -Wall -Wextra -Wno-unused-parameter" \
-	        CXXFLAGS="-O1 -g -std=c++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-omit-frame-pointer -fsanitize=address,undefined -fsanitize-trap=undefined -Wall -Wextra -Wno-unused-parameter" \
+	$(MAKE) CFLAGS="-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -Wall -Wextra -Wno-unused-parameter" \
+	        CXXFLAGS="-O1 -g -std=c++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-omit-frame-pointer -fsanitize=address,undefined -Wall -Wextra -Wno-unused-parameter" \
 	        LDFLAGS="-rdynamic -fsanitize=address,undefined" all

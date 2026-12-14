@@ -23,6 +23,24 @@
 #include <unistd.h>
 #endif
 
+#if defined(__SANITIZE_ADDRESS__)
+#include <sanitizer/asan_interface.h>
+#define MC_ASAN_POISON(p, n)   ASAN_POISON_MEMORY_REGION((p), (n))
+#define MC_ASAN_UNPOISON(p, n) ASAN_UNPOISON_MEMORY_REGION((p), (n))
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#include <sanitizer/asan_interface.h>
+#define MC_ASAN_POISON(p, n)   ASAN_POISON_MEMORY_REGION((p), (n))
+#define MC_ASAN_UNPOISON(p, n) ASAN_UNPOISON_MEMORY_REGION((p), (n))
+#else
+#define MC_ASAN_POISON(p, n)   ((void)0)
+#define MC_ASAN_UNPOISON(p, n) ((void)0)
+#endif
+#else
+#define MC_ASAN_POISON(p, n)   ((void)0)
+#define MC_ASAN_UNPOISON(p, n) ((void)0)
+#endif
+
 typedef uint8_t   u8;
 typedef int32_t   i32;
 typedef uint32_t  u32;
@@ -115,6 +133,7 @@ static inline void mc_arena_reset(McArena *a) {
     }
 #endif
     a->used = 0;
+    if (a->committed > 0) MC_ASAN_POISON(a->base, (size_t)a->committed);
 }
 
 static inline void mc_arena_free(McArena *a) {
@@ -150,8 +169,10 @@ static inline void *mc_arena_alloc_aligned(McArena *a, iz size, iz align) {
 #else
         a->committed = a->reserved;
 #endif
+        MC_ASAN_POISON(a->base + off, (size_t)(a->committed - off));
     }
     void *ptr = a->base + off;
+    MC_ASAN_UNPOISON(ptr, (size_t)size);
     memset(ptr, 0, (size_t)size);
     a->used = end;
     return ptr;
