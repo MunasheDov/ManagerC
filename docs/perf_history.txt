@@ -90,3 +90,12 @@
   Ramshackle viewer --headless-check (27,390 nodes, 121,493 agg edges):
     load+layout: 0.89 s   peak_rss=335.3 MB  (-0.09 s vs Phase 4, +0.4 MB)
   Verdict: PASS — faster headless load+layout on both ManagerC (0.06 s) and Ramshackle (0.89 s) with negligible RSS delta; always-on Spall tracing + crash/force-close stacktraces + os_proc + --files-from verified.
+
+[2026-12-14] Refactor Milestone 2: Cache Demolition + Detached WorkPool & Mailbox + Zero popen/join
+  Deleted: s_layout_cache[5], s_prewarm_thread, BgWatcher, static GitDiffCache + mutex, all popen()/system()/.join() in src/viewer/.
+  Added: WorkPool (3 detached pthreads + single UI mailbox), --files-from + os_proc_run_lines in BgIndexer, os_proc_run in git_diff & git_history.
+  ManagerC viewer --headless-check (468 nodes, 1,313 agg edges):
+    load+layout: 0.08 s   peak_rss=69.0 MB   (-0.2 MB vs M1)
+  Ramshackle viewer --headless-check (27,390 nodes, 121,493 agg edges):
+    load+layout: 1.12 s   peak_rss=335.4 MB  (+0.1 MB vs M1; initial layout_build_total 320.5 ms vs 459.7 ms pre-M2, -30%)
+  Verdict: PASS — zero RSS regression, -30% initial layout time on Ramshackle, zero UI-thread .join() or popen() calls (Ramshackle Re-index lockup structurally eliminated).

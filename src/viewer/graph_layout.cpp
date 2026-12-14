@@ -780,137 +780,11 @@ static void compute_struct_dims(const CodebaseIndex &idx, uint32_t si, uint32_t 
     out_h = std::max(by_bytes, by_fields);
 }
 
-struct LayoutSnapshot {
-    bool valid = false;
-    std::string index_path;
-    uint64_t gen_ts = 0;
-    uint32_t cp_root = INDEX_INVALID_IDX;
-    int cp_depth = 0;
-
-    std::vector<GraphNode> nodes;
-    std::vector<int> struct_to_node;
-    std::vector<int> func_to_node;
-    std::vector<AggEdge> agg_edges;
-    std::vector<std::vector<int>> node_adj_edges;
-    std::vector<ContainerBox> containers;
-    std::vector<int> orphan_nodes;
-    std::vector<FileAggEdge> file_agg_edges;
-    std::vector<ClusterHull> cluster_hulls;
-    std::vector<ClusterAggEdge> cluster_edges;
-    std::vector<TierBand> tier_bands;
-    int max_fn_loc = 1;
-    int cached_unused_count = 0;
-    std::vector<int> cached_entry_points;
-    std::vector<int> cached_top_structs;
-    std::vector<uint8_t> file_changed;
-    std::vector<uint8_t> node_changed;
-    std::vector<uint8_t> node_blast_radius;
-    int changed_file_count = 0;
-    int changed_node_count = 0;
-    std::string git_diff_summary;
-};
-
-static LayoutSnapshot s_layout_cache[5]; /* indexed by (int)ViewMode (1..4) */
-static std::mutex     s_layout_cache_mu;
-static std::thread    s_prewarm_thread;
-static std::atomic<bool> s_prewarm_cancel{false};
-
-void viewer_cancel_prewarm() {
-    s_prewarm_cancel.store(true);
-}
-
-void viewer_stop_prewarm() {
-    s_prewarm_cancel.store(true);
-    if (s_prewarm_thread.joinable()) s_prewarm_thread.join();
-    s_prewarm_cancel.store(false);
-}
-
-static void save_layout_snapshot(const ViewerState &st, LayoutSnapshot &sn) {
-    sn.valid = true;
-    sn.index_path = st.index_path;
-    sn.gen_ts = st.idx.generated_at;
-    sn.cp_root = st.codepath_root_fn;
-    sn.cp_depth = st.codepath_max_depth;
-    sn.nodes = st.nodes;
-    sn.struct_to_node = st.struct_to_node;
-    sn.func_to_node = st.func_to_node;
-    sn.agg_edges = st.agg_edges;
-    sn.node_adj_edges = st.node_adj_edges;
-    sn.containers = st.containers;
-    sn.orphan_nodes = st.orphan_nodes;
-    sn.file_agg_edges = st.file_agg_edges;
-    sn.cluster_hulls = st.cluster_hulls;
-    sn.cluster_edges = st.cluster_edges;
-    sn.tier_bands = st.tier_bands;
-    sn.max_fn_loc = st.max_fn_loc;
-    sn.cached_unused_count = st.cached_unused_count;
-    sn.cached_entry_points = st.cached_entry_points;
-    sn.cached_top_structs = st.cached_top_structs;
-    sn.file_changed = st.file_changed;
-    sn.node_changed = st.node_changed;
-    sn.node_blast_radius = st.node_blast_radius;
-    sn.changed_file_count = st.changed_file_count;
-    sn.changed_node_count = st.changed_node_count;
-    sn.git_diff_summary = st.git_diff_summary;
-}
-
-static bool restore_layout_snapshot(ViewerState &st, const LayoutSnapshot &sn) {
-    if (!sn.valid || sn.index_path != st.index_path || sn.gen_ts != st.idx.generated_at) return false;
-    if (st.view_mode == ViewMode::Codepath &&
-        (sn.cp_root != st.codepath_root_fn || sn.cp_depth != st.codepath_max_depth))
-        return false;
-    st.nodes = sn.nodes;
-    st.struct_to_node = sn.struct_to_node;
-    st.func_to_node = sn.func_to_node;
-    st.agg_edges = sn.agg_edges;
-    st.node_adj_edges = sn.node_adj_edges;
-    st.containers = sn.containers;
-    st.orphan_nodes = sn.orphan_nodes;
-    st.file_agg_edges = sn.file_agg_edges;
-    st.cluster_hulls = sn.cluster_hulls;
-    st.cluster_edges = sn.cluster_edges;
-    st.tier_bands = sn.tier_bands;
-    st.max_fn_loc = sn.max_fn_loc;
-    st.cached_unused_count = sn.cached_unused_count;
-    st.cached_entry_points = sn.cached_entry_points;
-    st.cached_top_structs = sn.cached_top_structs;
-    st.file_changed = sn.file_changed;
-    st.node_changed = sn.node_changed;
-    st.node_blast_radius = sn.node_blast_radius;
-    st.changed_file_count = sn.changed_file_count;
-    st.changed_node_count = sn.changed_node_count;
-    st.git_diff_summary = sn.git_diff_summary;
-
-    /* Re-apply selection by SID across view switches */
-    st.selected_node = -1;
-    st.focused_node = -1;
-    st.selected_edge = -1;
-    st.breadcrumbs.clear();
-    if (!st.selected_sid.empty()) {
-        for (size_t i = 0; i < st.nodes.size(); i++) {
-            const GraphNode &n = st.nodes[i];
-            const char *sid = n.is_struct ? st.idx.structs[n.row_idx].sid : st.idx.funcs[n.row_idx].sid;
-            if (st.selected_sid == sid) {
-                viewer_select_node(st, (int)i, false);
-                break;
-            }
-        }
-    }
-    return true;
-}
-
 void viewer_build_layout(ViewerState &st) {
     static const char *kModeNames[] = { "Codepath", "FileTU", "StructPrimacy", "Classes", "Activity" };
     int vm_slot = (int)st.view_mode;
     const char *mname = (vm_slot >= 0 && vm_slot <= 4) ? kModeNames[vm_slot] : "Unknown";
     MC_PROF_SCOPE_ARGS("layout_build_total", mname);
-    if (vm_slot >= 1 && vm_slot <= 4) {
-        MC_PROF_SCOPE("layout_cache_lookup");
-        std::lock_guard<std::mutex> lk(s_layout_cache_mu);
-        if (restore_layout_snapshot(st, s_layout_cache[vm_slot])) {
-            return;
-        }
-    }
     const CodebaseIndex &idx = st.idx;
     st.nodes.clear();
     st.containers.clear();
@@ -2991,48 +2865,21 @@ void viewer_build_layout(ViewerState &st) {
     }
 
     { MC_PROF_SCOPE("layout_boundaries"); viewer_analyze_boundaries(st); }
-    { MC_PROF_SCOPE("layout_targets");    viewer_discover_targets(st); }
-    { MC_PROF_SCOPE("layout_git_diff");   viewer_refresh_git_diff(st); }
-
-    if (vm_slot >= 1 && vm_slot <= 4) {
-        std::lock_guard<std::mutex> lk(s_layout_cache_mu);
-        save_layout_snapshot(st, s_layout_cache[vm_slot]);
+    if (st.targets.empty()) {
+        MC_PROF_SCOPE("layout_targets");
+        viewer_discover_targets(st);
     }
-}
-
-void viewer_start_prewarm(const ViewerState &st) {
-    viewer_stop_prewarm();
-    if (st.idx.file_count == 0) return;
-
-    /* Snapshot read-only inputs for background worker (idx pointer stays valid until viewer_stop_prewarm!) */
-    CodebaseIndex idx_copy = st.idx;
-    std::string index_path = st.index_path;
-    std::string project_dir = st.project_dir;
-    auto file_includes = st.file_includes;
-    ViewMode cur_mode = st.view_mode;
-
-    s_prewarm_thread = std::thread([idx_copy, index_path, project_dir, file_includes, cur_mode]() {
-        mc_prof_thread_name("Prewarm");
-        MC_PROF_SCOPE("prewarm_total");
-        const ViewMode order[3] = { ViewMode::StructPrimacy, ViewMode::Classes, ViewMode::FileTU };
-        for (ViewMode vm : order) {
-            if (s_prewarm_cancel.load()) break;
-            if (vm == cur_mode) continue;
-            {
-                std::lock_guard<std::mutex> lk(s_layout_cache_mu);
-                const auto &sn = s_layout_cache[(int)vm];
-                if (sn.valid && sn.index_path == index_path && sn.gen_ts == idx_copy.generated_at)
-                    continue;
+    /* Re-apply selection by SID across view switches */
+    if (!st.selected_sid.empty() && st.selected_node < 0) {
+        for (size_t i = 0; i < st.nodes.size(); i++) {
+            const GraphNode &n = st.nodes[i];
+            const char *sid = n.is_struct ? st.idx.structs[n.row_idx].sid : st.idx.funcs[n.row_idx].sid;
+            if (st.selected_sid == sid) {
+                viewer_select_node(st, (int)i, false);
+                break;
             }
-            ViewerState tmp;
-            tmp.idx = idx_copy;
-            tmp.index_path = index_path;
-            tmp.project_dir = project_dir;
-            tmp.file_includes = file_includes;
-            tmp.view_mode = vm;
-            viewer_build_layout(tmp);
         }
-    });
+    }
 }
 
 static bool is_io_sink_name(const char *name) {

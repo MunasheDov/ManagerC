@@ -416,9 +416,7 @@ bool viewer_file_passes_filter(const ViewerState &st, uint32_t file_idx);
 bool viewer_node_passes_filter(const ViewerState &st, int node_idx);
 bool viewer_container_passes_filter(const ViewerState &st, const ContainerBox &c);
 const char *viewer_lens_name(ColorLens lens);
-void viewer_start_prewarm(const ViewerState &st);
-void viewer_cancel_prewarm();
-void viewer_stop_prewarm();
+/* Layout (no background prewarm cache; computed fresh on demand or WorkPool) */
 void viewer_fit_view(ViewerState &st, float canvas_w, float canvas_h);
 void viewer_rebuild_prompt(ViewerState &st);
 bool viewer_edge_endpoints(const ViewerState &st, const EdgeRow &ed, int &from_n, int &to_n);
@@ -471,6 +469,7 @@ void viewer_draw_canvas(ViewerState &st);
 
 /* Baked multi-size fonts + git_diff.cpp */
 void viewer_refresh_git_diff(ViewerState &st);
+void viewer_refresh_git_diff_cancellable(ViewerState &st, const volatile int *cancel_flag);
 
 /* panels.cpp */
 void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h);

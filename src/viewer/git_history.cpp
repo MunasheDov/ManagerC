@@ -4,6 +4,7 @@
  */
 #include "viewer_state.h"
 #include "mc_prof.h"
+#include "os_proc.h"
 #include "imgui.h"
 #include <algorithm>
 #include <atomic>
@@ -26,15 +27,6 @@
 
 namespace fs = std::filesystem;
 
-static std::string sh_quote(const std::string &s) {
-    std::string out = "'";
-    for (char c : s) {
-        if (c == '\'') out += "'\\''";
-        else out += c;
-    }
-    out += "'";
-    return out;
-}
 
 static bool is_agent_author(const std::string &name, const std::string &email) {
     auto low = [](const std::string &s) {
@@ -93,16 +85,16 @@ static std::string normalize_numstat_path(const std::string &raw) {
 /* ---------- Async Worker State ---------- */
 
 struct GitHistoryJob {
-    std::thread worker;
     std::mutex mu;
     std::atomic<bool> running{false};
     std::atomic<bool> completed{false};
+    std::atomic<int>  cancel_flag{0};
     uint64_t gen = 0;
     GitHistoryState result;
 };
 
 static GitHistoryJob g_hist_job;
-static uint64_t g_hist_gen = 0;
+static std::atomic<uint64_t> g_hist_gen{0};
 
 /* ---------- Async Background Blame Worker (zero UI-thread stalls!) ---------- */
 
@@ -161,44 +153,64 @@ static void blame_worker_loop() {
         if (req.abs_path.size() > rpre.size() && req.abs_path.compare(0, rpre.size(), rpre) == 0) {
             std::string rel = req.abs_path.substr(rpre.size());
             MC_PROF_SCOPE_ARGS("git_blame_file", rel.c_str());
-            std::string cmd = "GIT_TERMINAL_PROMPT=0 git -C " + sh_quote(req.git_root) +
-                              " blame --porcelain -- " + sh_quote(rel) + " 2>/dev/null";
-            FILE *fp = popen(cmd.c_str(), "r");
-            if (fp) {
-                struct CInfo { std::string sh, auth, sum; int64_t ts = 0; };
-                std::unordered_map<std::string, CInfo> cinfo;
-                char line[2048];
-                std::string cur_hash;
-                int cur_ln = 0;
-                while (fgets(line, sizeof(line), fp)) {
-                    size_t len = strlen(line);
-                    while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
-                    if (len == 0) continue;
-                    if (line[0] == '\t') {
-                        if (cur_ln > 0 && !cur_hash.empty()) {
-                            if ((int)res.lines.size() < cur_ln) res.lines.resize((size_t)cur_ln);
-                            const auto &ci = cinfo[cur_hash];
-                            res.lines[cur_ln - 1] = { ci.sh, ci.auth, ci.ts, ci.sum };
+            const char *argv[] = { "git", "--no-optional-locks", "blame", "--porcelain", "--", rel.c_str(), nullptr };
+            OsProcOpts opts = {};
+            opts.cwd = req.git_root.c_str();
+            opts.timeout_ms = 5000;
+            opts.max_bytes = 8u * 1024u * 1024u;
+            opts.git_safe_env = 1;
+            OsProcResult pres;
+            if (os_proc_run(argv, &opts, &pres)) {
+                if (pres.out && pres.len > 0) {
+                    struct CInfo { std::string sh, auth, sum; int64_t ts = 0; };
+                    std::unordered_map<std::string, CInfo> cinfo;
+                    std::string cur_hash;
+                    int cur_ln = 0;
+                    size_t pos = 0;
+                    while (pos < pres.len) {
+                        size_t s = pos;
+                        while (pos < pres.len && pres.out[pos] != '\n') pos++;
+                        size_t e = pos;
+                        if (e > s && pres.out[e - 1] == '\r') e--;
+                        if (pos < pres.len && pres.out[pos] == '\n') pos++;
+                        size_t len = e - s;
+                        if (len == 0) continue;
+                        const char *line = pres.out + s;
+                        if (line[0] == '\t') {
+                            if (cur_ln > 0 && !cur_hash.empty()) {
+                                if ((int)res.lines.size() < cur_ln) res.lines.resize((size_t)cur_ln);
+                                const auto &ci = cinfo[cur_hash];
+                                res.lines[cur_ln - 1] = { ci.sh, ci.auth, ci.ts, ci.sum };
+                            }
+                            cur_ln = 0;
+                            continue;
                         }
-                        cur_ln = 0;
-                        continue;
-                    }
-                    if (len >= 42 && isxdigit((unsigned char)line[0]) && line[40] == ' ') {
-                        cur_hash.assign(line, 40);
-                        int o = 0, f = 0;
-                        sscanf(line + 41, "%d %d", &o, &f);
-                        cur_ln = f;
-                        if (cinfo.find(cur_hash) == cinfo.end()) {
-                            CInfo ci; ci.sh = cur_hash.substr(0, 7);
-                            cinfo[cur_hash] = std::move(ci);
+                        if (len >= 42 && isxdigit((unsigned char)line[0]) && line[40] == ' ') {
+                            cur_hash.assign(line, 40);
+                            int o = 0, f = 0;
+                            char nbuf[64];
+                            size_t nl = (len - 41 < sizeof(nbuf) - 1) ? (len - 41) : (sizeof(nbuf) - 1);
+                            memcpy(nbuf, line + 41, nl); nbuf[nl] = '\0';
+                            sscanf(nbuf, "%d %d", &o, &f);
+                            cur_ln = f;
+                            if (cinfo.find(cur_hash) == cinfo.end()) {
+                                CInfo ci; ci.sh = cur_hash.substr(0, 7);
+                                cinfo[cur_hash] = std::move(ci);
+                            }
+                        } else if (!cur_hash.empty()) {
+                            if (len > 7 && memcmp(line, "author ", 7) == 0)
+                                cinfo[cur_hash].auth.assign(line + 7, len - 7);
+                            else if (len > 12 && memcmp(line, "author-time ", 12) == 0) {
+                                char tbuf[32];
+                                size_t tl = (len - 12 < sizeof(tbuf) - 1) ? (len - 12) : (sizeof(tbuf) - 1);
+                                memcpy(tbuf, line + 12, tl); tbuf[tl] = '\0';
+                                cinfo[cur_hash].ts = std::strtoll(tbuf, nullptr, 10);
+                            } else if (len > 8 && memcmp(line, "summary ", 8) == 0)
+                                cinfo[cur_hash].sum.assign(line + 8, len - 8);
                         }
-                    } else if (!cur_hash.empty()) {
-                        if (strncmp(line, "author ", 7) == 0) cinfo[cur_hash].auth = line + 7;
-                        else if (strncmp(line, "author-time ", 12) == 0) cinfo[cur_hash].ts = std::strtoll(line + 12, nullptr, 10);
-                        else if (strncmp(line, "summary ", 8) == 0) cinfo[cur_hash].sum = line + 8;
                     }
                 }
-                pclose(fp);
+                os_proc_free(&pres);
             }
         }
         {
@@ -209,8 +221,9 @@ static void blame_worker_loop() {
 }
 
 void viewer_stop_git_history() {
-    if (g_hist_job.worker.joinable()) g_hist_job.worker.join();
-    g_hist_job.running.store(false);
+    /* Non-blocking cancel: never join worker threads on the UI thread! */
+    g_hist_gen.fetch_add(1);
+    g_hist_job.cancel_flag.store(1);
     g_hist_job.completed.store(false);
     {
         std::lock_guard<std::mutex> lk(g_blame.mu);
@@ -220,9 +233,7 @@ void viewer_stop_git_history() {
         g_blame.queued_gen.clear();
     }
     g_blame.cv.notify_all();
-    if (g_blame.th.joinable()) g_blame.th.join();
     g_blame.running = false;
-    g_blame.stop_flag = false;
 }
 
 static void reset_blame_queue_nonblocking() {
@@ -360,10 +371,9 @@ void viewer_recompute_history_metrics(ViewerState &st) {
 }
 
 void viewer_start_git_history(ViewerState &st, int max_commits) {
-    /* Non-blocking reset of blame queue; only join history worker if still running */
+    /* Non-blocking cancel of any prior history/blame job (zero .join() on UI thread!) */
     reset_blame_queue_nonblocking();
-    if (g_hist_job.worker.joinable()) g_hist_job.worker.join();
-    g_hist_job.running.store(false);
+    g_hist_job.cancel_flag.store(1);
     g_hist_job.completed.store(false);
 
     st.git_history = GitHistoryState();
@@ -392,14 +402,18 @@ void viewer_start_git_history(ViewerState &st, int max_commits) {
         }
     }
 
-    uint64_t my_gen = ++g_hist_gen;
-    g_hist_job.gen = my_gen;
+    uint64_t my_gen = g_hist_gen.fetch_add(1) + 1;
+    {
+        std::lock_guard<std::mutex> lk(g_hist_job.mu);
+        g_hist_job.gen = my_gen;
+    }
+    g_hist_job.cancel_flag.store(0);
     g_hist_job.completed.store(false);
     g_hist_job.running.store(true);
     st.git_history.loading = true;
     float tau_days = st.git_history.tau_days;
 
-    g_hist_job.worker = std::thread([proj, file_paths, file_loc, file_in_deg, max_commits, tau_days, my_gen]() {
+    std::thread([proj, file_paths, file_loc, file_in_deg, max_commits, tau_days, my_gen]() {
         mc_prof_thread_name("GitHistory");
         MC_PROF_SCOPE("git_history_total");
         auto t0 = std::chrono::steady_clock::now();
@@ -410,22 +424,28 @@ void viewer_start_git_history(ViewerState &st, int max_commits) {
         res.file_stats.resize(file_paths.size());
         res.file_blame.resize(file_paths.size());
 
+        OsProcOpts base_opts = {};
+        base_opts.cwd = proj.c_str();
+        base_opts.timeout_ms = 5000;
+        base_opts.max_bytes = 64 * 1024;
+        base_opts.git_safe_env = 1;
+        base_opts.cancel_flag = reinterpret_cast<const volatile int *>(&g_hist_job.cancel_flag);
+
         /* 1. Find git repo top-level */
         {
             MC_PROF_SCOPE("git_hist_rev_parse");
-            std::string top_cmd = "git -C " + sh_quote(proj) + " rev-parse --show-toplevel 2>/dev/null";
-            FILE *fp = popen(top_cmd.c_str(), "r");
-            if (fp) {
-                char buf[1024];
-                if (fgets(buf, sizeof(buf), fp)) {
-                    size_t l = strlen(buf);
-                    while (l > 0 && (buf[l - 1] == '\n' || buf[l - 1] == '\r')) buf[--l] = '\0';
-                    res.git_root = buf;
+            const char *argv[] = { "git", "--no-optional-locks", "rev-parse", "--show-toplevel", nullptr };
+            OsProcResult pres;
+            if (os_proc_run(argv, &base_opts, &pres)) {
+                if (pres.exit_code == 0 && pres.out && pres.len > 0) {
+                    res.git_root.assign(pres.out, pres.len);
+                    while (!res.git_root.empty() && (res.git_root.back() == '\n' || res.git_root.back() == '\r'))
+                        res.git_root.pop_back();
                 }
-                pclose(fp);
+                os_proc_free(&pres);
             }
         }
-        if (res.git_root.empty()) {
+        if (res.git_root.empty() || g_hist_gen.load() != my_gen) {
             res.is_git_repo = false;
             res.ready = true;
             res.last_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -433,11 +453,12 @@ void viewer_start_git_history(ViewerState &st, int max_commits) {
             if (g_hist_job.gen == my_gen) {
                 g_hist_job.result = std::move(res);
                 g_hist_job.completed.store(true);
+                g_hist_job.running.store(false);
             }
-            g_hist_job.running.store(false);
             return;
         }
         res.is_git_repo = true;
+        base_opts.cwd = res.git_root.c_str();
 
         /* Map repo-relative paths -> file_idx */
         std::unordered_map<std::string, int> rel_to_fid;
@@ -456,13 +477,11 @@ void viewer_start_git_history(ViewerState &st, int max_commits) {
         bool is_promisor = false;
         {
             MC_PROF_SCOPE("git_hist_check_partial");
-            std::string pcmd = "GIT_TERMINAL_PROMPT=0 git -C " + sh_quote(res.git_root) +
-                               " config --get extensions.partialclone 2>/dev/null";
-            FILE *pfp = popen(pcmd.c_str(), "r");
-            if (pfp) {
-                char pb[64];
-                if (fgets(pb, sizeof(pb), pfp) && pb[0] != '\n' && pb[0] != '\0') is_promisor = true;
-                pclose(pfp);
+            const char *argv[] = { "git", "--no-optional-locks", "config", "--get", "extensions.partialclone", nullptr };
+            OsProcResult pres;
+            if (os_proc_run(argv, &base_opts, &pres)) {
+                if (pres.exit_code == 0 && pres.out && pres.len > 0 && pres.out[0] != '\n') is_promisor = true;
+                os_proc_free(&pres);
             }
         }
         res.is_partial_clone = is_promisor;
@@ -470,22 +489,38 @@ void viewer_start_git_history(ViewerState &st, int max_commits) {
         /* 2. Single-shot git log (--numstat on full clones, --name-status on partial clones) */
         {
             MC_PROF_SCOPE_ARGS("git_hist_git_log", is_promisor ? "name-status" : "numstat");
-            char log_cmd[2048];
-            snprintf(log_cmd, sizeof(log_cmd),
-                     "GIT_TERMINAL_PROMPT=0 git -C %s log -n %d %s --date=unix --format=\"COMMIT%%x09%%H%%x09%%at%%x09%%an%%x09%%ae%%x09%%s\" 2>/dev/null",
-                     sh_quote(res.git_root).c_str(), max_commits,
-                     is_promisor ? "--name-status" : "--numstat");
-            FILE *lfp = popen(log_cmd, "r");
-        std::unordered_map<std::string, int> author_map;
-        if (lfp) {
-            char line[4096];
-            CommitMeta *cur_cm = nullptr;
-            while (fgets(line, sizeof(line), lfp)) {
-                size_t len = strlen(line);
-                while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
-                if (len == 0) continue;
+            char nbuf[32];
+            snprintf(nbuf, sizeof(nbuf), "%d", max_commits);
+            const char *argv[] = {
+                "git", "--no-optional-locks", "log", "-n", nbuf,
+                is_promisor ? "--name-status" : "--numstat",
+                "--date=unix",
+                "--format=COMMIT%x09%H%x09%at%x09%an%x09%ae%x09%s",
+                nullptr
+            };
+            OsProcOpts log_opts = base_opts;
+            log_opts.timeout_ms = 15000;
+            log_opts.max_bytes = 16u * 1024u * 1024u;
+            OsProcResult lres;
+            std::unordered_map<std::string, int> author_map;
+            if (os_proc_run(argv, &log_opts, &lres)) {
+                if (lres.out && lres.len > 0) {
+                    CommitMeta *cur_cm = nullptr;
+                    size_t pos = 0;
+                    while (pos < lres.len) {
+                        size_t ls = pos;
+                        while (pos < lres.len && lres.out[pos] != '\n') pos++;
+                        size_t le = pos;
+                        if (le > ls && lres.out[le - 1] == '\r') le--;
+                        if (pos < lres.len && lres.out[pos] == '\n') pos++;
+                        size_t len = le - ls;
+                        if (len == 0) continue;
+                        char line[4096];
+                        size_t cl = len < sizeof(line) - 1 ? len : sizeof(line) - 1;
+                        memcpy(line, lres.out + ls, cl);
+                        line[cl] = '\0';
 
-                if (len > 7 && strncmp(line, "COMMIT\t", 7) == 0) {
+                        if (cl > 7 && strncmp(line, "COMMIT\t", 7) == 0) {
                     /* COMMIT \t hash \t ts \t author_name \t author_email \t subject */
                     CommitMeta cm;
                     const char *p = line + 7;
@@ -559,11 +594,13 @@ void viewer_start_git_history(ViewerState &st, int max_commits) {
                         res.authors[cur_cm->author_idx].total_lines_touched += add + del;
                     cur_cm->deltas.push_back(std::move(fd));
                 }
+                    }
+                }
+                os_proc_free(&lres);
             }
-            pclose(lfp);
-        }
         }
 
+        if (g_hist_gen.load() != my_gen) return;
         if (res.commits.size() <= 1) res.shallow_clone = true;
         {
             MC_PROF_SCOPE("git_hist_compute_metrics");
@@ -576,9 +613,9 @@ void viewer_start_git_history(ViewerState &st, int max_commits) {
         if (g_hist_job.gen == my_gen) {
             g_hist_job.result = std::move(res);
             g_hist_job.completed.store(true);
+            g_hist_job.running.store(false);
         }
-        g_hist_job.running.store(false);
-    });
+    }).detach();
 }
 
 void viewer_poll_git_history(ViewerState &st) {
@@ -658,7 +695,7 @@ const FileBlameCache *viewer_get_file_blame(ViewerState &st, uint32_t file_idx) 
     if (!g_blame.running) {
         g_blame.stop_flag = false;
         g_blame.running = true;
-        g_blame.th = std::thread(blame_worker_loop);
+        std::thread(blame_worker_loop).detach();
     }
     g_blame.q.push_back({ g_hist_gen, file_idx, st.git_history.git_root, st.idx.files[file_idx].path, mtime });
     g_blame.cv.notify_one();
