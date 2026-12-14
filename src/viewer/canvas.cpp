@@ -189,13 +189,30 @@ static void draw_note_pill(ImDrawList *dl, ImFont *font, float font_sz, ImVec2 t
 
 static void draw_curved_edge(ImDrawList *dl, ImVec2 p0, ImVec2 p1, ImU32 col, float thick, bool dashed,
                              const char *label, bool show_arrow, const char *note_pill = nullptr,
-                             ImFont *pill_font = nullptr) {
+                             ImFont *pill_font = nullptr, float progress = 1.0f) {
     float dx = p1.x - p0.x, dy = p1.y - p0.y;
     float dist = std::hypot(dx, dy);
-    if (dist < 2.0f) return;
+    if (dist < 2.0f || progress <= 0.01f) return;
+    progress = std::max(0.0f, std::min(1.0f, progress));
 
     ImVec2 c0, c1, mid;
     curved_edge_ctrl(p0, p1, c0, c1, mid);
+
+    /* De Casteljau cubic subdivision for sprouting/retracting timeline animation */
+    ImVec2 dc0 = c0, dc1 = c1, dp1 = p1;
+    if (progress < 0.995f) {
+        auto lerpv = [](ImVec2 a, ImVec2 b, float t) {
+            return ImVec2(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+        };
+        ImVec2 q0 = lerpv(p0, c0, progress);
+        ImVec2 q1 = lerpv(c0, c1, progress);
+        ImVec2 q2 = lerpv(c1, p1, progress);
+        ImVec2 r0 = lerpv(q0, q1, progress);
+        ImVec2 r1 = lerpv(q1, q2, progress);
+        dc0 = q0;
+        dc1 = r0;
+        dp1 = lerpv(r0, r1, progress);
+    }
 
     if (dashed) {
         const int segs = 12;
@@ -204,17 +221,22 @@ static void draw_curved_edge(ImDrawList *dl, ImVec2 p0, ImVec2 p1, ImU32 col, fl
             float t = (float)s / segs;
             float u = 1.0f - t;
             ImVec2 cur(
-                u*u*u*p0.x + 3*u*u*t*c0.x + 3*u*t*t*c1.x + t*t*t*p1.x,
-                u*u*u*p0.y + 3*u*u*t*c0.y + 3*u*t*t*c1.y + t*t*t*p1.y
+                u*u*u*p0.x + 3*u*u*t*dc0.x + 3*u*t*t*dc1.x + t*t*t*dp1.x,
+                u*u*u*p0.y + 3*u*u*t*dc0.y + 3*u*t*t*dc1.y + t*t*t*dp1.y
             );
             if ((s & 1) == 1) dl->AddLine(prev, cur, col, thick);
             prev = cur;
         }
     } else {
-        dl->AddBezierCubic(p0, c0, c1, p1, col, thick, 14);
+        dl->AddBezierCubic(p0, dc0, dc1, dp1, col, thick, 14);
     }
 
-    bool has_note = (note_pill && note_pill[0]);
+    if (progress < 0.96f && progress > 0.04f) {
+        /* Subtle glowing tip while sprouting into or retracting out of existence */
+        dl->AddCircleFilled(dp1, std::max(2.2f, thick * 1.35f), col);
+    }
+
+    bool has_note = (note_pill && note_pill[0] && progress > 0.65f);
     if (has_note) {
         dl->AddCircleFilled(mid, 5.5f, IM_COL32(250, 202, 68, 248));
         dl->AddCircle(mid, 5.5f, IM_COL32(24, 20, 12, 255), 0, 1.4f);
@@ -228,7 +250,7 @@ static void draw_curved_edge(ImDrawList *dl, ImVec2 p0, ImVec2 p1, ImU32 col, fl
         dl->AddText(pf, psz, ImVec2(b0.x + 5.0f, b0.y + 1.5f), IM_COL32(22, 20, 14, 255), note_pill);
     }
 
-    if (show_arrow) {
+    if (show_arrow && progress > 0.55f) {
         ImVec2 tan(c1.x - c0.x + (p1.x - p0.x) * 0.25f, c1.y - c0.y + (p1.y - p0.y) * 0.25f);
         draw_arrow_head(dl, ImVec2(mid.x - tan.x, mid.y - tan.y), mid, col, 7.0f);
         if (label && label[0]) {
@@ -1302,10 +1324,29 @@ void viewer_draw_canvas(ViewerState &st) {
         int edge_hov_h = st.show_hover_edges ? active_hull : -1;
         if (st.show_file_edges && !st.cluster_edges.empty() && edge_hov_c < 0) {
             MC_PROF_SCOPE("canvas_macro_edges");
+            std::vector<float> hull_alpha;
+            if (tl_active) {
+                hull_alpha.assign(st.cluster_hulls.size(), 0.0f);
+                for (const auto &c : st.containers) {
+                    uint32_t cfid = container_file_idx(c);
+                    float fa = (cfid < st.timeline.file_alpha.size()) ? st.timeline.file_alpha[cfid] : 1.0f;
+                    for (size_t hi = 0; hi < st.cluster_hulls.size(); hi++) {
+                        if (st.cluster_hulls[hi].cluster_id == c.cluster_id) {
+                            if (fa > hull_alpha[hi]) hull_alpha[hi] = fa;
+                            break;
+                        }
+                    }
+                }
+            }
             int idle_ce = 0;
             for (const auto &ce : st.cluster_edges) {
                 if (ce.from_hull < 0 || ce.to_hull < 0 ||
                     ce.from_hull >= (int)st.cluster_hulls.size() || ce.to_hull >= (int)st.cluster_hulls.size()) continue;
+                float edge_prog = 1.0f;
+                if (tl_active && !hull_alpha.empty()) {
+                    edge_prog = std::min(hull_alpha[ce.from_hull], hull_alpha[ce.to_hull]);
+                    if (edge_prog < 0.02f) continue;
+                }
                 const auto &ha = st.cluster_hulls[ce.from_hull];
                 const auto &hb = st.cluster_hulls[ce.to_hull];
                 bool incident = (edge_hov_h >= 0) && (ce.from_hull == edge_hov_h || ce.to_hull == edge_hov_h);
@@ -1329,7 +1370,7 @@ void viewer_draw_canvas(ViewerState &st) {
                     (p0.y < origin.y && p1.y < origin.y) || (p0.y > clip_max.y && p1.y > clip_max.y)) continue;
                 if (edge_hov_h < 0) idle_ce++;
 
-                int alpha = incident ? 235 : 76;
+                int alpha = (int)((incident ? 235 : 76) * edge_prog);
                 ImU32 col = ce.is_backedge ? IM_COL32(245, 165, 65, alpha)
                           : (ce.mutate_count > 0 && ce.mutate_count * 2 >= ce.call_count) ? IM_COL32(235, 102, 96, alpha)
                           : (ce.read_count > ce.call_count) ? IM_COL32(95, 178, 245, alpha)
@@ -1341,7 +1382,7 @@ void viewer_draw_canvas(ViewerState &st) {
                 else if (ce.call_count > 0) snprintf(elbl, sizeof(elbl), "%dC", ce.call_count);
                 else snprintf(elbl, sizeof(elbl), "%dR", ce.read_count);
                 draw_curved_edge(dl, p0, p1, col, thick, ce.is_backedge,
-                                 incident ? elbl : nullptr, incident, nullptr, sf);
+                                 incident ? elbl : nullptr, incident, nullptr, sf, edge_prog);
             }
         }
         if (st.show_file_edges && !st.file_agg_edges.empty() &&
@@ -1355,10 +1396,19 @@ void viewer_draw_canvas(ViewerState &st) {
                 bool in_b = viewer_container_in_active_target(st, cb);
                 if ((!in_a || !in_b) && st.hide_out_of_target) continue;
                 if (st.filters.hide_filtered && (!viewer_container_passes_filter(st, ca) || !viewer_container_passes_filter(st, cb))) continue;
+                float edge_prog = 1.0f;
+                bool edge_dim = false;
                 if (tl_active) {
                     uint32_t fa = container_file_idx(ca), fb = container_file_idx(cb);
-                    if ((fa < st.timeline.file_alpha.size() && st.timeline.file_alpha[fa] < 0.05f) ||
-                        (fb < st.timeline.file_alpha.size() && st.timeline.file_alpha[fb] < 0.05f)) continue;
+                    float a_al = (fa < st.timeline.file_alpha.size()) ? st.timeline.file_alpha[fa] : 1.0f;
+                    float b_al = (fb < st.timeline.file_alpha.size()) ? st.timeline.file_alpha[fb] : 1.0f;
+                    edge_prog = std::min(a_al, b_al);
+                    if (edge_prog < 0.02f) continue;
+                    if (st.timeline.dim_unaffected || st.color_lens == ColorLens::DiffStatus) {
+                        bool ta = (fa < st.timeline.file_touched.size() && st.timeline.file_touched[fa] != 0);
+                        bool tb = (fb < st.timeline.file_touched.size() && st.timeline.file_touched[fb] != 0);
+                        if (!ta && !tb) edge_dim = true;
+                    }
                 }
 
                 bool incident = (edge_hov_c >= 0) &&
@@ -1390,6 +1440,8 @@ void viewer_draw_canvas(ViewerState &st) {
 
                 int idle_alpha = (st.view_mode == ViewMode::StructPrimacy || st.view_mode == ViewMode::Classes) ? 42 : 96;
                 int alpha = (!in_a || !in_b) ? 24 : (incident ? 235 : idle_alpha);
+                if (edge_dim && !incident) alpha = std::min(alpha, 24);
+                alpha = (int)(alpha * edge_prog);
                 ImU32 col;
                 if (fe.is_backedge) {
                     col = IM_COL32(245, 165, 65, alpha);
@@ -1402,7 +1454,7 @@ void viewer_draw_canvas(ViewerState &st) {
                 }
                 float thick = incident ? std::min(3.8f, 1.8f + std::log2f(1.0f + (float)fe.total_weight) * 0.45f)
                                        : std::min(2.8f, 1.1f + std::log2f(1.0f + (float)fe.total_weight) * 0.30f);
-                draw_curved_edge(dl, p0, p1, col, thick, fe.is_backedge, nullptr, incident);
+                draw_curved_edge(dl, p0, p1, col, thick, fe.is_backedge, nullptr, incident, nullptr, nullptr, edge_prog);
             }
         }
 
@@ -2250,6 +2302,13 @@ void viewer_draw_canvas(ViewerState &st) {
         auto test_edge_idx = [&](size_t i) {
             const AggEdge &ae = st.agg_edges[i];
             if (node_hidden(ae.from_node) || node_hidden(ae.to_node)) return;
+            if (tl_active) {
+                const GraphNode &na = st.nodes[ae.from_node], &nb = st.nodes[ae.to_node];
+                uint32_t fa = na.is_struct ? st.idx.structs[na.row_idx].file_idx : st.idx.funcs[na.row_idx].file_idx;
+                uint32_t fb = nb.is_struct ? st.idx.structs[nb.row_idx].file_idx : st.idx.funcs[nb.row_idx].file_idx;
+                if ((fa < st.timeline.file_alpha.size() && st.timeline.file_alpha[fa] < 0.05f) ||
+                    (fb < st.timeline.file_alpha.size() && st.timeline.file_alpha[fb] < 0.05f)) return;
+            }
             bool incident = (st.focused_node >= 0) &&
                             (ae.from_node == st.focused_node || ae.to_node == st.focused_node);
             bool visible = incident || st.show_all_edges || is_codepath ||
@@ -2279,6 +2338,26 @@ void viewer_draw_canvas(ViewerState &st) {
     auto draw_edge_idx = [&](size_t i, bool want_incident) {
         const AggEdge &ae = st.agg_edges[i];
         if (node_hidden(ae.from_node) || node_hidden(ae.to_node)) return;
+        float edge_prog = 1.0f;
+        bool tl_edge_dim = false;
+        if (tl_active) {
+            const GraphNode &na = st.nodes[ae.from_node], &nb = st.nodes[ae.to_node];
+            uint32_t fa = na.is_struct ? st.idx.structs[na.row_idx].file_idx : st.idx.funcs[na.row_idx].file_idx;
+            uint32_t fb = nb.is_struct ? st.idx.structs[nb.row_idx].file_idx : st.idx.funcs[nb.row_idx].file_idx;
+            float a_al = (fa < st.timeline.file_alpha.size()) ? st.timeline.file_alpha[fa] : 1.0f;
+            float b_al = (fb < st.timeline.file_alpha.size()) ? st.timeline.file_alpha[fb] : 1.0f;
+            edge_prog = std::min(a_al, b_al);
+            if (edge_prog < 0.02f) return;
+            if (st.timeline.dim_unaffected || st.color_lens == ColorLens::DiffStatus) {
+                bool ta = st.timeline.node_deltas_ready
+                        ? ((size_t)ae.from_node < st.timeline.node_deltas.size() && st.timeline.node_deltas[ae.from_node].status != 0)
+                        : (fa < st.timeline.file_touched.size() && st.timeline.file_touched[fa] != 0);
+                bool tb = st.timeline.node_deltas_ready
+                        ? ((size_t)ae.to_node < st.timeline.node_deltas.size() && st.timeline.node_deltas[ae.to_node].status != 0)
+                        : (fb < st.timeline.file_touched.size() && st.timeline.file_touched[fb] != 0);
+                if (!ta && !tb) tl_edge_dim = true;
+            }
+        }
         bool incident = (st.focused_node >= 0) &&
                         (ae.from_node == st.focused_node || ae.to_node == st.focused_node);
         bool is_sel = ((int)ae.first_edge_idx == st.selected_edge);
@@ -2298,15 +2377,19 @@ void viewer_draw_canvas(ViewerState &st) {
         bool is_hov_e = ((int)i == hov_agg_edge);
         bool is_wall = (i < st.edge_wall_crossing.size() && st.edge_wall_crossing[i] != 0) &&
                        (st.color_lens == ColorLens::DiffStatus || st.filter_changed_only);
-        bool dim = (st.focused_node >= 0) ? (!incident && !is_sel && !has_note && !is_wall) : (!st.show_all_edges && !is_codepath && !has_note && !is_wall);
+        bool dim = tl_edge_dim || ((st.focused_node >= 0) ? (!incident && !is_sel && !has_note && !is_wall) : (!st.show_all_edges && !is_codepath && !has_note && !is_wall));
         ImU32 col = is_wall ? IM_COL32(92, 236, 148, 235)
                   : (ae.is_backedge ? IM_COL32(235, 165, 68, dim ? 55 : 210) : edge_color_u32(ae.kind, is_sel || is_hov_e, dim));
+        if (edge_prog < 0.995f) {
+            int orig_a = (int)((col >> IM_COL32_A_SHIFT) & 0xFF);
+            col = (col & ~(0xFFu << IM_COL32_A_SHIFT)) | ((ImU32)((int)(orig_a * edge_prog)) << IM_COL32_A_SHIFT);
+        }
         float thick = (is_sel || is_hov_e) ? 3.2f : (is_wall ? 2.4f : (incident ? 2.2f : (has_note ? 2.4f : (is_codepath ? 1.5f : 1.1f))));
         bool dashed = (ae.kind == EDGE_CALLBACK || ae.kind == EDGE_INDIRECT || ae.is_backedge);
         const char *lbl = (is_sel || is_hov_e) ? ae.label : nullptr;
         std::string epill = has_note ? format_note_pill(en_it->second.first_note, en_it->second.count) : "";
         draw_curved_edge(dl, p0, p1, col, thick, dashed, lbl, incident || is_sel || is_hov_e || has_note,
-                         has_note ? epill.c_str() : nullptr, sub_font);
+                         has_note ? epill.c_str() : nullptr, sub_font, edge_prog);
     };
 
     struct HoveredFieldInfo {
