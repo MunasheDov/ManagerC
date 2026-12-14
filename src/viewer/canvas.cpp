@@ -253,6 +253,46 @@ static float dist_point_to_seg(ImVec2 p, ImVec2 a, ImVec2 b) {
     return std::hypot(p.x - (a.x + t * vx), p.y - (a.y + t * vy));
 }
 
+static inline float srgb_to_lin(float c) {
+    return (c <= 0.04045f) ? (c / 12.92f) : std::pow((c + 0.055f) / 1.055f, 2.4f);
+}
+static inline float lin_to_srgb(float c) {
+    c = std::max(0.0f, std::min(1.0f, c));
+    return (c <= 0.0031308f) ? (12.92f * c) : (1.055f * std::pow(c, 1.0f / 2.4f) - 0.055f);
+}
+static void srgb_to_oklab(float r, float g, float b, float &L, float &a, float &ob) {
+    float lr = srgb_to_lin(r), lg = srgb_to_lin(g), lb = srgb_to_lin(b);
+    float l = std::cbrtf(0.4122214708f * lr + 0.5363325363f * lg + 0.0514459929f * lb);
+    float m = std::cbrtf(0.2119034982f * lr + 0.6806995451f * lg + 0.1073969566f * lb);
+    float s = std::cbrtf(0.0883024619f * lr + 0.2817188376f * lg + 0.6299787005f * lb);
+    L  = 0.2104542553f * l + 0.7936177850f * m - 0.0040720468f * s;
+    a  = 1.9779984951f * l - 2.4285922050f * m + 0.4505937099f * s;
+    ob = 0.0259040371f * l + 0.7827717662f * m - 0.8086757660f * s;
+}
+static ImU32 oklab_lerp_col(int r0, int g0, int b0, int r1, int g1, int b1, float t, int alpha, float scale_rgb = 1.0f) {
+    t = std::max(0.0f, std::min(1.0f, t));
+    float L0, a0, b0o, L1, a1, b1o;
+    srgb_to_oklab(r0 / 255.0f, g0 / 255.0f, b0 / 255.0f, L0, a0, b0o);
+    srgb_to_oklab(r1 / 255.0f, g1 / 255.0f, b1 / 255.0f, L1, a1, b1o);
+    float L  = L0  + (L1  - L0)  * t;
+    float a  = a0  + (a1  - a0)  * t;
+    float ob = b0o + (b1o - b0o) * t;
+    float l_ = L + 0.3963377774f * a + 0.2158037573f * ob;
+    float m_ = L - 0.1055613458f * a - 0.0638541728f * ob;
+    float s_ = L - 0.0894841775f * a - 1.2914855480f * ob;
+    float l = l_ * l_ * l_, m = m_ * m_ * m_, s = s_ * s_ * s_;
+    float lr = +4.0767416621f * l - 3.3077115913f * m + 0.2309699292f * s;
+    float lg = -1.2684380046f * l + 2.6097574011f * m - 0.3413193965f * s;
+    float lb = -0.0041960863f * l - 0.7034186147f * m + 1.7076147010f * s;
+    int rr = (int)(lin_to_srgb(lr) * 255.0f * scale_rgb + 0.5f);
+    int gg = (int)(lin_to_srgb(lg) * 255.0f * scale_rgb + 0.5f);
+    int bb = (int)(lin_to_srgb(lb) * 255.0f * scale_rgb + 0.5f);
+    rr = std::max(0, std::min(255, rr));
+    gg = std::max(0, std::min(255, gg));
+    bb = std::max(0, std::min(255, bb));
+    return IM_COL32(rr, gg, bb, std::max(0, std::min(255, alpha)));
+}
+
 void viewer_draw_canvas(ViewerState &st) {
     MC_PROF_SCOPE("canvas_total");
     ImVec2 origin = ImGui::GetCursorScreenPos();
@@ -660,18 +700,39 @@ void viewer_draw_canvas(ViewerState &st) {
             return;
         }
         if (st.color_lens == ColorLens::DiffStatus) {
-            uint8_t dk = (!c.is_struct_container && c.id < st.file_changed.size()) ? st.file_changed[c.id]
-                       : (c.is_struct_container && c.id < st.struct_to_node.size() && st.struct_to_node[c.id] >= 0 &&
-                          (size_t)st.struct_to_node[c.id] < st.node_changed.size() ? st.node_changed[st.struct_to_node[c.id]] : 0);
-            if (dk == (uint8_t)DiffKind::Added) {
-                out_fill   = is_hov ? IM_COL32(42, 108, 66, alpha) : IM_COL32(24, 74, 46, alpha);
-                out_border = is_hov ? IM_COL32(130, 255, 175, 255) : IM_COL32(72, 226, 134, alpha);
-            } else if (c_mod || dk == (uint8_t)DiffKind::Modified) {
-                out_fill   = is_hov ? IM_COL32(98, 76, 36, alpha) : IM_COL32(64, 50, 24, alpha);
-                out_border = is_hov ? IM_COL32(255, 215, 110, 255) : IM_COL32(232, 178, 68, alpha);
+            int add_n = 0, del_n = 0;
+            char st_ch = 0;
+            if (tl_active && fid < st.timeline.file_deltas.size()) {
+                const auto &td = st.timeline.file_deltas[fid];
+                add_n = td.added;
+                del_n = td.deleted;
+                st_ch = td.status;
             } else {
-                out_fill   = is_hov ? IM_COL32(36, 40, 50, alpha) : IM_COL32(20, 23, 30, std::min(alpha, 150));
-                out_border = is_hov ? IM_COL32(110, 130, 165, 220) : IM_COL32(52, 58, 72, std::min(alpha, 150));
+                uint8_t dk = (!c.is_struct_container && c.id < st.file_changed.size()) ? st.file_changed[c.id]
+                           : (c.is_struct_container && c.id < st.struct_to_node.size() && st.struct_to_node[c.id] >= 0 &&
+                              (size_t)st.struct_to_node[c.id] < st.node_changed.size() ? st.node_changed[st.struct_to_node[c.id]] : 0);
+                if (dk == (uint8_t)DiffKind::Added) st_ch = 'A';
+                else if (c_mod || dk == (uint8_t)DiffKind::Modified) st_ch = 'M';
+                if (fid < st.file_line_diffs.size()) {
+                    add_n = (int)st.file_line_diffs[fid].added_lines.size();
+                    del_n = (int)st.file_line_diffs[fid].del_at_lines.size();
+                }
+            }
+            if (st_ch != 0 || add_n > 0 || del_n > 0) {
+                /* Oklab red (deletions) <-> emerald green (additions) blend! */
+                float ratio = 0.5f;
+                if (add_n + del_n > 0) ratio = (float)add_n / (float)(add_n + del_n);
+                else if (st_ch == 'A') ratio = 1.0f;
+                else if (st_ch == 'D') ratio = 0.0f;
+                float intensity = std::min(1.0f, 0.42f + 0.14f * (float)std::log2(1.0 + (double)(add_n + del_n)));
+                float fill_scale = is_hov ? std::min(0.72f, intensity * 0.65f + 0.15f) : (intensity * 0.48f);
+                out_fill   = oklab_lerp_col(224, 54, 62, 36, 204, 112, ratio, alpha, fill_scale);
+                out_border = is_hov ? IM_COL32(255, 250, 220, 255)
+                                    : oklab_lerp_col(245, 76, 82, 62, 236, 138, ratio, alpha, 1.0f);
+            } else {
+                int dim_a = tl_active ? std::min(alpha, 34) : std::min(alpha, 135);
+                out_fill   = is_hov ? IM_COL32(36, 40, 50, alpha) : IM_COL32(18, 21, 28, dim_a);
+                out_border = is_hov ? IM_COL32(110, 130, 165, 220) : IM_COL32(48, 54, 68, dim_a);
             }
             return;
         }
@@ -753,19 +814,45 @@ void viewer_draw_canvas(ViewerState &st) {
             st.timeline.file_flash.assign(nf, 0.0f);
             st.timeline.file_alive.assign(nf, 1);
             st.timeline.file_touched.assign(nf, 0);
+            st.timeline.file_deltas.assign(nf, TimelineFileDelta{});
             st.timeline.last_cursor = -1;
+            st.timeline.last_range_anchor = -1;
             st.timeline.floaters.clear();
         }
-        if (st.timeline.cursor != st.timeline.last_cursor) {
+        if (st.timeline.cursor != st.timeline.last_cursor || st.timeline.range_anchor != st.timeline.last_range_anchor) {
             bool had_prev = (st.timeline.last_cursor >= 0);
+            bool cursor_moved = (st.timeline.cursor != st.timeline.last_cursor);
             st.timeline.last_cursor = st.timeline.cursor;
+            st.timeline.last_range_anchor = st.timeline.range_anchor;
             const auto &cm = st.git_history.commits[st.timeline.cursor];
             viewer_compute_timeline_stats(st, st.timeline.cursor, st.timeline.file_stats);
             st.timeline.file_touched.assign(nf, 0);
+            st.timeline.file_deltas.assign(nf, TimelineFileDelta{});
             for (size_t fi = 0; fi < nf; fi++) {
                 int64_t ft = (fi < st.git_history.file_stats.size()) ? st.git_history.file_stats[fi].first_touch_ts : 0;
                 st.timeline.file_alive[fi] = (ft == 0) ? (st.timeline.cursor == 0 ? 1 : 0)
                                                        : (ft <= cm.timestamp ? 1 : 0);
+            }
+            int c_lo = st.timeline.cursor;
+            int c_hi = st.timeline.cursor;
+            if (st.timeline.range_anchor >= 0 && st.timeline.range_anchor < nc) {
+                c_lo = std::min(st.timeline.cursor, st.timeline.range_anchor);
+                c_hi = std::max(st.timeline.cursor, st.timeline.range_anchor);
+            }
+            for (int ci = c_hi; ci >= c_lo; ci--) {
+                const auto &rcm = st.git_history.commits[ci];
+                for (const auto &d : rcm.deltas) {
+                    if (d.file_idx >= 0 && (size_t)d.file_idx < nf) {
+                        st.timeline.file_alive[d.file_idx] = 1;
+                        st.timeline.file_touched[d.file_idx] = 1;
+                        if (ci == st.timeline.cursor) st.timeline.file_flash[d.file_idx] = 1.0f;
+                        auto &td = st.timeline.file_deltas[d.file_idx];
+                        td.added += d.added;
+                        td.deleted += d.deleted;
+                        td.author_idx = rcm.author_idx;
+                        if (td.status == 0 || d.status == 'A' || d.status == 'D') td.status = d.status;
+                    }
+                }
             }
             const char *anm = (cm.author_idx >= 0 && cm.author_idx < (int)st.git_history.authors.size())
                             ? st.git_history.authors[cm.author_idx].name.c_str() : "";
@@ -773,12 +860,8 @@ void viewer_draw_canvas(ViewerState &st) {
             int spawned = 0;
             for (const auto &d : cm.deltas) {
                 if (d.file_idx >= 0 && (size_t)d.file_idx < nf) {
-                    st.timeline.file_alive[d.file_idx] = 1;
-                    st.timeline.file_touched[d.file_idx] = 1;
-                    st.timeline.file_flash[d.file_idx] = 1.0f;
-
                     /* Spawn RPG-style floating +/- line & author marker above affected card */
-                    if (had_prev && st.timeline.show_floaters && spawned < 48) {
+                    if (had_prev && cursor_moved && st.timeline.show_floaters && spawned < 48) {
                         float wx = 0.0f, wy = 0.0f;
                         bool found_pos = false;
                         for (const auto &c : st.containers) {
@@ -957,6 +1040,14 @@ void viewer_draw_canvas(ViewerState &st) {
 
         float rx = bx1 - 6.0f;
         float ctrl_y = by0 + 5.0f;
+        if (draw_pill_btn(rx, ctrl_y, "Dim Others", st.timeline.dim_unaffected, IM_COL32(138, 86, 178, 240))) {
+            st.timeline.dim_unaffected = !st.timeline.dim_unaffected;
+        }
+        bool has_range = (st.timeline.range_anchor >= 0 && st.timeline.range_anchor < nc);
+        if (draw_pill_btn(rx, ctrl_y, has_range ? "Range ON" : "Pin Range", has_range, IM_COL32(182, 114, 42, 240))) {
+            if (has_range) st.timeline.range_anchor = -1;
+            else           st.timeline.range_anchor = st.timeline.cursor;
+        }
         if (draw_pill_btn(rx, ctrl_y, "Author", st.timeline.show_floater_author, IM_COL32(46, 98, 158, 240))) {
             st.timeline.show_floater_author = !st.timeline.show_floater_author;
         }
@@ -1009,6 +1100,14 @@ void viewer_draw_canvas(ViewerState &st) {
                                : viewer_author_border_col(c.author_idx, st.git_history, ci < st.timeline.cursor ? 70 : 195);
             dl->AddRectFilled(ImVec2(cx, ty1 - bh), ImVec2(cx + std::max(1.2f, bar_w - 0.6f), ty1), col);
         }
+        if (st.timeline.range_anchor >= 0 && st.timeline.range_anchor < nc) {
+            float k_a = (float)(nc - 1 - st.timeline.range_anchor);
+            float k_b = (float)(nc - 1 - st.timeline.cursor);
+            float rx0 = tx0 + (std::min(k_a, k_b) / (float)std::max(1, nc)) * tw;
+            float rx1 = tx0 + ((std::max(k_a, k_b) + 1.0f) / (float)std::max(1, nc)) * tw;
+            dl->AddRectFilled(ImVec2(rx0, ty0), ImVec2(rx1, ty1), IM_COL32(255, 196, 82, 58), 2.0f);
+            dl->AddRect(ImVec2(rx0, ty0), ImVec2(rx1, ty1), IM_COL32(255, 206, 98, 210), 2.0f, 0, 1.2f);
+        }
         float cur_k = (float)(nc - 1 - st.timeline.cursor);
         float px = tx0 + (cur_k + 0.5f) / (float)std::max(1, nc) * tw;
         dl->AddLine(ImVec2(px, ty0 - 2.0f), ImVec2(px, ty1 + 2.0f), IM_COL32(255, 230, 120, 255), 2.0f);
@@ -1018,6 +1117,9 @@ void viewer_draw_canvas(ViewerState &st) {
         if (in_track || st.timeline.scrubbing) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
             if (ImGui::IsMouseDown(ImGuiMouseButton_Left) && (in_track || st.timeline.scrubbing)) {
+                if (io.KeyShift && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && st.timeline.range_anchor < 0) {
+                    st.timeline.range_anchor = st.timeline.cursor;
+                }
                 st.timeline.scrubbing = true;
                 float u = std::max(0.0f, std::min(0.9999f, (io.MousePos.x - tx0) / std::max(1.0f, tw)));
                 int k = (int)(u * nc);
@@ -1025,6 +1127,31 @@ void viewer_draw_canvas(ViewerState &st) {
                 st.timeline.playing = false;
             }
         }
+    };
+
+    /* Helper: non-blocking top-center busy banner while git history or background layout is running */
+    auto draw_busy_banner = [&]() {
+        const char *msg = nullptr;
+        if (st.bg_indexing || st.async_relayout_needed) {
+            msg = st.bg_index_stage.empty() ? "Updating layout..." : st.bg_index_stage.c_str();
+        } else if (st.git_history.loading && (st.view_mode == ViewMode::Buoyancy || st.timeline.open ||
+                   st.color_lens == ColorLens::ActivityHeat || st.color_lens == ColorLens::AgeSediment ||
+                   st.color_lens == ColorLens::BlameAuthor)) {
+            msg = "Loading git history...";
+        }
+        if (!msg) return;
+        static const char kSpin[4] = { '|', '/', '-', '\\' };
+        int sp_i = ((int)(ImGui::GetTime() * 8.0)) & 3;
+        char btxt[128];
+        snprintf(btxt, sizeof(btxt), " %c  %s ", kSpin[sp_i], msg);
+        ImFont *bf = pick_font(st, 12.0f);
+        ImVec2 ts = bf->CalcTextSizeA(12.0f, FLT_MAX, 0.0f, btxt);
+        float pw = ts.x + 18.0f, ph = 24.0f;
+        float px0 = (origin.x + clip_max.x - pw) * 0.5f;
+        float py0 = origin.y + 10.0f;
+        dl->AddRectFilled(ImVec2(px0, py0), ImVec2(px0 + pw, py0 + ph), IM_COL32(20, 28, 44, 240), 5.0f);
+        dl->AddRect(ImVec2(px0, py0), ImVec2(px0 + pw, py0 + ph), IM_COL32(92, 165, 245, 225), 5.0f, 0, 1.2f);
+        dl->AddText(bf, 12.0f, ImVec2(px0 + 9.0f, py0 + 5.0f), IM_COL32(226, 238, 255, 255), btxt);
     };
 
     /* 0. Continuous World-Space Macro Facade (zoom < 30%, unfocused):
@@ -1277,6 +1404,9 @@ void viewer_draw_canvas(ViewerState &st) {
                     if (fa < 0.03f) continue;
                     alpha = (int)(alpha * fa);
                     tl_flash = st.timeline.file_flash[cfid];
+                    bool dim_this = (st.timeline.dim_unaffected || st.color_lens == ColorLens::DiffStatus) &&
+                                    cfid < st.timeline.file_touched.size() && !st.timeline.file_touched[cfid];
+                    if (dim_this) alpha = std::min(alpha, 32);
                     if (fa < 0.99f) {
                         float sc = 0.88f + 0.12f * fa;
                         float mx = (p0.x + p1.x) * 0.5f, my = (p0.y + p1.y) * 0.5f;
@@ -1335,6 +1465,9 @@ void viewer_draw_canvas(ViewerState &st) {
                 float fa = st.timeline.file_alpha[cfid];
                 if (fa < 0.03f) continue;
                 alpha = (int)(alpha * fa);
+                bool dim_this = (st.timeline.dim_unaffected || st.color_lens == ColorLens::DiffStatus) &&
+                                cfid < st.timeline.file_touched.size() && !st.timeline.file_touched[cfid];
+                if (dim_this) alpha = std::min(alpha, 32);
             }
             bool draw_mod_pill = c_mod && cw >= 80.0f && ch >= 32.0f;
             bool draw_lang_pill = (clk != LangKind::Unknown && cw >= 84.0f && ch >= 58.0f);
@@ -1441,12 +1574,26 @@ void viewer_draw_canvas(ViewerState &st) {
                     char stats[128];
                     uint32_t hfid = container_file_idx(c);
                     const FileHistoryStats *hs = active_file_stats(hfid);
+                    bool show_tl_diff = tl_active && hfid < st.timeline.file_deltas.size() &&
+                                        st.timeline.file_deltas[hfid].status != 0 &&
+                                        (st.color_lens == ColorLens::DiffStatus || st.timeline.dim_unaffected);
                     bool show_git_info = (hs && hs->commit_count > 0) &&
                                          (st.view_mode == ViewMode::Buoyancy ||
                                           st.color_lens == ColorLens::ActivityHeat ||
                                           st.color_lens == ColorLens::AgeSediment ||
                                           st.color_lens == ColorLens::BlameAuthor);
-                    if (show_git_info) {
+                    if (show_tl_diff) {
+                        const auto &td = st.timeline.file_deltas[hfid];
+                        const char *anm = (td.author_idx >= 0 && td.author_idx < (int)st.git_history.authors.size())
+                                        ? st.git_history.authors[td.author_idx].name.c_str() : "";
+                        if (td.added > 0 || td.deleted > 0) {
+                            snprintf(stats, sizeof(stats), "+%d/-%d%s%s", td.added, td.deleted,
+                                     anm[0] ? "  " : "", anm);
+                        } else {
+                            const char *st_lbl = (td.status == 'A') ? "+NEW" : (td.status == 'D') ? "-DEL" : "~MOD";
+                            snprintf(stats, sizeof(stats), "%s%s%s", st_lbl, anm[0] ? "  " : "", anm);
+                        }
+                    } else if (show_git_info) {
                         char age_s[24]; viewer_format_age(hs->age_days, age_s, sizeof(age_s));
                         if (st.color_lens == ColorLens::BlameAuthor && hs->dominant_author >= 0 &&
                             hs->dominant_author < (int)st.git_history.authors.size()) {
@@ -1669,7 +1816,7 @@ void viewer_draw_canvas(ViewerState &st) {
             }
         }
         draw_lens_legend();
-        draw_timeline_bar();
+        draw_busy_banner(); draw_timeline_bar();
         draw_canvas_context_menu();
         dl->PopClipRect();
         return;
@@ -1736,6 +1883,10 @@ void viewer_draw_canvas(ViewerState &st) {
                     if (fa < 0.03f) continue;
                     ca = (int)(ca * fa);
                     tl_flash = st.timeline.file_flash[cfid];
+                    if ((st.timeline.dim_unaffected || st.color_lens == ColorLens::DiffStatus) &&
+                        cfid < st.timeline.file_touched.size() && !st.timeline.file_touched[cfid]) {
+                        ca = std::min(ca, 34);
+                    }
                 }
                 ImU32 fill = 0, border = 0;
                 if (st.color_lens != ColorLens::Role) {
@@ -1790,6 +1941,18 @@ void viewer_draw_canvas(ViewerState &st) {
         }
 
         int ca = in_tgt ? 190 : 35;
+        if (tl_active) {
+            uint32_t cfid2 = container_file_idx(c);
+            if (cfid2 < st.timeline.file_alpha.size()) {
+                float fa2 = st.timeline.file_alpha[cfid2];
+                if (fa2 < 0.03f) continue;
+                ca = (int)(ca * fa2);
+                if ((st.timeline.dim_unaffected || st.color_lens == ColorLens::DiffStatus) &&
+                    cfid2 < st.timeline.file_touched.size() && !st.timeline.file_touched[cfid2]) {
+                    ca = std::min(ca, 34);
+                }
+            }
+        }
         LangKind dlk = viewer_container_lang(st, c);
         if (!use_sdf) {
             ImU32 fill = c.is_header ? IM_COL32(24, 30, 44, ca)
@@ -2149,6 +2312,10 @@ void viewer_draw_canvas(ViewerState &st) {
             float fa = st.timeline.file_alpha[nfid];
             if (fa < 0.03f && !is_sel && !is_foc) return;
             alpha = (int)(alpha * fa);
+            bool dim_this = (st.timeline.dim_unaffected || st.color_lens == ColorLens::DiffStatus) &&
+                            nfid < st.timeline.file_touched.size() && !st.timeline.file_touched[nfid] &&
+                            !is_sel && !is_foc;
+            if (dim_this) alpha = std::min(alpha, 30);
             node_tl_flash = st.timeline.file_flash[nfid];
         }
         (void)node_tl_flash;
@@ -2814,7 +2981,7 @@ void viewer_draw_canvas(ViewerState &st) {
     }
 
     draw_lens_legend();
-    draw_timeline_bar();
+    draw_busy_banner(); draw_timeline_bar();
     draw_canvas_context_menu();
 
     dl->PopClipRect();

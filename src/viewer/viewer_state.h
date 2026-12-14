@@ -54,21 +54,32 @@ struct FloatingMarker {
     float    lifetime = 1.5f;
 };
 
+struct TimelineFileDelta {
+    int  added = 0;
+    int  deleted = 0;
+    int  author_idx = -1;
+    char status = 0;                 /* 0 = untouched, 'A', 'M', 'D', 'R' */
+};
+
 struct TimelineState {
     bool  open = false;
     bool  playing = false;
     int   cursor = 0;                /* 0 = HEAD (newest), N-1 = oldest */
     int   last_cursor = -1;
+    int   range_anchor = -1;         /* >=0: highlight all commits between cursor and range_anchor */
+    int   last_range_anchor = -1;
     float play_speed = 2.0f;         /* commits per second */
     float play_accum = 0.0f;
     bool  show_floaters = true;      /* RPG-style floating +/- line markers */
     bool  show_floater_author = true;/* include author name in floating markers */
+    bool  dim_unaffected = false;    /* dim nodes untouched in current commit / range */
     bool  scrubbing = false;         /* true while dragging the timeline track (blocks canvas pan!) */
     bool  animating = false;         /* true while alpha/flash/floaters are active */
     std::vector<float> file_alpha;   /* smooth [0..1] visibility per file_idx */
     std::vector<float> file_flash;   /* smooth [0..1] touch highlight per file_idx */
     std::vector<uint8_t> file_alive; /* 1 if file exists at commits[cursor] */
-    std::vector<uint8_t> file_touched; /* 1 if file modified in commits[cursor] */
+    std::vector<uint8_t> file_touched; /* 1 if file modified in commits[cursor] (or range) */
+    std::vector<TimelineFileDelta> file_deltas; /* per-file +/- & author for current commit / range */
     std::vector<FileHistoryStats> file_stats; /* time-sliced stats as of commits[cursor] */
     std::vector<FloatingMarker> floaters;
 };

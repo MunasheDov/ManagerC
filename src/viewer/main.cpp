@@ -1155,6 +1155,7 @@ int main(int argc, char **argv) {
             if (bg_indexer.start_relayout(st)) {
                 st.bg_indexing = true;
                 st.bg_index_label = "";
+                st.bg_index_stage = "Updating layout...";
             }
         }
 
