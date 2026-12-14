@@ -35,6 +35,17 @@ struct FlatU64Map {
         return (size_t)k;
     }
 
+    inline int find(uint64_t k) const {
+        if (keys.empty()) return -1;
+        size_t slot = mix(k) & mask;
+        while (true) {
+            uint64_t cur = keys[slot];
+            if (cur == EMPTY) return -1;
+            if (cur == k) return vals[slot];
+            slot = (slot + 1) & mask;
+        }
+    }
+
     inline int find_or_insert(uint64_t k, int new_val, bool &inserted) {
         size_t slot = mix(k) & mask;
         while (true) {
@@ -967,19 +978,33 @@ void viewer_build_layout(ViewerState &st) {
             std::vector<GraphNode> free_nodes;
         };
 
+        /* O(S + F) pre-bucketing by file_idx (eliminates O(Files * (Structs + Funcs)) 32M scan on large repos!) */
+        std::vector<std::vector<uint32_t>> structs_by_file(idx.file_count);
+        std::vector<std::vector<uint32_t>> funcs_by_file(idx.file_count);
+        for (uint32_t si = 0; si < idx.struct_count; si++) {
+            uint32_t fid = idx.structs[si].file_idx;
+            if (fid < idx.file_count) structs_by_file[fid].push_back(si);
+        }
+        for (uint32_t fi = 0; fi < idx.function_count; fi++) {
+            uint32_t fid = idx.funcs[fi].file_idx;
+            if (fid < idx.file_count) funcs_by_file[fid].push_back(fi);
+        }
+
         std::vector<FileCard> cards;
+        cards.reserve(idx.file_count);
         std::vector<int> fid_to_card(idx.file_count, -1);
         double total_area = 0.0;
 
         for (uint32_t fid = 0; fid < idx.file_count; fid++) {
-            std::vector<uint32_t> f_structs, f_free_funcs;
-            std::map<uint32_t, std::vector<uint32_t>> s_funcs;
+            auto &f_structs = structs_by_file[fid];
+            const auto &f_all_funcs = funcs_by_file[fid];
+            if (f_structs.empty() && f_all_funcs.empty()) continue;
+
+            std::vector<uint32_t> f_free_funcs;
+            std::unordered_map<uint32_t, std::vector<uint32_t>> s_funcs;
+            if (!f_structs.empty()) s_funcs.reserve(f_structs.size() * 2);
             bool has_entry = false;
-            for (uint32_t si = 0; si < idx.struct_count; si++) {
-                if (idx.structs[si].file_idx == fid) f_structs.push_back(si);
-            }
-            for (uint32_t fi = 0; fi < idx.function_count; fi++) {
-                if (idx.funcs[fi].file_idx != fid) continue;
+            for (uint32_t fi : f_all_funcs) {
                 if (classify_func_role(idx.funcs[fi]) == NodeRole::EntryPoint) has_entry = true;
                 uint32_t ps = fn_struct[fi];
                 if (ps < idx.struct_count && idx.structs[ps].file_idx == fid)
@@ -987,7 +1012,6 @@ void viewer_build_layout(ViewerState &st) {
                 else
                     f_free_funcs.push_back(fi);
             }
-            if (f_structs.empty() && f_free_funcs.empty()) continue;
 
             std::sort(f_structs.begin(), f_structs.end(), [&](uint32_t a, uint32_t b) {
                 if (s_funcs[a].size() != s_funcs[b].size()) return s_funcs[a].size() > s_funcs[b].size();
@@ -2742,7 +2766,6 @@ void viewer_build_layout(ViewerState &st) {
     std::vector<SmallFields> agg_fields;
     agg_fields.reserve(idx.edge_count / 2 + 64);
     st.agg_edges.reserve(idx.edge_count / 2 + 64);
-    st.node_adj_edges.assign(st.nodes.size(), {});
 
     for (uint32_t e = 0; e < idx.edge_count; e++) {
         int a = -1, b = -1;
@@ -2763,10 +2786,8 @@ void viewer_build_layout(ViewerState &st) {
             ae.cross_file = (fa != fb);
             ae.is_backedge = (st.view_mode == ViewMode::Codepath) &&
                              (st.nodes[a].codepath_depth >= st.nodes[b].codepath_depth);
-            st.agg_edges.push_back(std::move(ae));
+            st.agg_edges.push_back(ae);
             agg_fields.emplace_back();
-            st.node_adj_edges[a].push_back(idx_agg);
-            st.node_adj_edges[b].push_back(idx_agg);
             st.nodes[a].degree++;
             st.nodes[b].degree++;
         } else {
@@ -2781,25 +2802,32 @@ void viewer_build_layout(ViewerState &st) {
             agg_fields[idx_agg].add(idx.fields[idx.edges[e].field_idx].name);
         }
     }
-    char lbuf[160];
+    /* Single exact-sized reservation per node (zero realloc churn across 27k adjacency lists!) */
+    st.node_adj_edges.assign(st.nodes.size(), {});
+    for (size_t i = 0; i < st.nodes.size(); i++) {
+        if (st.nodes[i].degree > 0) st.node_adj_edges[i].reserve((size_t)st.nodes[i].degree);
+    }
     for (size_t i = 0; i < st.agg_edges.size(); i++) {
         AggEdge &ae = st.agg_edges[i];
+        st.node_adj_edges[ae.from_node].push_back((int)i);
+        st.node_adj_edges[ae.to_node].push_back((int)i);
         const char *ek = edge_kind_name(ae.kind);
         const SmallFields &sf = agg_fields[i];
-        if (sf.count > 2 && sf.names[1]) {
-            snprintf(lbuf, sizeof(lbuf), "%s .%s, .%s, .+%u", ek, sf.names[0], sf.names[1], (unsigned)(sf.count - 2));
-            ae.label.assign(lbuf);
-        } else if (sf.count == 2 && sf.names[1]) {
-            snprintf(lbuf, sizeof(lbuf), "%s .%s, .%s", ek, sf.names[0], sf.names[1]);
-            ae.label.assign(lbuf);
+        if (sf.count == 0 && ae.count <= 1) {
+            size_t kl = strlen(ek);
+            if (kl >= sizeof(ae.label)) kl = sizeof(ae.label) - 1;
+            memcpy(ae.label, ek, kl);
+            ae.label[kl] = '\0';
+        } else if (sf.count == 0) {
+            snprintf(ae.label, sizeof(ae.label), "%s x%d", ek, ae.count);
         } else if (sf.count == 1) {
-            snprintf(lbuf, sizeof(lbuf), "%s .%s", ek, sf.names[0]);
-            ae.label.assign(lbuf);
-        } else if (ae.count > 1) {
-            snprintf(lbuf, sizeof(lbuf), "%s x%d", ek, ae.count);
-            ae.label.assign(lbuf);
+            snprintf(ae.label, sizeof(ae.label), "%s .%s", ek, sf.names[0]);
+        } else if (sf.count == 2 && sf.names[1]) {
+            snprintf(ae.label, sizeof(ae.label), "%s .%s, .%s", ek, sf.names[0], sf.names[1]);
+        } else if (sf.names[1]) {
+            snprintf(ae.label, sizeof(ae.label), "%s .%s, .%s, .+%u", ek, sf.names[0], sf.names[1], (unsigned)(sf.count - 2));
         } else {
-            ae.label.assign(ek);
+            snprintf(ae.label, sizeof(ae.label), "%s", ek);
         }
     }
     }
@@ -2882,31 +2910,42 @@ void viewer_build_layout(ViewerState &st) {
     }
 }
 
-static bool is_io_sink_name(const char *name) {
-    if (!name || !name[0]) return false;
-    static const char *sinks[] = {
-        "fopen", "fread", "fwrite", "fclose", "fdopen", "open", "read", "write",
-        "send", "recv", "sendto", "recvfrom", "socket", "connect", "accept",
-        "pipe", "popen", "system", "mkstemp", "shm_open", "mmap",
-        "marshal_handle_read_file", "marshal_handle_write_to_file", nullptr
-    };
-    for (int i = 0; sinks[i]; i++)
-        if (!strcmp(name, sinks[i])) return true;
-    return false;
+static inline bool is_io_sink_name(const char *name) {
+    if (!name) return false;
+    switch (name[0]) {
+        case 'a': return !strcmp(name, "accept");
+        case 'c': return !strcmp(name, "connect");
+        case 'f': return !strcmp(name, "fopen") || !strcmp(name, "fread") || !strcmp(name, "fwrite") ||
+                         !strcmp(name, "fclose") || !strcmp(name, "fdopen");
+        case 'm': return !strcmp(name, "mkstemp") || !strcmp(name, "mmap") ||
+                         !strcmp(name, "marshal_handle_read_file") || !strcmp(name, "marshal_handle_write_to_file");
+        case 'o': return !strcmp(name, "open");
+        case 'p': return !strcmp(name, "pipe") || !strcmp(name, "popen");
+        case 'r': return !strcmp(name, "read") || !strcmp(name, "recv") || !strcmp(name, "recvfrom");
+        case 's': return !strcmp(name, "send") || !strcmp(name, "sendto") || !strcmp(name, "socket") ||
+                         !strcmp(name, "system") || !strcmp(name, "shm_open");
+        case 'w': return !strcmp(name, "write");
+        default:  return false;
+    }
 }
 
-static bool is_thread_spawn_name(const char *name) {
-    if (!name || !name[0]) return false;
-    static const char *spawns[] = {
-        "pthread_create", "thrd_create", "CreateThread", "SDL_CreateThread", "_beginthreadex", nullptr
-    };
-    for (int i = 0; spawns[i]; i++)
-        if (!strcmp(name, spawns[i])) return true;
-    return false;
+static inline bool is_thread_spawn_name(const char *name) {
+    if (!name) return false;
+    switch (name[0]) {
+        case 'p': return !strcmp(name, "pthread_create");
+        case 't': return !strcmp(name, "thrd_create");
+        case 'C': return !strcmp(name, "CreateThread");
+        case 'S': return !strcmp(name, "SDL_CreateThread");
+        case '_': return !strcmp(name, "_beginthreadex");
+        default:  return false;
+    }
 }
 
-static bool is_lock_or_sync_name(const char *name) {
+static inline bool is_lock_or_sync_name(const char *name) {
     if (!name || !name[0]) return false;
+    /* Fast reject: every sync token contains 'm', 'l', 'L', or 'a' + '_' or "Lock". */
+    if (!strchr(name, '_') && !strstr(name, "Lock") && !strstr(name, "mutex") && !strstr(name, "rwlock"))
+        return false;
     return strstr(name, "mutex") != nullptr || strstr(name, "lock_guard") != nullptr ||
            strstr(name, "unique_lock") != nullptr || strstr(name, "scoped_lock") != nullptr ||
            strstr(name, "rwlock") != nullptr || strstr(name, "spin_lock") != nullptr ||
@@ -2924,8 +2963,9 @@ void viewer_analyze_boundaries(ViewerState &st) {
     thread_names[0] = "main";
     uint32_t next_thread_bit = 1u;
 
-    std::vector<bool> fn_has_lock(st.nodes.size(), false);
-    std::vector<std::vector<uint32_t>> spawn_lines(st.nodes.size());
+    std::vector<uint8_t> fn_has_lock(st.nodes.size(), 0);
+    std::vector<uint8_t> fn_has_spawn(st.nodes.size(), 0);
+    std::vector<std::pair<int, uint32_t>> spawn_events;
 
     for (size_t i = 0; i < st.nodes.size(); i++) {
         if (st.nodes[i].role == NodeRole::EntryPoint) st.nodes[i].thread_mask |= 1u;
@@ -2938,32 +2978,33 @@ void viewer_analyze_boundaries(ViewerState &st) {
         if (fn_node < 0) continue;
         if (is_io_sink_name(ed.target_name))
             st.nodes[fn_node].is_io_gateway = true;
-        if (is_lock_or_sync_name(ed.target_name))
-            fn_has_lock[fn_node] = true;
-        if (ed.kind == EDGE_CALL && is_thread_spawn_name(ed.target_name))
-            spawn_lines[fn_node].push_back(ed.line);
+        if (!fn_has_lock[fn_node] && is_lock_or_sync_name(ed.target_name))
+            fn_has_lock[fn_node] = 1;
+        if (ed.kind == EDGE_CALL && is_thread_spawn_name(ed.target_name)) {
+            fn_has_spawn[fn_node] = 1;
+            spawn_events.push_back({ fn_node, ed.line });
+        }
     }
 
-    /* Assign distinct thread bits ONLY to actual thread entry callbacks passed
-       at the pthread_create / thread-spawn callsite (within 2 lines of the spawn
-       call), so unrelated callbacks like decl_visitor in main() are never mistaken
-       for threads! */
-    for (uint32_t e = 0; e < st.idx.edge_count; e++) {
-        const EdgeRow &ed = st.idx.edges[e];
-        if (ed.kind != EDGE_CALLBACK && ed.kind != EDGE_INDIRECT) continue;
-        if (ed.from_fn >= st.func_to_node.size() || ed.to_fn >= st.func_to_node.size()) continue;
-        int from_n = st.func_to_node[ed.from_fn];
-        int to_n = st.func_to_node[ed.to_fn];
-        if (from_n < 0 || to_n < 0 || spawn_lines[from_n].empty()) continue;
-        bool near_spawn = false;
-        for (uint32_t sl : spawn_lines[from_n]) {
-            uint32_t diff = (ed.line >= sl) ? (ed.line - sl) : (sl - ed.line);
-            if (diff <= 2u) { near_spawn = true; break; }
-        }
-        if (near_spawn && next_thread_bit < 31u && (st.nodes[to_n].thread_mask & ~1u) == 0) {
-            st.nodes[to_n].thread_mask |= (1u << next_thread_bit);
-            thread_names[next_thread_bit] = viewer_node_name(st, to_n);
-            next_thread_bit++;
+    if (!spawn_events.empty()) {
+        for (uint32_t e = 0; e < st.idx.edge_count; e++) {
+            const EdgeRow &ed = st.idx.edges[e];
+            if (ed.kind != EDGE_CALLBACK && ed.kind != EDGE_INDIRECT) continue;
+            if (ed.from_fn >= st.func_to_node.size() || ed.to_fn >= st.func_to_node.size()) continue;
+            int from_n = st.func_to_node[ed.from_fn];
+            int to_n = st.func_to_node[ed.to_fn];
+            if (from_n < 0 || to_n < 0 || !fn_has_spawn[from_n]) continue;
+            bool near_spawn = false;
+            for (const auto &se : spawn_events) {
+                if (se.first != from_n) continue;
+                uint32_t diff = (ed.line >= se.second) ? (ed.line - se.second) : (se.second - ed.line);
+                if (diff <= 2u) { near_spawn = true; break; }
+            }
+            if (near_spawn && next_thread_bit < 31u && (st.nodes[to_n].thread_mask & ~1u) == 0) {
+                st.nodes[to_n].thread_mask |= (1u << next_thread_bit);
+                thread_names[next_thread_bit] = viewer_node_name(st, to_n);
+                next_thread_bit++;
+            }
         }
     }
 
@@ -2982,7 +3023,7 @@ void viewer_analyze_boundaries(ViewerState &st) {
             for (int ei : call_edges) {
                 const auto &ae = st.agg_edges[ei];
                 if (st.nodes[ae.from_node].is_sync_channel || st.nodes[ae.to_node].is_sync_channel) continue;
-                if (!spawn_lines[ae.from_node].empty() && (st.nodes[ae.to_node].thread_mask & ~1u) != 0) continue;
+                if (fn_has_spawn[ae.from_node] && (st.nodes[ae.to_node].thread_mask & ~1u) != 0) continue;
                 uint32_t src_mask = st.nodes[ae.from_node].thread_mask;
                 if ((st.nodes[ae.to_node].thread_mask | src_mask) != st.nodes[ae.to_node].thread_mask) {
                     st.nodes[ae.to_node].thread_mask |= src_mask;
@@ -3024,31 +3065,28 @@ void viewer_analyze_boundaries(ViewerState &st) {
         st.orphan_nodes.reserve(st.nodes.size());
         for (size_t i = 0; i < st.nodes.size(); i++) st.orphan_nodes.push_back((int)i);
     } else {
-        std::unordered_map<uint64_t, int> struct_c, file_c;
-        struct_c.reserve(st.containers.size());
-        file_c.reserve(st.containers.size());
+        FlatU64Map struct_c, file_c;
+        struct_c.init(st.containers.size() + 16);
+        file_c.init(st.containers.size() + 16);
         for (size_t ci = 0; ci < st.containers.size(); ci++) {
             const auto &c = st.containers[ci];
-            if (c.is_struct_container) struct_c[c.id] = (int)ci;
-            else file_c[c.id] = (int)ci;
+            bool ins = false;
+            if (c.is_struct_container) struct_c.find_or_insert(c.id, (int)ci, ins);
+            else file_c.find_or_insert(c.id, (int)ci, ins);
         }
         for (size_t i = 0; i < st.nodes.size(); i++) {
             const GraphNode &n = st.nodes[i];
             int ci = -1;
             if (st.view_mode == ViewMode::StructPrimacy || st.view_mode == ViewMode::Classes) {
-                auto it = struct_c.find(n.group_id);
-                if (it != struct_c.end()) {
-                    const auto &c = st.containers[it->second];
+                int sc = struct_c.find(n.group_id);
+                if (sc >= 0) {
+                    const auto &c = st.containers[sc];
                     if (n.x >= c.x0 - 2.0f && n.x <= c.x1 + 2.0f && n.y >= c.y0 - 2.0f && n.y <= c.y1 + 2.0f)
-                        ci = it->second;
+                        ci = sc;
                 }
-                if (ci < 0) {
-                    auto it2 = file_c.find(n.group_id);
-                    if (it2 != file_c.end()) ci = it2->second;
-                }
+                if (ci < 0) ci = file_c.find(n.group_id);
             } else {
-                auto it = file_c.find(n.group_id);
-                if (it != file_c.end()) ci = it->second;
+                ci = file_c.find(n.group_id);
             }
             if (ci >= 0) st.containers[ci].node_indices.push_back((int)i);
             else st.orphan_nodes.push_back((int)i);

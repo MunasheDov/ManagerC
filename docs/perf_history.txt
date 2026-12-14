@@ -107,3 +107,13 @@
     load+layout: 1.11 s   peak_rss=335.3 MB  (-0.1 MB vs M2)
   Idle behavior: 0 frames/sec (0% CPU/GPU) after 4 settling frames; wakes immediately on SDL input or WorkPool SDL_PushEvent.
   Verdict: PASS — zero timing or memory regression, eliminates 60–100 FPS idle spin loop.
+
+[2026-12-14] Refactor Milestone 4a: Algorithmic Layout Speedups + POD AggEdge (Zero Layout Cache)
+  - Eliminated O(Files * Symbols) 32.5M quadratic scan in layout_mode_filetu/buoyancy via O(S+F) pre-bucketing (171.8 ms -> 44.7 ms on Ramshackle, 3.8x faster).
+  - Eliminated 10M string scans in layout_boundaries via first-char dispatch + FlatU64Map + flat spawn_events (47.7 ms -> 10.6 ms, 4.5x faster).
+  - Converted AggEdge::label from std::string to POD char[48] + exact degree pre-reserve on node_adj_edges (61.9 ms -> 47.4 ms, zero per-edge heap allocs).
+  ManagerC viewer --headless-check (468 nodes, 1,313 agg edges):
+    load+layout: 0.08 s   peak_rss=69.0 MB   (flat vs M3)
+  Ramshackle viewer --headless-check (27,390 nodes, 121,493 agg edges):
+    load+layout: 0.82 s   peak_rss=335.2 MB  (-0.29 s / -26% vs M3, fastest ever; layout_build_total 131.4 ms vs 459.7 ms pre-M2 = 3.5x faster with zero cache)
+  Verdict: PASS — massive speedup across all views on Ramshackle with zero memory regression and zero layout caching.

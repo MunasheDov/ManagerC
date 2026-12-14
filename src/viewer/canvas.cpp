@@ -1868,7 +1868,7 @@ void viewer_draw_canvas(ViewerState &st) {
                   : (ae.is_backedge ? IM_COL32(235, 165, 68, dim ? 55 : 210) : edge_color_u32(ae.kind, is_sel || is_hov_e, dim));
         float thick = (is_sel || is_hov_e) ? 3.2f : (is_wall ? 2.4f : (incident ? 2.2f : (has_note ? 2.4f : (is_codepath ? 1.5f : 1.1f))));
         bool dashed = (ae.kind == EDGE_CALLBACK || ae.kind == EDGE_INDIRECT || ae.is_backedge);
-        const char *lbl = (is_sel || is_hov_e) ? ae.label.c_str() : nullptr;
+        const char *lbl = (is_sel || is_hov_e) ? ae.label : nullptr;
         std::string epill = has_note ? format_note_pill(en_it->second.first_note, en_it->second.count) : "";
         draw_curved_edge(dl, p0, p1, col, thick, dashed, lbl, incident || is_sel || is_hov_e || has_note,
                          has_note ? epill.c_str() : nullptr, sub_font);

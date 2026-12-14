@@ -156,7 +156,7 @@ struct AggEdge {
     int count = 0;
     bool cross_file = false;
     bool is_backedge = false;
-    std::string label;
+    char label[48] = {};
 };
 
 struct FileAggEdge {

@@ -774,7 +774,7 @@ static void draw_flow_links(ViewerState &st, int node_idx) {
             ImGui::PushID(ei + 10000);
             if (ImGui::SmallButton(viewer_node_name(st, ae.from_node))) viewer_select_node(st, ae.from_node, true);
             ImGui::SameLine();
-            ImGui::TextColored(edge_kind_color_v4(ae.kind), "%s", ae.label.c_str());
+            ImGui::TextColored(edge_kind_color_v4(ae.kind), "%s", ae.label);
             ImGui::PopID();
         }
         ImGui::EndChild();
@@ -788,7 +788,7 @@ static void draw_flow_links(ViewerState &st, int node_idx) {
             ImGui::PushID(ei + 20000);
             if (ImGui::SmallButton(viewer_node_name(st, ae.to_node))) viewer_select_node(st, ae.to_node, true);
             ImGui::SameLine();
-            ImGui::TextColored(edge_kind_color_v4(ae.kind), "%s", ae.label.c_str());
+            ImGui::TextColored(edge_kind_color_v4(ae.kind), "%s", ae.label);
             ImGui::PopID();
         }
         ImGui::EndChild();
