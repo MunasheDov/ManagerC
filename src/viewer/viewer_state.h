@@ -88,6 +88,8 @@ struct TimelineState {
     std::vector<TimelineNodeDelta> node_deltas; /* per-node +/- & status for current commit / range */
     std::vector<uint8_t> edge_deltas;           /* per-agg_edge: 0=untouched, 1=added, 2=removed, 3=modified */
     std::vector<uint8_t> file_edge_deltas;      /* per-file_agg_edge: 0=untouched, 1=added, 2=removed, 3=modified */
+    std::vector<uint8_t> node_conn_glow;        /* per-node target glow from changed incoming connections: 1=add, 2=rem, 3=mod */
+    std::vector<uint8_t> file_conn_glow;        /* per-file target glow from changed incoming connections: 1=add, 2=rem, 3=mod */
     float edge_anim_t = 1.0f;                   /* [0..1] sprout/sever animation progress for changed edges */
     bool  node_deltas_ready = false;
     bool  node_deltas_loading = false;

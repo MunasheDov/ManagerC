@@ -784,7 +784,7 @@ static void compute_struct_dims(const CodebaseIndex &idx, uint32_t si, uint32_t 
     int rows_per_col = (rows == 0) ? 0 : (int)((rows + (uint32_t)cols - 1) / (uint32_t)cols);
     out_cols = cols;
     out_rows = (int)rows;
-    out_w = (cols == 1) ? 276.0f : (cols == 2) ? 536.0f : (cols == 3) ? 790.0f : 1040.0f;
+    out_w = (cols == 1) ? 350.0f : (cols == 2) ? 660.0f : (cols == 3) ? 960.0f : 1240.0f;
     float by_fields = std::min(1400.0f, 78.0f + (float)rows_per_col * 18.0f);
     float ratio = (float)idx.structs[si].size_bytes / (float)std::max(1u, max_struct_bytes);
     float by_bytes = 60.0f + std::sqrt(ratio) * 120.0f;
@@ -898,8 +898,8 @@ void viewer_build_layout(ViewerState &st) {
         return n;
     };
 
-    const float STRUCT_W = 276.0f;
-    const float FN_W = 240.0f;
+    const float STRUCT_W = 350.0f;
+    const float FN_W = 320.0f;
     const float GAP_X = 16.0f;
     const float GAP_Y = 10.0f;
     const float PAD = 22.0f;
@@ -1109,7 +1109,7 @@ void viewer_build_layout(ViewerState &st) {
             float inner_w = std::max(wide_max_w, masonry_w);
 
             /* Landscape minimum width so small files stay legible at macro Fit View */
-            fc.box_w = PAD * 2 + std::max(inner_w, 580.0f);
+            fc.box_w = PAD * 2 + std::max(inner_w, 720.0f);
             fc.box_h = PAD * 2 + fc.header_h + std::max(inner_h, 130.0f);
             total_area += (double)(fc.box_w + 34.0f) * (double)(fc.box_h + 64.0f);
             fid_to_card[fid] = (int)cards.size();

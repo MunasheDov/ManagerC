@@ -267,7 +267,14 @@ static bool ctx_contains_ident(const std::string &ctx, const std::string &name) 
 static void rollup_file_edge_deltas(ViewerState &st) {
     auto &tl = st.timeline;
     tl.file_edge_deltas.assign(st.file_agg_edges.size(), 0);
-    if (st.file_agg_edges.empty()) return;
+    tl.node_conn_glow.assign(st.nodes.size(), 0);
+    tl.file_conn_glow.assign(st.idx.file_count, 0);
+
+    auto merge_glow = [](uint8_t &dst, uint8_t s) {
+        if (s == 0) return;
+        if (dst == 0) dst = s;
+        else if (dst != s) dst = 3;
+    };
 
     auto container_fid = [&](const ContainerBox &c) -> uint32_t {
         if (!c.is_struct_container) return c.id;
@@ -289,6 +296,10 @@ static void rollup_file_edge_deltas(ViewerState &st) {
         const AggEdge &ae = st.agg_edges[ei];
         if (ae.from_node < 0 || ae.to_node < 0 ||
             (size_t)ae.from_node >= st.nodes.size() || (size_t)ae.to_node >= st.nodes.size()) continue;
+        /* Light up the target node of the new/removed/modified connection */
+        int tgt_ni = (ae.kind == EDGE_READ) ? ae.from_node : ae.to_node;
+        if (tgt_ni >= 0 && (size_t)tgt_ni < tl.node_conn_glow.size())
+            merge_glow(tl.node_conn_glow[tgt_ni], es);
         const GraphNode &na = st.nodes[ae.from_node], &nb = st.nodes[ae.to_node];
         uint32_t fa = na.is_struct ? st.idx.structs[na.row_idx].file_idx : st.idx.funcs[na.row_idx].file_idx;
         uint32_t fb = nb.is_struct ? st.idx.structs[nb.row_idx].file_idx : st.idx.funcs[nb.row_idx].file_idx;
@@ -297,6 +308,7 @@ static void rollup_file_edge_deltas(ViewerState &st) {
         merge_st(key, es);
     }
 
+    if (st.file_agg_edges.empty()) return;
     for (size_t fei = 0; fei < st.file_agg_edges.size(); fei++) {
         const auto &fe = st.file_agg_edges[fei];
         if (fe.from_container < 0 || fe.to_container < 0 ||
@@ -305,16 +317,21 @@ static void rollup_file_edge_deltas(ViewerState &st) {
         uint32_t fa = container_fid(st.containers[fe.from_container]);
         uint32_t fb = container_fid(st.containers[fe.to_container]);
         uint64_t key = ((uint64_t)fa << 32) | (uint64_t)fb;
+        uint8_t st_f = 0;
         auto it = pair_status.find(key);
         if (it != pair_status.end()) {
-            tl.file_edge_deltas[fei] = it->second;
-            continue;
+            st_f = it->second;
+        } else {
+            /* Also mark edges touching newly Added ('A') or Deleted ('D') files */
+            char sa = (fa < tl.file_deltas.size()) ? tl.file_deltas[fa].status : 0;
+            char sb = (fb < tl.file_deltas.size()) ? tl.file_deltas[fb].status : 0;
+            if (sa == 'A' || sb == 'A') st_f = 1;
+            else if (sa == 'D' || sb == 'D') st_f = 2;
         }
-        /* Also mark edges touching newly Added ('A') or Deleted ('D') files */
-        char sa = (fa < tl.file_deltas.size()) ? tl.file_deltas[fa].status : 0;
-        char sb = (fb < tl.file_deltas.size()) ? tl.file_deltas[fb].status : 0;
-        if (sa == 'A' || sb == 'A') tl.file_edge_deltas[fei] = 1;
-        else if (sa == 'D' || sb == 'D') tl.file_edge_deltas[fei] = 2;
+        tl.file_edge_deltas[fei] = st_f;
+        if (st_f != 0 && fb < tl.file_conn_glow.size()) {
+            merge_glow(tl.file_conn_glow[fb], st_f);
+        }
     }
 }
 
