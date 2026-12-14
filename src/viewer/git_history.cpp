@@ -220,8 +220,329 @@ static void blame_worker_loop() {
     }
 }
 
+/* ---------- Async Per-Commit / Range Inner-Node Hunk Diff ---------- */
+
+struct TlDiffState {
+    std::mutex mu;
+    std::atomic<uint64_t> gen{0};
+    std::atomic<int> cancel_flag{0};
+    std::atomic<bool> completed{false};
+    uint64_t done_gen = 0;
+    int done_cursor = -1;
+    int done_anchor = -1;
+    std::vector<std::pair<uint32_t, TimelineNodeDelta>> done_deltas;
+};
+static TlDiffState g_tldiff;
+
+void viewer_stop_timeline_node_diff() {
+    g_tldiff.gen.fetch_add(1);
+    g_tldiff.cancel_flag.store(1);
+    g_tldiff.completed.store(false);
+}
+
+static bool ctx_contains_ident(const std::string &ctx, const std::string &name) {
+    if (name.size() < 2 || ctx.empty()) return false;
+    auto is_id = [](unsigned char c) { return std::isalnum(c) || c == '_'; };
+    size_t pos = 0;
+    while ((pos = ctx.find(name, pos)) != std::string::npos) {
+        bool left_ok  = (pos == 0 || !is_id((unsigned char)ctx[pos - 1]));
+        bool right_ok = (pos + name.size() >= ctx.size() || !is_id((unsigned char)ctx[pos + name.size()]));
+        if (left_ok && right_ok) return true;
+        pos += name.size();
+    }
+    return false;
+}
+
+void viewer_request_timeline_node_diff(ViewerState &st) {
+    auto &tl = st.timeline;
+    const auto &gh = st.git_history;
+    if (!gh.ready || !gh.is_git_repo || gh.commits.empty() || st.nodes.empty()) {
+        tl.node_deltas.clear();
+        tl.node_deltas_ready = false;
+        tl.node_deltas_loading = false;
+        return;
+    }
+    int cur = std::max(0, std::min((int)gh.commits.size() - 1, tl.cursor));
+    int anc = (tl.range_anchor >= 0 && tl.range_anchor < (int)gh.commits.size()) ? tl.range_anchor : -1;
+    tl.node_deltas_cursor = cur;
+    tl.node_deltas_anchor = anc;
+
+    /* Cancel any prior in-flight diff immediately */
+    g_tldiff.cancel_flag.store(1);
+    uint64_t my_gen = g_tldiff.gen.fetch_add(1) + 1;
+    g_tldiff.completed.store(false);
+
+    /* Partial/blobless clone: avoid network blob fetch; mark nodes in touched files from file_deltas */
+    if (gh.is_partial_clone) {
+        tl.node_deltas.assign(st.nodes.size(), {});
+        for (size_t ni = 0; ni < st.nodes.size(); ni++) {
+            const GraphNode &n = st.nodes[ni];
+            uint32_t fi = n.is_struct ? st.idx.structs[n.row_idx].file_idx : st.idx.funcs[n.row_idx].file_idx;
+            if (fi < tl.file_touched.size() && tl.file_touched[fi]) {
+                TimelineNodeDelta nd;
+                char fstat = (fi < tl.file_deltas.size()) ? tl.file_deltas[fi].status : 'M';
+                nd.status = (fstat == 'A') ? 2 : (fstat == 'D' ? 3 : 1);
+                tl.node_deltas[ni] = nd;
+            }
+        }
+        tl.node_deltas_ready = true;
+        tl.node_deltas_loading = false;
+        return;
+    }
+
+    int lo = (anc >= 0) ? std::min(cur, anc) : cur; /* newer */
+    int hi = (anc >= 0) ? std::max(cur, anc) : cur; /* older */
+    std::string newer_hash = gh.commits[lo].hash;
+    std::string older_hash = gh.commits[hi].hash;
+    bool is_root = (hi == (int)gh.commits.size() - 1);
+    std::string git_root = gh.git_root;
+    std::string prefix = git_root;
+    if (!prefix.empty() && prefix.back() != '/') prefix.push_back('/');
+
+    struct NodeSnap {
+        uint32_t node_idx;
+        uint32_t start_line;
+        uint32_t end_line;
+        int      loc;
+        std::string name;
+    };
+    struct FileSnap {
+        uint32_t file_idx;
+        char     file_status;
+        std::vector<NodeSnap> nodes;
+    };
+
+    /* Snapshot ONLY files touched in this commit / range (typically 1..20 files -> <0.1ms!) */
+    std::unordered_map<std::string, FileSnap> touched_files;
+    std::unordered_map<uint32_t, std::string> fid_to_rel;
+    std::vector<std::string> pathspecs;
+    std::error_code ec;
+    for (uint32_t fi = 0; fi < st.idx.file_count; fi++) {
+        if (fi >= tl.file_touched.size() || !tl.file_touched[fi]) continue;
+        const char *p = st.idx.files[fi].path;
+        size_t plen = strlen(p);
+        std::string rel;
+        if (plen > prefix.size() && memcmp(p, prefix.data(), prefix.size()) == 0) {
+            rel.assign(p + prefix.size(), plen - prefix.size());
+        } else {
+            fs::path cp = fs::weakly_canonical(fs::path(p), ec);
+            if (!ec) {
+                std::string cs = cp.string();
+                if (cs.rfind(prefix, 0) == 0) rel = cs.substr(prefix.size());
+            }
+        }
+        if (rel.empty()) continue;
+        char fstat = (fi < tl.file_deltas.size() && tl.file_deltas[fi].status) ? tl.file_deltas[fi].status : 'M';
+        FileSnap fsnp;
+        fsnp.file_idx = fi;
+        fsnp.file_status = fstat;
+        touched_files[rel] = std::move(fsnp);
+        fid_to_rel[fi] = rel;
+        pathspecs.push_back(rel);
+    }
+
+    if (touched_files.empty()) {
+        tl.node_deltas.assign(st.nodes.size(), {});
+        tl.node_deltas_ready = true;
+        tl.node_deltas_loading = false;
+        return;
+    }
+
+    for (size_t ni = 0; ni < st.nodes.size(); ni++) {
+        const GraphNode &n = st.nodes[ni];
+        uint32_t fi = n.is_struct ? st.idx.structs[n.row_idx].file_idx : st.idx.funcs[n.row_idx].file_idx;
+        auto it = fid_to_rel.find(fi);
+        if (it == fid_to_rel.end()) continue;
+        NodeSnap ns;
+        ns.node_idx = (uint32_t)ni;
+        if (n.is_struct) {
+            const StructRow &sr = st.idx.structs[n.row_idx];
+            ns.start_line = sr.line;
+            ns.end_line   = sr.line + sr.field_count + 14u;
+            ns.loc        = std::max(1, (int)sr.field_count + 2);
+            ns.name       = sr.name ? sr.name : "";
+        } else {
+            const FuncRow &fr = st.idx.funcs[n.row_idx];
+            ns.start_line = fr.line;
+            ns.end_line   = (fr.end_line >= fr.line) ? fr.end_line : fr.line;
+            ns.loc        = std::max(1, n.loc);
+            ns.name       = fr.name ? fr.name : "";
+        }
+        /* Strip Class:: / Namespace. prefix for hunk header matching */
+        size_t sep = ns.name.find_last_of(":.");
+        if (sep != std::string::npos && sep + 1 < ns.name.size())
+            ns.name = ns.name.substr(sep + 1);
+        touched_files[it->second].nodes.push_back(std::move(ns));
+    }
+
+    tl.node_deltas_loading = true;
+    tl.node_deltas_ready = false;
+    g_tldiff.cancel_flag.store(0);
+
+    std::thread([git_root, older_hash, newer_hash, is_root, cur, anc, my_gen,
+                 touched_files = std::move(touched_files),
+                 pathspecs = std::move(pathspecs)]() mutable {
+        mc_prof_thread_name("TlNodeDiff");
+        MC_PROF_SCOPE("timeline_node_diff");
+
+        std::unordered_map<uint32_t, TimelineNodeDelta> accum;
+
+        /* Pre-mark whole-file additions/deletions */
+        for (const auto &kv : touched_files) {
+            if (kv.second.file_status == 'A' || kv.second.file_status == 'D') {
+                uint8_t st_code = (kv.second.file_status == 'A') ? 2 : 3;
+                for (const auto &ns : kv.second.nodes) {
+                    auto &d = accum[ns.node_idx];
+                    d.status = st_code;
+                    if (st_code == 2) d.added = ns.loc;
+                    else d.deleted = ns.loc;
+                }
+            }
+        }
+
+        std::string base_ref = older_hash + "~1";
+        std::vector<const char *> argv;
+        argv.push_back("git");
+        argv.push_back("--no-optional-locks");
+        if (is_root) {
+            argv.push_back("show");
+            argv.push_back("--unified=0");
+            argv.push_back("--format=");
+            argv.push_back(newer_hash.c_str());
+        } else {
+            argv.push_back("diff");
+            argv.push_back("--unified=0");
+            argv.push_back(base_ref.c_str());
+            argv.push_back(newer_hash.c_str());
+        }
+        argv.push_back("--");
+        if (pathspecs.size() <= 32) {
+            for (const auto &ps : pathspecs) argv.push_back(ps.c_str());
+        }
+        argv.push_back(nullptr);
+
+        OsProcOpts opts = {};
+        opts.cwd = git_root.c_str();
+        opts.timeout_ms = 3500;
+        opts.max_bytes = 4u * 1024u * 1024u;
+        opts.git_safe_env = 1;
+        opts.cancel_flag = (const volatile int *)&g_tldiff.cancel_flag;
+
+        OsProcResult res;
+        if (os_proc_run(argv.data(), &opts, &res)) {
+            if (g_tldiff.gen.load() == my_gen && res.out && res.len > 0) {
+                FileSnap *cur_fs = nullptr;
+                const char *buf = res.out;
+                size_t len = res.len;
+                size_t pos = 0;
+                while (pos < len) {
+                    size_t s = pos;
+                    while (pos < len && buf[pos] != '\n') pos++;
+                    size_t e = pos;
+                    if (e > s && buf[e - 1] == '\r') e--;
+                    if (pos < len && buf[pos] == '\n') pos++;
+                    const char *ln = buf + s;
+                    size_t n = e - s;
+
+                    if (n > 6 && memcmp(ln, "+++ b/", 6) == 0) {
+                        std::string rel(ln + 6, n - 6);
+                        auto it = touched_files.find(rel);
+                        cur_fs = (it != touched_files.end()) ? &it->second : nullptr;
+                    } else if (n >= 13 && memcmp(ln, "+++ /dev/null", 13) == 0) {
+                        cur_fs = nullptr;
+                    } else if (cur_fs && cur_fs->file_status != 'A' && cur_fs->file_status != 'D' &&
+                               n > 3 && memcmp(ln, "@@ ", 3) == 0) {
+                        /* Parse @@ -os,oc +ns,nc @@ <context> */
+                        const char *end_at = strstr(ln + 3, " @@");
+                        if (end_at && end_at >= ln + n) end_at = nullptr;
+                        size_t hdr_len = end_at ? (size_t)(end_at - ln) : std::min<size_t>(n, 96);
+                        char tmp[128];
+                        size_t cl = std::min(hdr_len, sizeof(tmp) - 1);
+                        memcpy(tmp, ln, cl); tmp[cl] = '\0';
+
+                        unsigned int os = 0, oc = 1, ns_ln = 0, nc = 1;
+                        const char *minus = strchr(tmp + 3, '-');
+                        if (minus) {
+                            if (sscanf(minus + 1, "%u,%u", &os, &oc) != 2) {
+                                sscanf(minus + 1, "%u", &os); oc = 1;
+                            }
+                        }
+                        const char *plus = strchr(tmp + 3, '+');
+                        if (plus) {
+                            if (sscanf(plus + 1, "%u,%u", &ns_ln, &nc) != 2) {
+                                sscanf(plus + 1, "%u", &ns_ln); nc = 1;
+                            }
+                        }
+                        uint32_t ne_ln = (nc == 0) ? ns_ln : (ns_ln + nc - 1);
+                        std::string ctx;
+                        if (end_at && (size_t)((end_at + 3) - ln) < n) {
+                            const char *cs = end_at + 3;
+                            while (cs < ln + n && *cs == ' ') cs++;
+                            ctx.assign(cs, (size_t)((ln + n) - cs));
+                        }
+
+                        /* 1. Match by line range overlap */
+                        bool any_matched = false;
+                        for (const auto &nd_s : cur_fs->nodes) {
+                            if (nd_s.start_line == 0) continue;
+                            if (ns_ln <= nd_s.end_line && ne_ln >= nd_s.start_line) {
+                                any_matched = true;
+                                auto &d = accum[nd_s.node_idx];
+                                d.added += (int)nc;
+                                d.deleted += (int)oc;
+                                if (d.status == 0) d.status = 1;
+                            }
+                        }
+                        /* 2. Fallback: match by enclosing symbol name in @@ ... @@ <ctx> (handles shifted lines in older commits) */
+                        if (!any_matched && !ctx.empty()) {
+                            for (const auto &nd_s : cur_fs->nodes) {
+                                if (ctx_contains_ident(ctx, nd_s.name)) {
+                                    auto &d = accum[nd_s.node_idx];
+                                    d.added += (int)nc;
+                                    d.deleted += (int)oc;
+                                    if (d.status == 0) d.status = 1;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            os_proc_free(&res);
+        }
+
+        if (g_tldiff.gen.load() != my_gen) return;
+
+        /* Refine status: if a node had 0 deletions and added >= 85% of its LOC, classify as Added (2) */
+        for (const auto &kv : touched_files) {
+            if (kv.second.file_status == 'A' || kv.second.file_status == 'D') continue;
+            for (const auto &ns : kv.second.nodes) {
+                auto it = accum.find(ns.node_idx);
+                if (it != accum.end() && it->second.status == 1 &&
+                    it->second.deleted == 0 && it->second.added >= (int)(ns.loc * 0.85f) && ns.loc >= 2) {
+                    it->second.status = 2;
+                }
+            }
+        }
+
+        std::vector<std::pair<uint32_t, TimelineNodeDelta>> sparse;
+        sparse.reserve(accum.size());
+        for (const auto &kv : accum) sparse.push_back(kv);
+
+        std::lock_guard<std::mutex> lk(g_tldiff.mu);
+        if (g_tldiff.gen.load() == my_gen) {
+            g_tldiff.done_gen = my_gen;
+            g_tldiff.done_cursor = cur;
+            g_tldiff.done_anchor = anc;
+            g_tldiff.done_deltas = std::move(sparse);
+            g_tldiff.completed.store(true);
+        }
+    }).detach();
+}
+
 void viewer_stop_git_history() {
     /* Non-blocking cancel: never join worker threads on the UI thread! */
+    viewer_stop_timeline_node_diff();
     g_hist_gen.fetch_add(1);
     g_hist_job.cancel_flag.store(1);
     g_hist_job.completed.store(false);
@@ -696,6 +1017,25 @@ void viewer_poll_git_history(ViewerState &st) {
             g_hist_job.completed.store(false);
             if (st.view_mode == ViewMode::Buoyancy) {
                 st.async_relayout_needed = true;
+            }
+        }
+    }
+
+    /* Drain any completed async timeline per-node hunk diff */
+    if (g_tldiff.completed.load()) {
+        std::lock_guard<std::mutex> lk(g_tldiff.mu);
+        if (g_tldiff.completed.load()) {
+            g_tldiff.completed.store(false);
+            if (g_tldiff.done_gen == g_tldiff.gen.load() &&
+                g_tldiff.done_cursor == st.timeline.cursor &&
+                g_tldiff.done_anchor == st.timeline.range_anchor) {
+                st.timeline.node_deltas.assign(st.nodes.size(), {});
+                for (const auto &kv : g_tldiff.done_deltas) {
+                    if (kv.first < st.timeline.node_deltas.size())
+                        st.timeline.node_deltas[kv.first] = kv.second;
+                }
+                st.timeline.node_deltas_ready = true;
+                st.timeline.node_deltas_loading = false;
             }
         }
     }

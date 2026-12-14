@@ -99,6 +99,10 @@ void viewer_compute_timeline_stats(const ViewerState &st, int cursor, std::vecto
 /* Per-file lazy git blame --porcelain loader (Phase 4) */
 const FileBlameCache *viewer_get_file_blame(ViewerState &st, uint32_t file_idx);
 
+/* Async per-commit / commit-range hunk diff mapped to inner GraphNodes */
+void viewer_request_timeline_node_diff(ViewerState &st);
+void viewer_stop_timeline_node_diff();
+
 /* Color ramps (return ImU32-compatible ABGR packed uint32_t) */
 uint32_t viewer_heat_fill_col(float heat, int alpha);
 uint32_t viewer_heat_border_col(float heat, int alpha);

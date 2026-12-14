@@ -61,6 +61,11 @@ struct TimelineFileDelta {
     char status = 0;                 /* 0 = untouched, 'A', 'M', 'D', 'R' */
 };
 
+struct TimelineNodeDelta {
+    int added = 0;
+    int deleted = 0;
+    uint8_t status = 0;              /* 0 = untouched, 1 = modified, 2 = added, 3 = deleted */
+};
 struct TimelineState {
     bool  open = false;
     bool  playing = false;
@@ -80,6 +85,11 @@ struct TimelineState {
     std::vector<uint8_t> file_alive; /* 1 if file exists at commits[cursor] */
     std::vector<uint8_t> file_touched; /* 1 if file modified in commits[cursor] (or range) */
     std::vector<TimelineFileDelta> file_deltas; /* per-file +/- & author for current commit / range */
+    std::vector<TimelineNodeDelta> node_deltas; /* per-node +/- & status for current commit / range */
+    bool  node_deltas_ready = false;
+    bool  node_deltas_loading = false;
+    int   node_deltas_cursor = -1;
+    int   node_deltas_anchor = -1;
     std::vector<FileHistoryStats> file_stats; /* time-sliced stats as of commits[cursor] */
     std::vector<FloatingMarker> floaters;
 };
@@ -393,9 +403,10 @@ struct ViewerState {
     GitHistoryState git_history;
     TimelineState timeline;
 
-    /* Baked multi-size fonts for crisp dynamic zoom (11, 14, 18, 24px) */
+    /* Baked multi-size fonts for crisp dynamic zoom (12, 16, 21, 28px) */
     ImFont *fonts[4] = { nullptr, nullptr, nullptr, nullptr };
     ImFont *code_font = nullptr;
+    float ui_font_scale = 1.0f;      /* user-configurable global UI & canvas font scale */
 
     /* Floating custom-note popup & right-click context menu */
     char note_buf[512] = {};

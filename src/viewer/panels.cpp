@@ -667,6 +667,17 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
     }
     ImGui::Checkbox("SDF", &st.use_sdf_rects);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Alternative GPU instanced SDF rounded-rectangle renderer");
+    ImGui::SameLine();
+    if (ImGui::SmallButton("A-")) st.ui_font_scale = std::max(0.75f, st.ui_font_scale - 0.10f);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Decrease font size (Ctrl+-)");
+    ImGui::SameLine(0.0f, 2.0f);
+    char fs_lbl[16];
+    snprintf(fs_lbl, sizeof(fs_lbl), "%d%%", (int)(st.ui_font_scale * 100.0f + 0.5f));
+    if (ImGui::SmallButton(fs_lbl)) st.ui_font_scale = 1.0f;
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Reset font size to 100%% (Ctrl+0)");
+    ImGui::SameLine(0.0f, 2.0f);
+    if (ImGui::SmallButton("A+")) st.ui_font_scale = std::min(1.60f, st.ui_font_scale + 0.10f);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Increase font size (Ctrl+=)");
     ImGui::SameLine(); ImGui::TextDisabled("|"); ImGui::SameLine();
     if (ImGui::SmallButton("Save Pins")) {
         bool ok = viewer_save_pins(st, viewer_pins_path(st));

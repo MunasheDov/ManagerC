@@ -70,7 +70,7 @@ static void elide_text_exact(ImFont *font, float font_sz, char *dst, size_t cap,
 static ImFont *pick_font(const ViewerState &st, float target_px) {
     /* Prefer the smallest baked font >= target_px (downscaling crisp glyphs rather than
        upscaling small bitmaps) for smooth, non-blurry zoom scaling without jarring pops. */
-    static const float sizes[4] = { 11.0f, 14.0f, 18.0f, 24.0f };
+    static const float sizes[4] = { 12.0f, 16.0f, 21.0f, 28.0f };
     for (int i = 0; i < 4; i++) {
         if (st.fonts[i] && sizes[i] >= target_px - 0.5f) return st.fonts[i];
     }
@@ -566,10 +566,11 @@ void viewer_draw_canvas(ViewerState &st) {
     const bool macro_cards = (!is_codepath && st.cam.zoom < 0.30f && st.focused_node < 0);
     const int lod = (st.cam.zoom < 0.30f) ? 0 : (st.cam.zoom < 0.42f) ? 1 : 2;
     const float z_t = std::sqrt(std::max(0.0f, st.cam.zoom));
-    const float g_hdr_sz   = std::max(12.0f, std::min(18.0f, 9.5f + 7.5f * z_t));
-    const float g_title_sz = std::max(11.5f, std::min(16.0f, 9.5f + 5.5f * z_t));
-    const float g_sub_sz   = std::max(10.0f, std::min(12.5f, 8.5f + 3.5f * z_t));
-    const float g_field_sz = std::max(10.0f, std::min(12.5f, 8.8f + 3.2f * z_t));
+    const float fs = st.ui_font_scale;
+    const float g_hdr_sz   = std::max(13.0f, std::min(22.0f, (10.5f + 8.0f * z_t) * fs));
+    const float g_title_sz = std::max(12.5f, std::min(20.0f, (10.5f + 6.0f * z_t) * fs));
+    const float g_sub_sz   = std::max(11.0f, std::min(16.0f, (9.5f  + 3.8f * z_t) * fs));
+    const float g_field_sz = std::max(11.0f, std::min(16.0f, (9.8f  + 3.5f * z_t) * fs));
     ImFont *sub_font   = pick_font(st, g_sub_sz);
     ImFont *code_font  = st.code_font ? st.code_font : sub_font;
 
@@ -656,6 +657,37 @@ void viewer_draw_canvas(ViewerState &st) {
         }
         if ((size_t)ni < st.node_changed.size() && st.node_changed[ni]) {
             ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.58f, 1.0f), "[MOD] Modified vs git HEAD");
+        }
+        if (st.timeline.open && st.git_history.ready && !st.git_history.commits.empty() &&
+            st.timeline.node_deltas_ready && (size_t)ni < st.timeline.node_deltas.size() &&
+            st.timeline.node_deltas[ni].status != 0) {
+            const auto &nd = st.timeline.node_deltas[ni];
+            const char *st_lbl = (nd.status == 2) ? "Added" : (nd.status == 3 ? "Deleted" : "Modified");
+            int cur = std::max(0, std::min((int)st.git_history.commits.size() - 1, st.timeline.cursor));
+            const auto &cm = st.git_history.commits[cur];
+            const char *anm = (cm.author_idx >= 0 && cm.author_idx < (int)st.git_history.authors.size())
+                            ? st.git_history.authors[cm.author_idx].name.c_str() : "";
+            ImVec4 tcol = (nd.status == 2 || (nd.added > 0 && nd.deleted == 0))
+                        ? ImVec4(0.32f, 0.92f, 0.56f, 1.0f)
+                        : (nd.status == 3 || (nd.deleted > 0 && nd.added == 0))
+                        ? ImVec4(0.95f, 0.38f, 0.42f, 1.0f)
+                        : ImVec4(0.96f, 0.80f, 0.36f, 1.0f);
+            if (st.timeline.range_anchor >= 0 && st.timeline.range_anchor != cur) {
+                int span = std::abs(st.timeline.range_anchor - cur) + 1;
+                if (nd.added > 0 || nd.deleted > 0)
+                    ImGui::TextColored(tcol, "Timeline range (%d commits, %s): +%d / -%d", span, st_lbl, nd.added, nd.deleted);
+                else
+                    ImGui::TextColored(tcol, "Timeline range (%d commits, %s)", span, st_lbl);
+            } else {
+                if (nd.added > 0 || nd.deleted > 0)
+                    ImGui::TextColored(tcol, "Commit %s (%s): +%d / -%d%s%s",
+                                       cm.short_hash.c_str(), st_lbl, nd.added, nd.deleted,
+                                       anm[0] ? " by " : "", anm);
+                else
+                    ImGui::TextColored(tcol, "Commit %s (%s)%s%s",
+                                       cm.short_hash.c_str(), st_lbl,
+                                       anm[0] ? " by " : "", anm);
+            }
         }
         if (ni < (int)node_notes.size() && node_notes[ni].count > 0) {
             std::string pill = format_note_pill(node_notes[ni].first_note, node_notes[ni].count);
@@ -854,6 +886,7 @@ void viewer_draw_canvas(ViewerState &st) {
                     }
                 }
             }
+            viewer_request_timeline_node_diff(st);
             const char *anm = (cm.author_idx >= 0 && cm.author_idx < (int)st.git_history.authors.size())
                             ? st.git_history.authors[cm.author_idx].name.c_str() : "";
             uint32_t acol = viewer_author_border_col(cm.author_idx, st.git_history, 245);
@@ -1159,9 +1192,9 @@ void viewer_draw_canvas(ViewerState &st) {
        ALWAYS move smoothly with zero teleports! */
     if (macro_cards && !st.containers.empty()) {
         MC_PROF_SCOPE("canvas_macro");
-        const float macro_dir_sz   = std::max(9.0f,  std::min(11.0f, 9.0f  + st.cam.zoom * 7.0f));
-        const float macro_title_sz = std::max(10.5f, std::min(14.5f, 10.5f + st.cam.zoom * 13.0f));
-        const float macro_sub_sz   = std::max(9.0f,  std::min(11.5f, 9.0f  + st.cam.zoom * 8.0f));
+        const float macro_dir_sz   = std::max(10.0f, std::min(15.0f, (10.0f + st.cam.zoom * 7.5f) * fs));
+        const float macro_title_sz = std::max(11.5f, std::min(18.5f, (11.5f + st.cam.zoom * 14.0f) * fs));
+        const float macro_sub_sz   = std::max(10.0f, std::min(15.0f, (10.0f + st.cam.zoom * 8.5f) * fs));
         ImFont *df = pick_font(st, macro_dir_sz);
         ImFont *sf = pick_font(st, macro_sub_sz);
         int hit_see_macro = -1;
@@ -2308,19 +2341,33 @@ void viewer_draw_canvas(ViewerState &st) {
         int alpha = (!in_tgt || (!passes && !is_sel && !is_foc)) ? 34 : (n.is_unused ? (active ? 115 : 45) : (active ? 245 : 80));
         float node_tl_flash = 0.0f;
         uint32_t nfid = n.is_struct ? st.idx.structs[n.row_idx].file_idx : st.idx.funcs[n.row_idx].file_idx;
+        const TimelineNodeDelta *tl_nd = (tl_active && st.timeline.node_deltas_ready &&
+                                          i < st.timeline.node_deltas.size() &&
+                                          st.timeline.node_deltas[i].status != 0)
+                                       ? &st.timeline.node_deltas[i] : nullptr;
         if (tl_active && nfid < st.timeline.file_alpha.size()) {
             float fa = st.timeline.file_alpha[nfid];
             if (fa < 0.03f && !is_sel && !is_foc) return;
             alpha = (int)(alpha * fa);
+            bool node_untouched = st.timeline.node_deltas_ready
+                                ? (tl_nd == nullptr)
+                                : (nfid < st.timeline.file_touched.size() && !st.timeline.file_touched[nfid]);
             bool dim_this = (st.timeline.dim_unaffected || st.color_lens == ColorLens::DiffStatus) &&
-                            nfid < st.timeline.file_touched.size() && !st.timeline.file_touched[nfid] &&
-                            !is_sel && !is_foc;
-            if (dim_this) alpha = std::min(alpha, 30);
+                            node_untouched && !is_sel && !is_foc;
+            if (dim_this) alpha = std::min(alpha, 32);
             node_tl_flash = st.timeline.file_flash[nfid];
         }
         (void)node_tl_flash;
         float bw = p1.x - p0.x, bh = p1.y - p0.y;
-        bool show_node_mod_pill = is_mod && bw > 68.0f && bh >= 34.0f;
+        float tl_nd_ratio = 0.5f;
+        if (tl_nd) {
+            if (tl_nd->status == 2 || (tl_nd->added > 0 && tl_nd->deleted == 0)) tl_nd_ratio = 1.0f;
+            else if (tl_nd->status == 3 || (tl_nd->deleted > 0 && tl_nd->added == 0)) tl_nd_ratio = 0.0f;
+            else if (tl_nd->added > 0 && tl_nd->deleted > 0) tl_nd_ratio = (float)tl_nd->added / (float)(tl_nd->added + tl_nd->deleted);
+            else tl_nd_ratio = 0.55f;
+        }
+        bool show_tl_diff_pill = (tl_nd != nullptr) && bw > 54.0f && bh >= 22.0f;
+        bool show_node_mod_pill = !show_tl_diff_pill && is_mod && bw > 68.0f && bh >= 34.0f;
 
         if (pass != NodeDrawPass::OverlayOnly) {
             ImU32 fill, border, accent = 0;
@@ -2362,6 +2409,24 @@ void viewer_draw_canvas(ViewerState &st) {
                 accent = IM_COL32(245, 165, 60, alpha);
             }
 
+            /* Timeline per-node diff coloring (Oklab crimson red <-> emerald green) */
+            if (tl_nd) {
+                ImU32 diff_b = oklab_lerp_col(224, 54, 62, 36, 204, 112, tl_nd_ratio, std::min(255, alpha + 15));
+                if (st.color_lens == ColorLens::DiffStatus) {
+                    int churn = tl_nd->added + tl_nd->deleted;
+                    float inten = (churn > 0) ? std::min(1.0f, 0.38f + 0.62f * (std::log2((float)(1 + churn)) / 6.0f)) : 0.65f;
+                    int r_lo = (int)(26 + (116 - 26) * inten), g_lo = (int)(26 + (28 - 26) * inten), b_lo = (int)(32 + (32 - 32) * inten);
+                    int r_hi = (int)(22 + (24 - 22) * inten),  g_hi = (int)(36 + (108 - 36) * inten), b_hi = (int)(36 + (64 - 36) * inten);
+                    fill = oklab_lerp_col(r_lo, g_lo, b_lo, r_hi, g_hi, b_hi, tl_nd_ratio, alpha);
+                    accent = diff_b;
+                }
+                border = diff_b;
+            } else if (st.color_lens == ColorLens::DiffStatus && !tl_active && is_mod) {
+                fill   = IM_COL32(24, 72, 48, alpha);
+                border = IM_COL32(46, 204, 118, std::min(255, alpha + 15));
+                accent = border;
+            }
+
             if (is_sel) border = IM_COL32(255, 210, 85, 255);
             else if (is_foc) border = IM_COL32(110, 195, 255, 255);
 
@@ -2372,7 +2437,7 @@ void viewer_draw_canvas(ViewerState &st) {
                 ri.fill_col = fill;
                 ri.border_col = border;
                 ri.radius = std::min(rounding, std::min(bw, bh) * 0.30f);
-                ri.border_px = is_sel ? 2.4f : 1.2f;
+                ri.border_px = is_sel ? 2.4f : (tl_nd ? 1.8f : 1.2f);
                 if (accent != 0 && bh >= 10.0f) {
                     ri.top_col = accent;
                     ri.top_px = std::min(3.5f, bh * 0.22f);
@@ -2381,7 +2446,10 @@ void viewer_draw_canvas(ViewerState &st) {
                     ri.left_col = lang_accent_col(nlk, alpha);
                     ri.left_px = std::min(3.0f, bw * 0.18f);
                 }
-                if (is_mod && !show_node_mod_pill) {
+                if (tl_nd && !show_tl_diff_pill) {
+                    ri.right_col = oklab_lerp_col(224, 54, 62, 36, 204, 112, tl_nd_ratio, std::min(250, alpha + 20));
+                    ri.right_px = std::min(4.0f, bw * 0.25f);
+                } else if (is_mod && !show_node_mod_pill && !show_tl_diff_pill) {
                     ri.right_col = IM_COL32(42, 182, 106, std::min(245, alpha + 20));
                     ri.right_px = std::min(3.5f, bw * 0.25f);
                 }
@@ -2411,9 +2479,38 @@ void viewer_draw_canvas(ViewerState &st) {
             std::string pill = format_note_pill(node_notes[i].first_note, node_notes[i].count);
             draw_note_pill(dl, sub_font, std::max(10.0f, std::min(12.0f, g_sub_sz)), ImVec2(p1.x, p0.y), pill.c_str());
         }
-        /* Clean status indicators: MOD pill on tall cards, emerald right-edge stripe on compact single-line cards */
+        /* Clean status indicators: timeline +/- diff pill or MOD pill on tall cards, right-edge stripe on compact cards */
         float br_x = p1.x - 4.0f;
-        if (show_node_mod_pill) {
+        if (show_tl_diff_pill) {
+            char dp[32];
+            if (tl_nd->added > 0 && tl_nd->deleted > 0) {
+                if (bw >= 92.0f) snprintf(dp, sizeof(dp), "+%d/-%d", tl_nd->added, tl_nd->deleted);
+                else             snprintf(dp, sizeof(dp), "+%d", tl_nd->added);
+            } else if (tl_nd->added > 0) {
+                if (tl_nd->status == 2 && bw >= 110.0f) snprintf(dp, sizeof(dp), "NEW +%d", tl_nd->added);
+                else                                     snprintf(dp, sizeof(dp), "+%d", tl_nd->added);
+            } else if (tl_nd->deleted > 0) {
+                if (tl_nd->status == 3 && bw >= 110.0f) snprintf(dp, sizeof(dp), "DEL -%d", tl_nd->deleted);
+                else                                     snprintf(dp, sizeof(dp), "-%d", tl_nd->deleted);
+            } else {
+                snprintf(dp, sizeof(dp), "%s", tl_nd->status == 2 ? "+NEW" : (tl_nd->status == 3 ? "-DEL" : "~MOD"));
+            }
+            float psz = std::max(9.5f, std::min(12.0f, 10.0f * st.ui_font_scale));
+            ImFont *pf = pick_font(st, psz);
+            ImVec2 ts = pf->CalcTextSizeA(psz, FLT_MAX, 0.0f, dp);
+            float pw = ts.x + 8.0f, ph = psz + 3.0f;
+            ImVec2 mb0(br_x - pw, p1.y - ph - 3.0f);
+            ImVec2 mb1(br_x, p1.y - 3.0f);
+            ImU32 pbg = oklab_lerp_col(168, 36, 44, 24, 148, 82, tl_nd_ratio, std::min(248, alpha + 20));
+            dl->AddRectFilled(mb0, mb1, pbg, 3.0f);
+            dl->AddText(pf, psz, ImVec2(mb0.x + 4.0f, mb0.y + 1.0f), IM_COL32(246, 255, 248, 255), dp);
+            br_x = mb0.x - 4.0f;
+        } else if (tl_nd && pass == NodeDrawPass::FullImGui) {
+            float rounding = n.is_struct ? 7.0f : 4.0f;
+            ImU32 pbg = oklab_lerp_col(224, 54, 62, 36, 204, 112, tl_nd_ratio, std::min(250, alpha + 20));
+            dl->AddRectFilled(ImVec2(std::max(p0.x, p1.x - 4.0f), p0.y), p1,
+                              pbg, rounding, ImDrawFlags_RoundCornersRight);
+        } else if (show_node_mod_pill) {
             float psz = 9.5f;
             ImFont *pf = pick_font(st, psz);
             ImVec2 ts = pf->CalcTextSizeA(psz, FLT_MAX, 0.0f, "MOD");

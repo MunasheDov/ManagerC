@@ -842,14 +842,14 @@ int main(int argc, char **argv) {
     const char *chosen_mono = nullptr;
     for (int i = 0; mono_fonts[i]; i++) { if (fs::exists(mono_fonts[i])) { chosen_mono = mono_fonts[i]; break; } }
 
-    const float sizes[4] = { 11.0f, 14.0f, 18.0f, 24.0f };
+    const float sizes[4] = { 12.0f, 16.0f, 21.0f, 28.0f };
     if (chosen_ui) {
-        /* Default UI font = 15px */
-        io.Fonts->AddFontFromFileTTF(chosen_ui, 15.0f);
+        /* Default UI font = 17px (crisp, legible default; further scaled by st.ui_font_scale) */
+        io.Fonts->AddFontFromFileTTF(chosen_ui, 17.0f);
         for (int s = 0; s < 4; s++) st.fonts[s] = io.Fonts->AddFontFromFileTTF(chosen_ui, sizes[s]);
     }
     if (chosen_mono) {
-        st.code_font = io.Fonts->AddFontFromFileTTF(chosen_mono, 13.5f);
+        st.code_font = io.Fonts->AddFontFromFileTTF(chosen_mono, 15.5f);
     }
 
     ImGui_ImplSDL2_InitForOpenGL(window, gl_ctx);
@@ -869,7 +869,7 @@ int main(int argc, char **argv) {
                            st.cam.easing || st.bg_indexing || st.git_history.loading ||
                            st.async_relayout_needed || st.reindex_requested ||
                            !st.pending_open_path.empty() ||
-                           (st.timeline.open && (st.timeline.playing || st.timeline.animating)) ||
+                           (st.timeline.open && (st.timeline.playing || st.timeline.animating || st.timeline.node_deltas_loading)) ||
                            (st.status_time > 0.0 && ImGui::GetTime() - st.status_time < 4.5) ||
                            idle_frames < 4;
 
@@ -995,6 +995,12 @@ int main(int argc, char **argv) {
                             st.status_msg = ok ? "Copied prompt to clipboard" : "Clipboard copy failed";
                             st.status_time = ImGui::GetTime();
                         }
+                    } else if ((k == SDLK_EQUALS || k == SDLK_PLUS || k == SDLK_KP_PLUS) && ctrl) {
+                        st.ui_font_scale = std::min(1.60f, st.ui_font_scale + 0.10f);
+                    } else if ((k == SDLK_MINUS || k == SDLK_KP_MINUS) && ctrl) {
+                        st.ui_font_scale = std::max(0.75f, st.ui_font_scale - 0.10f);
+                    } else if ((k == SDLK_0 || k == SDLK_KP_0) && ctrl) {
+                        st.ui_font_scale = 1.0f;
                     }
                 }
             }
@@ -1002,6 +1008,7 @@ int main(int argc, char **argv) {
 
         viewer_poll_git_history(st);
 
+        io.FontGlobalScale = st.ui_font_scale;
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplSDL2_NewFrame();
         ImGui::NewFrame();
@@ -1348,7 +1355,7 @@ int main(int argc, char **argv) {
         }
 
         if (ev_count > 0 || st.cam.easing || st.bg_indexing || st.git_history.loading ||
-            (st.timeline.open && (st.timeline.playing || st.timeline.animating))) {
+            (st.timeline.open && (st.timeline.playing || st.timeline.animating || st.timeline.node_deltas_loading))) {
             idle_frames = 0;
         } else {
             idle_frames++;
