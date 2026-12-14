@@ -139,6 +139,20 @@ void viewer_open_note_popup(ViewerState &st, int node_idx, int edge_idx, uint32_
     st.note_popup_line_start = line_start;
     st.note_popup_line_end = line_end;
     st.note_buf[0] = '\0';
+    if (st.timeline.open && st.git_history.ready && !st.git_history.commits.empty()) {
+        int nc = (int)st.git_history.commits.size();
+        int cur = std::max(0, std::min(nc - 1, st.timeline.cursor));
+        if (st.timeline.range_anchor >= 0 && st.timeline.range_anchor < nc && st.timeline.range_anchor != cur) {
+            int lo = std::min(cur, st.timeline.range_anchor);
+            int hi = std::max(cur, st.timeline.range_anchor);
+            snprintf(st.note_buf, sizeof(st.note_buf), "[commits %s..%s] ",
+                     st.git_history.commits[hi].short_hash.c_str(),
+                     st.git_history.commits[lo].short_hash.c_str());
+        } else {
+            snprintf(st.note_buf, sizeof(st.note_buf), "[commit %s] ",
+                     st.git_history.commits[cur].short_hash.c_str());
+        }
+    }
 }
 
 void viewer_draw_note_popup(ViewerState &st) {
@@ -669,15 +683,15 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Alternative GPU instanced SDF rounded-rectangle renderer");
     ImGui::SameLine();
     if (ImGui::SmallButton("A-")) st.ui_font_scale = std::max(0.75f, st.ui_font_scale - 0.10f);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Decrease font size (Ctrl+-)");
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Decrease card text size (Ctrl+-)");
     ImGui::SameLine(0.0f, 2.0f);
     char fs_lbl[16];
     snprintf(fs_lbl, sizeof(fs_lbl), "%d%%", (int)(st.ui_font_scale * 100.0f + 0.5f));
     if (ImGui::SmallButton(fs_lbl)) st.ui_font_scale = 1.0f;
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Reset font size to 100%% (Ctrl+0)");
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Reset card text size to 100%% (Ctrl+0)");
     ImGui::SameLine(0.0f, 2.0f);
-    if (ImGui::SmallButton("A+")) st.ui_font_scale = std::min(1.60f, st.ui_font_scale + 0.10f);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Increase font size (Ctrl+=)");
+    if (ImGui::SmallButton("A+")) st.ui_font_scale = std::min(1.80f, st.ui_font_scale + 0.10f);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Increase card text size (Ctrl+=)");
     ImGui::SameLine(); ImGui::TextDisabled("|"); ImGui::SameLine();
     if (ImGui::SmallButton("Save Pins")) {
         bool ok = viewer_save_pins(st, viewer_pins_path(st));

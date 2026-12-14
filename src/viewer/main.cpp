@@ -842,9 +842,9 @@ int main(int argc, char **argv) {
     const char *chosen_mono = nullptr;
     for (int i = 0; mono_fonts[i]; i++) { if (fs::exists(mono_fonts[i])) { chosen_mono = mono_fonts[i]; break; } }
 
-    const float sizes[4] = { 12.0f, 16.0f, 21.0f, 28.0f };
+    const float sizes[4] = { 12.0f, 16.0f, 22.0f, 32.0f };
     if (chosen_ui) {
-        /* Default UI font = 17px (crisp, legible default; further scaled by st.ui_font_scale) */
+        /* Default UI chrome font = 17px (fixed crisp chrome; st.ui_font_scale scales canvas card text) */
         io.Fonts->AddFontFromFileTTF(chosen_ui, 17.0f);
         for (int s = 0; s < 4; s++) st.fonts[s] = io.Fonts->AddFontFromFileTTF(chosen_ui, sizes[s]);
     }
@@ -996,7 +996,7 @@ int main(int argc, char **argv) {
                             st.status_time = ImGui::GetTime();
                         }
                     } else if ((k == SDLK_EQUALS || k == SDLK_PLUS || k == SDLK_KP_PLUS) && ctrl) {
-                        st.ui_font_scale = std::min(1.60f, st.ui_font_scale + 0.10f);
+                        st.ui_font_scale = std::min(1.80f, st.ui_font_scale + 0.10f);
                     } else if ((k == SDLK_MINUS || k == SDLK_KP_MINUS) && ctrl) {
                         st.ui_font_scale = std::max(0.75f, st.ui_font_scale - 0.10f);
                     } else if ((k == SDLK_0 || k == SDLK_KP_0) && ctrl) {
@@ -1008,7 +1008,6 @@ int main(int argc, char **argv) {
 
         viewer_poll_git_history(st);
 
-        io.FontGlobalScale = st.ui_font_scale;
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplSDL2_NewFrame();
         ImGui::NewFrame();

@@ -70,7 +70,7 @@ static void elide_text_exact(ImFont *font, float font_sz, char *dst, size_t cap,
 static ImFont *pick_font(const ViewerState &st, float target_px) {
     /* Prefer the smallest baked font >= target_px (downscaling crisp glyphs rather than
        upscaling small bitmaps) for smooth, non-blurry zoom scaling without jarring pops. */
-    static const float sizes[4] = { 12.0f, 16.0f, 21.0f, 28.0f };
+    static const float sizes[4] = { 12.0f, 16.0f, 22.0f, 32.0f };
     for (int i = 0; i < 4; i++) {
         if (st.fonts[i] && sizes[i] >= target_px - 0.5f) return st.fonts[i];
     }
@@ -446,6 +446,25 @@ void viewer_draw_canvas(ViewerState &st) {
 
     auto draw_canvas_context_menu = [&]() {
         if (!ImGui::BeginPopup("##canvas_ctx")) return;
+        char tl_buf[512];
+        auto with_tl = [&](const char *msg) -> const char * {
+            if (st.timeline.open && st.git_history.ready && !st.git_history.commits.empty()) {
+                int nc = (int)st.git_history.commits.size();
+                int cur = std::max(0, std::min(nc - 1, st.timeline.cursor));
+                if (st.timeline.range_anchor >= 0 && st.timeline.range_anchor < nc && st.timeline.range_anchor != cur) {
+                    int lo = std::min(cur, st.timeline.range_anchor);
+                    int hi = std::max(cur, st.timeline.range_anchor);
+                    snprintf(tl_buf, sizeof(tl_buf), "[commits %s..%s] %s",
+                             st.git_history.commits[hi].short_hash.c_str(),
+                             st.git_history.commits[lo].short_hash.c_str(), msg);
+                } else {
+                    snprintf(tl_buf, sizeof(tl_buf), "[commit %s] %s",
+                             st.git_history.commits[cur].short_hash.c_str(), msg);
+                }
+                return tl_buf;
+            }
+            return msg;
+        };
         if (st.ctx_node >= 0 && st.ctx_node < (int)st.nodes.size()) {
             const GraphNode &cn = st.nodes[st.ctx_node];
             if (cn.is_struct)
@@ -456,34 +475,37 @@ void viewer_draw_canvas(ViewerState &st) {
 
             if (ImGui::MenuItem("Explain")) {
                 viewer_add_note(st, st.ctx_node, -1, INDEX_INVALID_IDX,
-                                cn.is_struct ? "Explain how this is structured and used."
-                                             : "Explain what this function does and why.");
+                                with_tl(cn.is_struct ? "Explain how this is structured and used."
+                                                     : "Explain what this function does and why."));
             }
             if (ImGui::MenuItem("Why?")) {
                 viewer_add_note(st, st.ctx_node, -1, INDEX_INVALID_IDX,
-                                cn.is_struct ? "Why does this exist / why is it designed this way?"
-                                             : "Why is this function called / implemented this way?");
+                                with_tl(cn.is_struct ? "Why does this exist / why is it designed this way?"
+                                                     : "Why is this function called / implemented this way?"));
             }
             if (ImGui::MenuItem("Bugs / Edge cases")) {
                 viewer_add_note(st, st.ctx_node, -1, INDEX_INVALID_IDX,
-                                "Check for bugs, memory/resource leaks, UB, or missed edge cases here.");
+                                with_tl("Check for bugs, memory/resource leaks, UB, or missed edge cases here."));
             }
             if (ImGui::MenuItem("Simplify / Refactor")) {
                 viewer_add_note(st, st.ctx_node, -1, INDEX_INVALID_IDX,
-                                "Can this be simplified, decomposed, or refactored more cleanly?");
+                                with_tl("Can this be simplified, decomposed, or refactored more cleanly?"));
             }
             if (cn.is_unused && ImGui::MenuItem("Why unused? / Safe to delete?")) {
                 viewer_add_note(st, st.ctx_node, -1, INDEX_INVALID_IDX,
-                                "Why is this unused, and is it safe to delete or is it dead/missing wiring?");
+                                with_tl("Why is this unused, and is it safe to delete or is it dead/missing wiring?"));
             }
-            if ((size_t)st.ctx_node < st.node_changed.size() && st.node_changed[st.ctx_node] &&
-                ImGui::MenuItem("Review diff")) {
-                viewer_add_note(st, st.ctx_node, -1, INDEX_INVALID_IDX,
-                                "Review the recent changes here for bugs or unintended side effects.");
+            if (((size_t)st.ctx_node < st.node_changed.size() && st.node_changed[st.ctx_node]) ||
+                (st.timeline.open && st.timeline.node_deltas_ready &&
+                 (size_t)st.ctx_node < st.timeline.node_deltas.size() && st.timeline.node_deltas[st.ctx_node].status != 0)) {
+                if (ImGui::MenuItem("Review diff")) {
+                    viewer_add_note(st, st.ctx_node, -1, INDEX_INVALID_IDX,
+                                    with_tl("Review the changes here for bugs or unintended side effects."));
+                }
             }
             if (cn.mt_hazard && ImGui::MenuItem("Audit race")) {
                 viewer_add_note(st, st.ctx_node, -1, INDEX_INVALID_IDX,
-                                "Audit this struct for multithreading data races or missing lock protection.");
+                                with_tl("Audit this struct for multithreading data races or missing lock protection."));
             }
             if (ImGui::MenuItem("Custom Note...")) {
                 viewer_open_note_popup(st, st.ctx_node, -1);
@@ -526,20 +548,21 @@ void viewer_draw_canvas(ViewerState &st) {
             ImGui::Separator();
             if (ImGui::MenuItem("Explain Module")) {
                 viewer_add_note(st, -1, -1, INDEX_INVALID_IDX,
-                                "Explain this file/module's role and architecture.", st.ctx_file);
+                                with_tl("Explain this file/module's role and architecture."), st.ctx_file);
             }
             if (ImGui::MenuItem("Why?")) {
                 viewer_add_note(st, -1, -1, INDEX_INVALID_IDX,
-                                "Why does this file/module exist and how does it fit into the project?", st.ctx_file);
+                                with_tl("Why does this file/module exist and how does it fit into the project?"), st.ctx_file);
             }
             if (ImGui::MenuItem("Simplify / Refactor")) {
                 viewer_add_note(st, -1, -1, INDEX_INVALID_IDX,
-                                "Can this be simplified, decomposed, or refactored more cleanly?", st.ctx_file);
+                                with_tl("Can this be simplified, decomposed, or refactored more cleanly?"), st.ctx_file);
             }
-            if (st.ctx_file < st.file_changed.size() && st.file_changed[st.ctx_file] &&
+            if (((st.ctx_file < st.file_changed.size() && st.file_changed[st.ctx_file]) ||
+                 (st.timeline.open && st.ctx_file < st.timeline.file_touched.size() && st.timeline.file_touched[st.ctx_file])) &&
                 ImGui::MenuItem("Review diff")) {
                 viewer_add_note(st, -1, -1, INDEX_INVALID_IDX,
-                                "Review the recent changes here for bugs or unintended side effects.", st.ctx_file);
+                                with_tl("Review the changes here for bugs or unintended side effects."), st.ctx_file);
             }
             if (ImGui::MenuItem("Custom Note...")) {
                 viewer_open_note_popup(st, -1, -1, INDEX_INVALID_IDX, st.ctx_file);
@@ -567,11 +590,11 @@ void viewer_draw_canvas(ViewerState &st) {
             ImGui::Separator();
             if (ImGui::MenuItem("Explain")) {
                 viewer_add_note(st, -1, st.ctx_edge, INDEX_INVALID_IDX,
-                                "Explain this interaction and why it happens here.");
+                                with_tl("Explain this interaction and why it happens here."));
             }
             if (ImGui::MenuItem("Why?")) {
                 viewer_add_note(st, -1, st.ctx_edge, INDEX_INVALID_IDX,
-                                "Why does this call/access happen here?");
+                                with_tl("Why did this call/access change or happen here?"));
             }
             if (ImGui::MenuItem("Custom Note...")) {
                 viewer_open_note_popup(st, -1, st.ctx_edge);
@@ -596,10 +619,10 @@ void viewer_draw_canvas(ViewerState &st) {
     const int lod = (st.cam.zoom < 0.30f) ? 0 : (st.cam.zoom < 0.42f) ? 1 : 2;
     const float z_t = std::sqrt(std::max(0.0f, st.cam.zoom));
     const float fs = st.ui_font_scale;
-    const float g_hdr_sz   = std::max(13.0f, std::min(22.0f, (10.5f + 8.0f * z_t) * fs));
-    const float g_title_sz = std::max(12.5f, std::min(20.0f, (10.5f + 6.0f * z_t) * fs));
-    const float g_sub_sz   = std::max(11.0f, std::min(16.0f, (9.5f  + 3.8f * z_t) * fs));
-    const float g_field_sz = std::max(11.0f, std::min(16.0f, (9.8f  + 3.5f * z_t) * fs));
+    const float g_hdr_sz   = std::max(12.0f, std::min(30.0f, (10.5f + 8.0f * z_t) * fs));
+    const float g_title_sz = std::max(11.5f, std::min(28.0f, (10.5f + 6.0f * z_t) * fs));
+    const float g_sub_sz   = std::max(10.0f, std::min(22.0f, (9.5f  + 3.8f * z_t) * fs));
+    const float g_field_sz = std::max(10.0f, std::min(22.0f, (9.8f  + 3.5f * z_t) * fs));
     ImFont *sub_font   = pick_font(st, g_sub_sz);
     ImFont *code_font  = st.code_font ? st.code_font : sub_font;
 
@@ -982,10 +1005,10 @@ void viewer_draw_canvas(ViewerState &st) {
             }
         }
         if (st.timeline.edge_anim_t < 1.0f) {
-            /* Scale speed to play_speed so arrows ALWAYS reach their target before the next commit! */
+            /* Gentle animation speed scaled to play_speed so arrows reach target and stay readable before fading */
             float dt_speed = st.timeline.playing
-                           ? std::max(2.8f, st.timeline.play_speed * 2.2f)
-                           : 2.8f;
+                           ? std::max(1.25f, st.timeline.play_speed * 1.15f)
+                           : 1.35f;
             st.timeline.edge_anim_t = std::min(1.0f, st.timeline.edge_anim_t + io.DeltaTime * dt_speed);
             st.timeline.animating = true;
         }
@@ -1229,9 +1252,9 @@ void viewer_draw_canvas(ViewerState &st) {
        ALWAYS move smoothly with zero teleports! */
     if (macro_cards && !st.containers.empty()) {
         MC_PROF_SCOPE("canvas_macro");
-        const float macro_dir_sz   = std::max(10.0f, std::min(15.0f, (10.0f + st.cam.zoom * 7.5f) * fs));
-        const float macro_title_sz = std::max(11.5f, std::min(18.5f, (11.5f + st.cam.zoom * 14.0f) * fs));
-        const float macro_sub_sz   = std::max(10.0f, std::min(15.0f, (10.0f + st.cam.zoom * 8.5f) * fs));
+        const float macro_dir_sz   = std::max(10.0f, std::min(22.0f, (10.0f + st.cam.zoom * 7.5f) * fs));
+        const float macro_title_sz = std::max(11.5f, std::min(28.0f, (11.5f + st.cam.zoom * 14.0f) * fs));
+        const float macro_sub_sz   = std::max(10.0f, std::min(22.0f, (10.0f + st.cam.zoom * 8.5f) * fs));
         ImFont *df = pick_font(st, macro_dir_sz);
         ImFont *sf = pick_font(st, macro_sub_sz);
         int hit_see_macro = -1;
@@ -1402,11 +1425,11 @@ void viewer_draw_canvas(ViewerState &st) {
             }
         }
         const float tl_raw_t = st.timeline.edge_anim_t;
-        const float tl_sp_u = std::min(1.0f, tl_raw_t / 0.56f);
+        const float tl_sp_u = std::min(1.0f, tl_raw_t / 0.48f);
         const float tl_ea_smooth = tl_sp_u * tl_sp_u * (3.0f - 2.0f * tl_sp_u);
-        const float tl_rem_u = std::min(1.0f, tl_raw_t / 0.68f);
-        const float tl_play_tail = (st.timeline.playing && tl_raw_t > 0.74f)
-                                 ? std::max(0.0f, 1.0f - (tl_raw_t - 0.74f) / 0.26f) : 1.0f;
+        const float tl_rem_u = std::min(1.0f, tl_raw_t / 0.85f);
+        const float tl_play_tail = (st.timeline.playing && tl_raw_t > 0.84f)
+                                 ? std::max(0.0f, 1.0f - (tl_raw_t - 0.84f) / 0.16f) : 1.0f;
         int hov_file_edge = -1;
         float best_fe_dist = 11.0f;
         if (st.show_file_edges && !st.file_agg_edges.empty() &&
@@ -1500,9 +1523,9 @@ void viewer_draw_canvas(ViewerState &st) {
                         float fa_a = std::max(0.25f, draw_prog) * tl_play_tail;
                         if (fa_a < 0.02f) continue;
                         col = IM_COL32(46, 232, 132, (int)(alpha * fa_a));
-                    } else if (fed == 2) { /* Removed connection: retracts & fades completely during playback, faint hoverable stub when paused */
+                    } else if (fed == 2) { /* Removed connection: retracts smoothly & fades completely during playback */
                         draw_dashed = true;
-                        float fade = (1.0f - tl_rem_u) * (1.0f - tl_rem_u);
+                        float fade = 1.0f - tl_rem_u;
                         if (st.timeline.playing) {
                             draw_prog = edge_prog * (1.0f - tl_rem_u);
                             if (draw_prog < 0.02f || fade < 0.02f) continue;
@@ -1510,8 +1533,8 @@ void viewer_draw_canvas(ViewerState &st) {
                         } else {
                             draw_prog = (tl_rem_u < 0.99f) ? (edge_prog * (1.0f - 0.85f * tl_rem_u)) : edge_prog;
                             draw_severed = (tl_rem_u >= 0.99f);
-                            int ra = (tl_rem_u < 0.99f) ? (int)(alpha * fade * edge_prog)
-                                                        : (is_hov_fe ? 210 : 54);
+                            int ra = (tl_rem_u < 0.99f) ? (int)(alpha * std::max(0.25f, fade) * edge_prog)
+                                                        : (is_hov_fe ? 220 : 68);
                             col = IM_COL32(242, 72, 82, ra);
                         }
                     } else { /* Modified connection: warm amber pulsing 0.2->1 */
@@ -2018,20 +2041,46 @@ void viewer_draw_canvas(ViewerState &st) {
             zoom_to_container(hit_container);
         }
 
-        /* Right-click on any zoomed-out File/Module or Struct card (no prior selection required!) */
-        if (hovered && hit_container >= 0 && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
-            const auto &c = st.containers[hit_container];
-            st.ctx_node = -1;
-            st.ctx_edge = -1;
-            st.ctx_file = INDEX_INVALID_IDX;
-            st.ctx_container = hit_container;
-            if (c.is_struct_container && c.id < st.struct_to_node.size() && st.struct_to_node[c.id] >= 0) {
-                st.ctx_node = st.struct_to_node[c.id];
-            } else if (!c.is_struct_container && c.id < st.idx.file_count) {
-                st.ctx_file = c.id;
-            }
-            if (st.ctx_node >= 0 || st.ctx_file != INDEX_INVALID_IDX) {
-                ImGui::OpenPopup("##canvas_ctx");
+        /* Right-click on any zoomed-out File/Module, Struct card, or Macro Arrow (no prior selection required!) */
+        if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
+            if (hit_container >= 0) {
+                const auto &c = st.containers[hit_container];
+                st.ctx_node = -1;
+                st.ctx_edge = -1;
+                st.ctx_file = INDEX_INVALID_IDX;
+                st.ctx_container = hit_container;
+                if (c.is_struct_container && c.id < st.struct_to_node.size() && st.struct_to_node[c.id] >= 0) {
+                    st.ctx_node = st.struct_to_node[c.id];
+                } else if (!c.is_struct_container && c.id < st.idx.file_count) {
+                    st.ctx_file = c.id;
+                }
+                if (st.ctx_node >= 0 || st.ctx_file != INDEX_INVALID_IDX) {
+                    ImGui::OpenPopup("##canvas_ctx");
+                }
+            } else if (hov_file_edge >= 0 && hov_file_edge < (int)st.file_agg_edges.size()) {
+                const auto &fe = st.file_agg_edges[hov_file_edge];
+                uint32_t fa = container_file_idx(st.containers[fe.from_container]);
+                uint32_t fb = container_file_idx(st.containers[fe.to_container]);
+                int picked_edge = -1;
+                for (size_t ei = 0; ei < st.agg_edges.size(); ei++) {
+                    const AggEdge &ae = st.agg_edges[ei];
+                    const GraphNode &na = st.nodes[ae.from_node], &nb = st.nodes[ae.to_node];
+                    uint32_t efa = na.is_struct ? st.idx.structs[na.row_idx].file_idx : st.idx.funcs[na.row_idx].file_idx;
+                    uint32_t efb = nb.is_struct ? st.idx.structs[nb.row_idx].file_idx : st.idx.funcs[nb.row_idx].file_idx;
+                    if (efa != fa || efb != fb) continue;
+                    if (tl_active && st.timeline.node_deltas_ready && ei < st.timeline.edge_deltas.size() && st.timeline.edge_deltas[ei] != 0) {
+                        picked_edge = (int)ae.first_edge_idx;
+                        break;
+                    }
+                    if (picked_edge < 0) picked_edge = (int)ae.first_edge_idx;
+                }
+                if (picked_edge >= 0) {
+                    st.ctx_node = -1;
+                    st.ctx_file = INDEX_INVALID_IDX;
+                    st.ctx_container = -1;
+                    st.ctx_edge = picked_edge;
+                    ImGui::OpenPopup("##canvas_ctx");
+                }
             }
         }
         draw_lens_legend();
@@ -2401,8 +2450,20 @@ void viewer_draw_canvas(ViewerState &st) {
             p0 = w2s(st, origin, na.x + na.w * 0.5f, na.y);
             p1 = w2s(st, origin, nb.x - nb.w * 0.5f, nb.y);
         } else {
-            p0 = (ae.kind == EDGE_READ) ? w2s(st, origin, nb.x, nb.y) : w2s(st, origin, na.x, na.y);
-            p1 = (ae.kind == EDGE_READ) ? w2s(st, origin, na.x, na.y) : w2s(st, origin, nb.x, nb.y);
+            const GraphNode &src = (ae.kind == EDGE_READ) ? nb : na;
+            const GraphNode &dst = (ae.kind == EDGE_READ) ? na : nb;
+            ImVec2 cs = w2s(st, origin, src.x, src.y);
+            ImVec2 cd = w2s(st, origin, dst.x, dst.y);
+            auto clip_border = [&](ImVec2 c, float hw, float hh, ImVec2 tgt) -> ImVec2 {
+                float dx = tgt.x - c.x, dy = tgt.y - c.y;
+                if (std::fabs(dx) < 1e-3f && std::fabs(dy) < 1e-3f) return c;
+                float tx = (std::fabs(dx) > 1e-3f) ? (hw / std::fabs(dx)) : 1e9f;
+                float ty = (std::fabs(dy) > 1e-3f) ? (hh / std::fabs(dy)) : 1e9f;
+                float t = std::min(1.0f, std::min(tx, ty));
+                return ImVec2(c.x + dx * t, c.y + dy * t);
+            };
+            p0 = clip_border(cs, src.w * 0.5f * st.cam.zoom, src.h * 0.5f * st.cam.zoom, cd);
+            p1 = clip_border(cd, dst.w * 0.5f * st.cam.zoom, dst.h * 0.5f * st.cam.zoom, cs);
         }
     };
 
@@ -2431,11 +2492,11 @@ void viewer_draw_canvas(ViewerState &st) {
 
     const bool diff_detail_edges = (st.color_lens == ColorLens::DiffStatus) && (tl_active || st.changed_node_count > 0);
     const float dt_raw_t = st.timeline.edge_anim_t;
-    const float dt_sp_u = std::min(1.0f, dt_raw_t / 0.56f);
+    const float dt_sp_u = std::min(1.0f, dt_raw_t / 0.48f);
     const float detail_ea_smooth = dt_sp_u * dt_sp_u * (3.0f - 2.0f * dt_sp_u);
-    const float detail_rem_u = std::min(1.0f, dt_raw_t / 0.68f);
-    const float detail_play_tail = (st.timeline.playing && dt_raw_t > 0.74f)
-                                 ? std::max(0.0f, 1.0f - (dt_raw_t - 0.74f) / 0.26f) : 1.0f;
+    const float detail_rem_u = std::min(1.0f, dt_raw_t / 0.85f);
+    const float detail_play_tail = (st.timeline.playing && dt_raw_t > 0.84f)
+                                 ? std::max(0.0f, 1.0f - (dt_raw_t - 0.84f) / 0.16f) : 1.0f;
     auto edge_diff_status = [&](size_t ei) -> uint8_t {
         if (tl_active) {
             return (st.timeline.node_deltas_ready && ei < st.timeline.edge_deltas.size())
@@ -2540,9 +2601,9 @@ void viewer_draw_canvas(ViewerState &st) {
                 float fa_a = std::max(0.25f, draw_prog) * detail_play_tail;
                 if (fa_a < 0.02f) return;
                 col = IM_COL32(46, 232, 132, (int)(242 * fa_a));
-            } else if (ed == 2) { /* Removed connection: retracts & fades completely during playback, faint hoverable stub when paused */
+            } else if (ed == 2) { /* Removed connection: retracts smoothly & fades completely during playback */
                 dashed = true;
-                float fade = (1.0f - detail_rem_u) * (1.0f - detail_rem_u);
+                float fade = 1.0f - detail_rem_u;
                 if (st.timeline.playing) {
                     draw_prog = edge_prog * (1.0f - detail_rem_u);
                     if (draw_prog < 0.02f || fade < 0.02f) return;
@@ -2550,8 +2611,8 @@ void viewer_draw_canvas(ViewerState &st) {
                 } else {
                     draw_prog = (detail_rem_u < 0.99f) ? (edge_prog * (1.0f - 0.85f * detail_rem_u)) : edge_prog;
                     severed = (detail_rem_u >= 0.99f);
-                    int ra = (detail_rem_u < 0.99f) ? (int)(242 * fade * edge_prog)
-                                                    : (is_hov_e ? 220 : 54);
+                    int ra = (detail_rem_u < 0.99f) ? (int)(242 * std::max(0.25f, fade) * edge_prog)
+                                                    : (is_hov_e ? 225 : 68);
                     col = IM_COL32(242, 72, 82, ra);
                 }
             } else { /* Modified connection: warm amber pulsing 0.2->1 */
@@ -3262,11 +3323,16 @@ void viewer_draw_canvas(ViewerState &st) {
             draw_node_layer([&](size_t i) { return node_active[i] != 0; });
         }
     } else {
+        if (full_edge_scan && diff_detail_edges) {
+            /* Draw commit-change edges BEHIND inner cards (routed border-to-border) so card text is never obscured */
+            MC_PROF_SCOPE("canvas_detail_edges");
+            for (size_t i = 0; i < st.agg_edges.size(); i++) draw_edge_idx(i, true);
+        }
         {
             MC_PROF_SCOPE("canvas_detail_nodes");
             draw_node_layer([&](size_t) { return true; });
         }
-        if (full_edge_scan) {
+        if (full_edge_scan && !diff_detail_edges) {
             MC_PROF_SCOPE("canvas_detail_edges");
             for (size_t i = 0; i < st.agg_edges.size(); i++) draw_edge_idx(i, true);
         }
