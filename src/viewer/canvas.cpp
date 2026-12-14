@@ -1322,7 +1322,8 @@ void viewer_draw_canvas(ViewerState &st) {
         /* 0c. Bundled Subsystem->Subsystem Highways (Architecture) & Struct->Struct Dataflow Edges */
         int edge_hov_c = st.show_hover_edges ? hit_container : -1;
         int edge_hov_h = st.show_hover_edges ? active_hull : -1;
-        if (st.show_file_edges && !st.cluster_edges.empty() && edge_hov_c < 0) {
+        bool diff_macro_edges = (st.color_lens == ColorLens::DiffStatus) && (tl_active || st.changed_file_count > 0);
+        if (st.show_file_edges && !st.cluster_edges.empty() && edge_hov_c < 0 && !diff_macro_edges) {
             MC_PROF_SCOPE("canvas_macro_edges");
             std::vector<float> hull_alpha;
             if (tl_active) {
@@ -1386,8 +1387,9 @@ void viewer_draw_canvas(ViewerState &st) {
             }
         }
         if (st.show_file_edges && !st.file_agg_edges.empty() &&
-            ((st.view_mode == ViewMode::Buoyancy) ? (edge_hov_c >= 0)
-                                                  : (st.cluster_edges.empty() || edge_hov_c >= 0))) {
+            (diff_macro_edges ||
+             ((st.view_mode == ViewMode::Buoyancy) ? (edge_hov_c >= 0)
+                                                   : (st.cluster_edges.empty() || edge_hov_c >= 0)))) {
             int idle_drawn = 0;
             for (const auto &fe : st.file_agg_edges) {
                 const auto &ca = st.containers[fe.from_container];
@@ -1396,26 +1398,32 @@ void viewer_draw_canvas(ViewerState &st) {
                 bool in_b = viewer_container_in_active_target(st, cb);
                 if ((!in_a || !in_b) && st.hide_out_of_target) continue;
                 if (st.filters.hide_filtered && (!viewer_container_passes_filter(st, ca) || !viewer_container_passes_filter(st, cb))) continue;
+                uint32_t fa = container_file_idx(ca), fb = container_file_idx(cb);
                 float edge_prog = 1.0f;
                 bool edge_dim = false;
+                bool diff_touched_a = false, diff_touched_b = false;
                 if (tl_active) {
-                    uint32_t fa = container_file_idx(ca), fb = container_file_idx(cb);
                     float a_al = (fa < st.timeline.file_alpha.size()) ? st.timeline.file_alpha[fa] : 1.0f;
                     float b_al = (fb < st.timeline.file_alpha.size()) ? st.timeline.file_alpha[fb] : 1.0f;
                     edge_prog = std::min(a_al, b_al);
                     if (edge_prog < 0.02f) continue;
-                    if (st.timeline.dim_unaffected || st.color_lens == ColorLens::DiffStatus) {
-                        bool ta = (fa < st.timeline.file_touched.size() && st.timeline.file_touched[fa] != 0);
-                        bool tb = (fb < st.timeline.file_touched.size() && st.timeline.file_touched[fb] != 0);
-                        if (!ta && !tb) edge_dim = true;
-                    }
+                    diff_touched_a = (fa < st.timeline.file_touched.size() && st.timeline.file_touched[fa] != 0);
+                    diff_touched_b = (fb < st.timeline.file_touched.size() && st.timeline.file_touched[fb] != 0);
+                    if ((st.timeline.dim_unaffected || st.color_lens == ColorLens::DiffStatus) &&
+                        !diff_touched_a && !diff_touched_b) edge_dim = true;
+                } else if (diff_macro_edges) {
+                    diff_touched_a = (fa < st.file_changed.size() && st.file_changed[fa] != 0);
+                    diff_touched_b = (fb < st.file_changed.size() && st.file_changed[fb] != 0);
+                    if (!diff_touched_a && !diff_touched_b) edge_dim = true;
                 }
 
                 bool incident = (edge_hov_c >= 0) &&
                                 (fe.from_container == edge_hov_c || fe.to_container == edge_hov_c);
                 if (edge_hov_c >= 0 && !incident) continue;
+                /* In Diff lens, show ONLY connections touching affected files (clean, low-noise blast radius) */
+                if (diff_macro_edges && edge_hov_c < 0 && !diff_touched_a && !diff_touched_b) continue;
                 /* In StructPrimacy / Classes macro view, cap idle dataflow to top 80 heaviest edges (O(1) per frame!) */
-                if ((st.view_mode == ViewMode::StructPrimacy || st.view_mode == ViewMode::Classes) && edge_hov_c < 0) {
+                if (!diff_macro_edges && (st.view_mode == ViewMode::StructPrimacy || st.view_mode == ViewMode::Classes) && edge_hov_c < 0) {
                     if (fe.total_weight < 4 || idle_drawn >= 80) break;
                     idle_drawn++;
                 }
@@ -1438,7 +1446,10 @@ void viewer_draw_canvas(ViewerState &st) {
                     (p0.y < origin.y && p1.y < origin.y) || (p0.y > clip_max.y && p1.y > clip_max.y))
                     continue;
 
-                int idle_alpha = (st.view_mode == ViewMode::StructPrimacy || st.view_mode == ViewMode::Classes) ? 42 : 96;
+                bool diff_active = diff_macro_edges && (diff_touched_a || diff_touched_b);
+                bool diff_both   = diff_macro_edges && (diff_touched_a && diff_touched_b);
+                int idle_alpha = diff_active ? (diff_both ? 225 : 175)
+                               : ((st.view_mode == ViewMode::StructPrimacy || st.view_mode == ViewMode::Classes) ? 42 : 96);
                 int alpha = (!in_a || !in_b) ? 24 : (incident ? 235 : idle_alpha);
                 if (edge_dim && !incident) alpha = std::min(alpha, 24);
                 alpha = (int)(alpha * edge_prog);
@@ -1452,9 +1463,11 @@ void viewer_draw_canvas(ViewerState &st) {
                 } else {
                     col = IM_COL32(115, 205, 145, alpha);
                 }
-                float thick = incident ? std::min(3.8f, 1.8f + std::log2f(1.0f + (float)fe.total_weight) * 0.45f)
-                                       : std::min(2.8f, 1.1f + std::log2f(1.0f + (float)fe.total_weight) * 0.30f);
-                draw_curved_edge(dl, p0, p1, col, thick, fe.is_backedge, nullptr, incident, nullptr, nullptr, edge_prog);
+                float thick = (incident || diff_both)
+                            ? std::min(3.8f, 1.8f + std::log2f(1.0f + (float)fe.total_weight) * 0.45f)
+                            : (diff_active ? std::min(3.0f, 1.4f + std::log2f(1.0f + (float)fe.total_weight) * 0.35f)
+                                           : std::min(2.8f, 1.1f + std::log2f(1.0f + (float)fe.total_weight) * 0.30f));
+                draw_curved_edge(dl, p0, p1, col, thick, fe.is_backedge, nullptr, incident || diff_active, nullptr, nullptr, edge_prog);
             }
         }
 
@@ -2295,6 +2308,19 @@ void viewer_draw_canvas(ViewerState &st) {
         });
     }
 
+    const bool diff_detail_edges = (st.color_lens == ColorLens::DiffStatus) && (tl_active || st.changed_node_count > 0);
+    auto node_diff_touched = [&](int ni) -> bool {
+        if (ni < 0 || ni >= (int)st.nodes.size()) return false;
+        if (tl_active) {
+            if (st.timeline.node_deltas_ready)
+                return (size_t)ni < st.timeline.node_deltas.size() && st.timeline.node_deltas[ni].status != 0;
+            const GraphNode &n = st.nodes[ni];
+            uint32_t fi = n.is_struct ? st.idx.structs[n.row_idx].file_idx : st.idx.funcs[n.row_idx].file_idx;
+            return fi < st.timeline.file_touched.size() && st.timeline.file_touched[fi] != 0;
+        }
+        return (size_t)ni < st.node_changed.size() && st.node_changed[ni] != 0;
+    };
+
     int hit_incident_edge = -1, hit_any_edge = -1;
     int hov_agg_edge = -1;
     float best_inc_dist = 11.0f, best_any_dist = 9.0f;
@@ -2311,14 +2337,15 @@ void viewer_draw_canvas(ViewerState &st) {
             }
             bool incident = (st.focused_node >= 0) &&
                             (ae.from_node == st.focused_node || ae.to_node == st.focused_node);
-            bool visible = incident || st.show_all_edges || is_codepath ||
+            bool diff_act = diff_detail_edges && (node_diff_touched(ae.from_node) || node_diff_touched(ae.to_node));
+            bool visible = incident || diff_act || st.show_all_edges || is_codepath ||
                            edge_notes.count((int)ae.first_edge_idx) > 0 ||
                            ((int)ae.first_edge_idx == st.selected_edge);
             if (!visible) return;
             ImVec2 p0, p1;
             edge_endpoints_screen(ae, p0, p1);
             float d = dist_point_to_curved_edge(io.MousePos, p0, p1);
-            if (incident && d < best_inc_dist) {
+            if ((incident || diff_act) && d < best_inc_dist) {
                 best_inc_dist = d;
                 hit_incident_edge = (int)ae.first_edge_idx;
                 hov_agg_edge = (int)i;
@@ -2328,7 +2355,7 @@ void viewer_draw_canvas(ViewerState &st) {
                 if (hit_incident_edge < 0) hov_agg_edge = (int)i;
             }
         };
-        if (st.show_all_edges || is_codepath || !edge_notes.empty()) {
+        if (st.show_all_edges || is_codepath || !edge_notes.empty() || diff_detail_edges) {
             for (size_t i = 0; i < st.agg_edges.size(); i++) test_edge_idx(i);
         } else if (st.focused_node >= 0 && st.focused_node < (int)st.node_adj_edges.size()) {
             for (int ei : st.node_adj_edges[st.focused_node]) test_edge_idx((size_t)ei);
@@ -2340,6 +2367,8 @@ void viewer_draw_canvas(ViewerState &st) {
         if (node_hidden(ae.from_node) || node_hidden(ae.to_node)) return;
         float edge_prog = 1.0f;
         bool tl_edge_dim = false;
+        bool ta = node_diff_touched(ae.from_node);
+        bool tb = node_diff_touched(ae.to_node);
         if (tl_active) {
             const GraphNode &na = st.nodes[ae.from_node], &nb = st.nodes[ae.to_node];
             uint32_t fa = na.is_struct ? st.idx.structs[na.row_idx].file_idx : st.idx.funcs[na.row_idx].file_idx;
@@ -2348,24 +2377,20 @@ void viewer_draw_canvas(ViewerState &st) {
             float b_al = (fb < st.timeline.file_alpha.size()) ? st.timeline.file_alpha[fb] : 1.0f;
             edge_prog = std::min(a_al, b_al);
             if (edge_prog < 0.02f) return;
-            if (st.timeline.dim_unaffected || st.color_lens == ColorLens::DiffStatus) {
-                bool ta = st.timeline.node_deltas_ready
-                        ? ((size_t)ae.from_node < st.timeline.node_deltas.size() && st.timeline.node_deltas[ae.from_node].status != 0)
-                        : (fa < st.timeline.file_touched.size() && st.timeline.file_touched[fa] != 0);
-                bool tb = st.timeline.node_deltas_ready
-                        ? ((size_t)ae.to_node < st.timeline.node_deltas.size() && st.timeline.node_deltas[ae.to_node].status != 0)
-                        : (fb < st.timeline.file_touched.size() && st.timeline.file_touched[fb] != 0);
-                if (!ta && !tb) tl_edge_dim = true;
-            }
+            if ((st.timeline.dim_unaffected || st.color_lens == ColorLens::DiffStatus) && !ta && !tb)
+                tl_edge_dim = true;
         }
         bool incident = (st.focused_node >= 0) &&
                         (ae.from_node == st.focused_node || ae.to_node == st.focused_node);
+        bool diff_act = diff_detail_edges && (ta || tb);
+        bool diff_both = diff_detail_edges && (ta && tb);
         bool is_sel = ((int)ae.first_edge_idx == st.selected_edge);
         auto en_it = edge_notes.find((int)ae.first_edge_idx);
         bool has_note = (en_it != edge_notes.end() && en_it->second.count > 0);
-        bool top_layer = incident || is_sel || has_note;
+        bool top_layer = incident || diff_act || is_sel || has_note;
         if (top_layer != want_incident) return;
 
+        if (diff_detail_edges && !top_layer) return;
         if (!top_layer && !st.show_all_edges && !is_codepath) return;
 
         ImVec2 p0, p1;
@@ -2377,18 +2402,18 @@ void viewer_draw_canvas(ViewerState &st) {
         bool is_hov_e = ((int)i == hov_agg_edge);
         bool is_wall = (i < st.edge_wall_crossing.size() && st.edge_wall_crossing[i] != 0) &&
                        (st.color_lens == ColorLens::DiffStatus || st.filter_changed_only);
-        bool dim = tl_edge_dim || ((st.focused_node >= 0) ? (!incident && !is_sel && !has_note && !is_wall) : (!st.show_all_edges && !is_codepath && !has_note && !is_wall));
+        bool dim = tl_edge_dim || ((st.focused_node >= 0) ? (!incident && !diff_act && !is_sel && !has_note && !is_wall) : (!diff_act && !st.show_all_edges && !is_codepath && !has_note && !is_wall));
         ImU32 col = is_wall ? IM_COL32(92, 236, 148, 235)
-                  : (ae.is_backedge ? IM_COL32(235, 165, 68, dim ? 55 : 210) : edge_color_u32(ae.kind, is_sel || is_hov_e, dim));
+                  : (ae.is_backedge ? IM_COL32(235, 165, 68, dim ? 55 : 210) : edge_color_u32(ae.kind, is_sel || is_hov_e || diff_both, dim));
         if (edge_prog < 0.995f) {
             int orig_a = (int)((col >> IM_COL32_A_SHIFT) & 0xFF);
             col = (col & ~(0xFFu << IM_COL32_A_SHIFT)) | ((ImU32)((int)(orig_a * edge_prog)) << IM_COL32_A_SHIFT);
         }
-        float thick = (is_sel || is_hov_e) ? 3.2f : (is_wall ? 2.4f : (incident ? 2.2f : (has_note ? 2.4f : (is_codepath ? 1.5f : 1.1f))));
+        float thick = (is_sel || is_hov_e) ? 3.2f : (is_wall ? 2.4f : ((incident || diff_both) ? 2.2f : (diff_act ? 1.8f : (has_note ? 2.4f : (is_codepath ? 1.5f : 1.1f)))));
         bool dashed = (ae.kind == EDGE_CALLBACK || ae.kind == EDGE_INDIRECT || ae.is_backedge);
         const char *lbl = (is_sel || is_hov_e) ? ae.label : nullptr;
         std::string epill = has_note ? format_note_pill(en_it->second.first_note, en_it->second.count) : "";
-        draw_curved_edge(dl, p0, p1, col, thick, dashed, lbl, incident || is_sel || is_hov_e || has_note,
+        draw_curved_edge(dl, p0, p1, col, thick, dashed, lbl, incident || diff_act || is_sel || is_hov_e || has_note,
                          has_note ? epill.c_str() : nullptr, sub_font, edge_prog);
     };
 
@@ -3027,8 +3052,8 @@ void viewer_draw_canvas(ViewerState &st) {
         }
     };
 
-    /* Execute Z-ordered draw passes (O(degree) edge iteration unless show_all_edges / codepath!) */
-    bool full_edge_scan = st.show_all_edges || is_codepath || !edge_notes.empty() || st.selected_edge >= 0;
+    /* Execute Z-ordered draw passes (O(degree) edge iteration unless show_all_edges / codepath / DiffStatus!) */
+    bool full_edge_scan = st.show_all_edges || is_codepath || !edge_notes.empty() || st.selected_edge >= 0 || diff_detail_edges;
     if (full_edge_scan) {
         for (size_t i = 0; i < st.agg_edges.size(); i++) draw_edge_idx(i, false);
     }
