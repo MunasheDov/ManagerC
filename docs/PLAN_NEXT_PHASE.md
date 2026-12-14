@@ -12,10 +12,15 @@
 2. **Low Coupling & Single-Source Retention:** One source of truth per concept (no mirrored scene graphs, no duplicate note stores; Unity `.asmdef` & `UnityEvent` map onto existing `ClusterHull` and `EDGE_CALLBACK` primitives with zero Unity-specific branches in `canvas.cpp`).
 3. **Caller-Owned Flow Control & Zero UI-Thread Blocking:** `SDL_WaitEventTimeout` owns the loop; zero `popen()`, `system()`, `.join()`, or synchronous `git`/filesystem scans on the UI thread.
 4. **Zero Compiler Warnings** (`-Wall -Wextra -Wno-unused-parameter -fno-exceptions -fno-rtti -fno-threadsafe-statics`) and **Refterm Cache Rule** (cache only at slow external API boundaries like `libclang`/`git`).
-5. **Milestone Gate (Emery Berger *"Performance Matters"* Rigor):**
-   - Run `make -j$(nproc) && make test`.
-   - Run **`scripts/bench_gate.py` / `make bench`** (1 warmup + 5 measured runs) on ManagerC + Ramshackle, recording **median + IQR spread**, **peak RSS**, and **`perf stat` retired instructions** (immune to CPU turbo/cache-aliasing noise) into [perf_history.txt](perf_history.txt) with a regression verdict.
-   - Keep **Spall** (`make prof` / `mc_prof_dump`) for always-on UI frame-spike inspection, and use optional **`make prof-coz`** (`coz` causal profiler with `COZ_PROGRESS` points per TU in `introspect.c` and per frame/layout in `viewer`) when optimizing multi-threaded critical paths. Stay on `-O2` (optimize data layout & algorithms, not `-O3` noise). Commit after each milestone.
+5. **Milestone Gate (Automated Hard/Soft Gate + Emery Berger *"Performance Matters"* Rigor):**
+   - **Hard-Blocking Post-Build Gate (`make test` / `make gate` — exits non-zero on any failure):**
+     1. Clean build with **0 compiler warnings** (`-Wall -Wextra -Wno-unused-parameter`).
+     2. All multi-frontend, `diff_contracts`, and ASan/UBSan (`make test-stress`) fixtures pass with exact expected graph assertions (`unused` / `MT` / edges).
+     3. Post-build launch of `bin/viewer <fixture.marshal> --audit-visual --strict` (pure CPU `McDrawBucket` + `ImFont` AABB audit, zero window flicker, < 50 ms) failing build if `card_overlaps > 0`, `label_overlaps > 0`, `label_overflows > 0`, or headless `frame_ms > 50`.
+   - **Soft Warnings & Benchmarks (`scripts/bench_gate.py` / `make bench`):**
+     - Report title-truncation ratio at readable zoom (`>= 25%`) and `mc_dump --audit` on real repos without false-positive blocking.
+     - Run **1 warmup + 5 measured runs** on ManagerC + Ramshackle, recording **median + IQR spread**, **peak RSS**, and **`perf stat` retired instructions** (immune to CPU turbo/cache-aliasing noise) into [perf_history.txt](perf_history.txt) with a regression verdict.
+     - Keep **Spall** (`make prof` / `mc_prof_dump`) for always-on UI frame-spike inspection, and use optional **`make prof-coz`** (`coz` causal profiler with `COZ_PROGRESS` points per TU in `introspect.c` and per frame/layout in `viewer`) when optimizing multi-threaded critical paths. Stay on `-O2`. Commit after each milestone.
 
 ---
 
