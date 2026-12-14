@@ -1,4 +1,6 @@
 #include "viewer_state.h"
+#include "mc_prof.h"
+#include "sdf_renderer.h"
 #include "imgui.h"
 #include <algorithm>
 #include <cmath>
@@ -13,6 +15,7 @@ static ImU32 lang_accent_col(LangKind lk, int alpha) {
         case LangKind::C:      return IM_COL32(95, 168, 240, alpha);  /* steel blue */
         case LangKind::Cpp:    return IM_COL32(155, 130, 245, alpha); /* periwinkle indigo */
         case LangKind::Python: return IM_COL32(70, 205, 155, alpha);  /* teal emerald */
+        case LangKind::CSharp: return IM_COL32(178, 122, 248, alpha); /* vibrant violet */
         default:               return IM_COL32(110, 125, 148, alpha);
     }
 }
@@ -65,15 +68,16 @@ static void elide_text_exact(ImFont *font, float font_sz, char *dst, size_t cap,
 }
 
 static ImFont *pick_font(const ViewerState &st, float target_px) {
+    /* Prefer the smallest baked font >= target_px (downscaling crisp glyphs rather than
+       upscaling small bitmaps) for smooth, non-blurry zoom scaling without jarring pops. */
     static const float sizes[4] = { 11.0f, 14.0f, 18.0f, 24.0f };
-    int best = -1;
-    float best_d = 1e9f;
     for (int i = 0; i < 4; i++) {
-        if (!st.fonts[i]) continue;
-        float d = std::fabs(sizes[i] - target_px);
-        if (d < best_d) { best_d = d; best = i; }
+        if (st.fonts[i] && sizes[i] >= target_px - 0.5f) return st.fonts[i];
     }
-    return (best >= 0) ? st.fonts[best] : ImGui::GetFont();
+    for (int i = 3; i >= 0; i--) {
+        if (st.fonts[i]) return st.fonts[i];
+    }
+    return ImGui::GetFont();
 }
 
 static void ensure_body_loaded(const ViewerState &st, GraphNode &n) {
@@ -252,6 +256,7 @@ static float dist_point_to_seg(ImVec2 p, ImVec2 a, ImVec2 b) {
 }
 
 void viewer_draw_canvas(ViewerState &st) {
+    MC_PROF_SCOPE("canvas_total");
     ImVec2 origin = ImGui::GetCursorScreenPos();
     ImVec2 avail = ImGui::GetContentRegionAvail();
     if (avail.x < 10.0f || avail.y < 10.0f) return;
@@ -294,6 +299,7 @@ void viewer_draw_canvas(ViewerState &st) {
     ImVec2 clip_max(origin.x + avail.x, origin.y + avail.y);
     dl->PushClipRect(origin, clip_max, true);
     dl->AddRectFilled(origin, clip_max, IM_COL32(16, 18, 24, 255));
+    const bool use_sdf = st.use_sdf_rects && sdf_renderer_available();
 
     char buf[192];
 
@@ -303,7 +309,9 @@ void viewer_draw_canvas(ViewerState &st) {
     std::vector<NoteMeta> container_notes(st.containers.size());
     std::unordered_map<uint32_t, NoteMeta> direct_file_notes;
     std::unordered_map<int, NoteMeta> edge_notes;
-    for (const auto &an : st.annotations) {
+    {
+        MC_PROF_SCOPE("canvas_note_maps");
+        for (const auto &an : st.annotations) {
         if (an.edge_idx >= 0) {
             auto &em = edge_notes[an.edge_idx];
             if (em.count == 0) em.first_note = an.note;
@@ -340,9 +348,11 @@ void viewer_draw_canvas(ViewerState &st) {
             }
         }
     }
+    }
 
     auto zoom_to_container = [&](int ci) {
         if (ci < 0 || ci >= (int)st.containers.size()) return;
+        viewer_nav_record_before_move(st);
         const auto &c = st.containers[ci];
         float gw = std::max(1.0f, c.x1 - c.x0);
         float gh = std::max(1.0f, c.y1 - c.y0);
@@ -352,6 +362,7 @@ void viewer_draw_canvas(ViewerState &st) {
         st.cam.easing = false;
         st.cam.pan_x = avail.x * 0.5f - (c.x0 + c.x1) * 0.5f * z;
         st.cam.pan_y = avail.y * 0.5f - (c.y0 + c.y1) * 0.5f * z;
+        viewer_nav_record_after_move(st);
     };
 
     auto draw_canvas_context_menu = [&]() {
@@ -406,10 +417,12 @@ void viewer_draw_canvas(ViewerState &st) {
                 zoom_to_container(st.ctx_container);
             }
             if (!cn.is_struct && ImGui::MenuItem("Trace Codepath")) {
+                viewer_nav_record_before_move(st);
                 st.codepath_root_fn = cn.row_idx;
                 st.view_mode = ViewMode::Codepath;
                 viewer_build_layout(st);
                 viewer_fit_view(st, avail.x, avail.y);
+                viewer_nav_record_after_move(st);
             }
             if (ImGui::MenuItem(viewer_is_pinned(st, st.ctx_node) ? "Unpin" : "Pin")) {
                 viewer_toggle_pin(st, st.ctx_node);
@@ -498,26 +511,73 @@ void viewer_draw_canvas(ViewerState &st) {
         ImGui::EndPopup();
     };
 
-    /* Synchronized global Zoom LOD tiers with crisp dynamic baked fonts! */
+    /* Smooth sub-linear zoom typography (no sudden size drop at 0.30 macro->detail, no oversized ballooning) */
     const bool is_codepath = (st.view_mode == ViewMode::Codepath);
     const bool macro_cards = (!is_codepath && st.cam.zoom < 0.30f && st.focused_node < 0);
     const int lod = (st.cam.zoom < 0.30f) ? 0 : (st.cam.zoom < 0.42f) ? 1 : 2;
-    const float g_hdr_sz   = std::max(10.0f, std::min(22.0f, 20.0f * st.cam.zoom + 5.0f));
-    const float g_title_sz = std::max(9.5f,  std::min(19.0f, 17.0f * st.cam.zoom + 4.5f));
-    const float g_sub_sz   = std::max(9.5f,  std::min(14.0f, 12.5f * st.cam.zoom + 3.0f));
-    const float g_field_sz = std::max(10.0f, std::min(13.5f, 11.5f * st.cam.zoom + 2.5f));
+    const float z_t = std::sqrt(std::max(0.0f, st.cam.zoom));
+    const float g_hdr_sz   = std::max(12.0f, std::min(18.0f, 9.5f + 7.5f * z_t));
+    const float g_title_sz = std::max(11.5f, std::min(16.0f, 9.5f + 5.5f * z_t));
+    const float g_sub_sz   = std::max(10.0f, std::min(12.5f, 8.5f + 3.5f * z_t));
+    const float g_field_sz = std::max(10.0f, std::min(12.5f, 8.8f + 3.2f * z_t));
     ImFont *sub_font   = pick_font(st, g_sub_sz);
     ImFont *code_font  = st.code_font ? st.code_font : sub_font;
+
+    /* Helper: draw clickable XML <see cref="..."/> pills right inside the main viewport! */
+    auto draw_see_pills = [&](ImVec2 start, float max_w, float max_y, int doc_ni, int alpha, int &out_hit_see) -> float {
+        if (doc_ni < 0 || doc_ni >= (int)st.nodes.size()) return start.y;
+        const auto &refs = st.nodes[doc_ni].doc_refs;
+        if (refs.empty()) return start.y;
+        float psz = 9.5f;
+        ImFont *pf = pick_font(st, psz);
+        float ph = psz + 5.0f;
+        if (start.y + ph > max_y) return start.y;
+        float cx = start.x, cy = start.y;
+        bool drew_any = false;
+        ImVec2 lbl_sz = pf->CalcTextSizeA(psz, FLT_MAX, 0.0f, "See:");
+        for (size_t ri = 0; ri < refs.size(); ri++) {
+            int tni = viewer_find_symbol_node(st, refs[ri].c_str());
+            if (tni < 0) continue;
+            if (!drew_any) {
+                dl->AddText(pf, psz, ImVec2(cx, cy + 2.0f), IM_COL32(138, 178, 198, std::min(220, alpha)), "See:");
+                cx += lbl_sz.x + 5.0f;
+                drew_any = true;
+            }
+            ImVec2 ts = pf->CalcTextSizeA(psz, FLT_MAX, 0.0f, refs[ri].c_str());
+            float pw = std::min(max_w - 8.0f, ts.x + 10.0f);
+            if (cx + pw > start.x + max_w && cx > start.x + lbl_sz.x + 6.0f) {
+                cx = start.x;
+                cy += ph + 3.0f;
+                if (cy + ph > max_y) break;
+            }
+            ImVec2 b0(cx, cy), b1(cx + pw, cy + ph);
+            bool hov_p = hovered && io.MousePos.x >= b0.x && io.MousePos.x <= b1.x &&
+                         io.MousePos.y >= b0.y && io.MousePos.y <= b1.y;
+            if (hov_p) {
+                out_hit_see = tni;
+                ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            }
+            dl->AddRectFilled(b0, b1, hov_p ? IM_COL32(52, 114, 172, 245) : IM_COL32(30, 56, 86, std::min(225, alpha)), 4.0f);
+            dl->AddRect(b0, b1, hov_p ? IM_COL32(142, 212, 255, 255) : IM_COL32(78, 134, 188, std::min(210, alpha)), 4.0f, 0, 1.0f);
+            elide_text_exact(pf, psz, buf, sizeof(buf), refs[ri].c_str(), pw - 8.0f);
+            dl->AddText(pf, psz, ImVec2(b0.x + 5.0f, b0.y + 2.0f),
+                        hov_p ? IM_COL32(255, 255, 255, 255) : IM_COL32(178, 224, 255, std::min(245, alpha + 15)), buf);
+            cx += pw + 4.0f;
+        }
+        return drew_any ? (cy + ph + 3.0f) : start.y;
+    };
 
     /* 0. Continuous World-Space Macro Facade (zoom < 30%, unfocused):
        Uses the EXACT SAME world coords (x0,y0,x1,y1) so mouse-wheel zoom & pan
        ALWAYS move smoothly with zero teleports! */
     if (macro_cards && !st.containers.empty()) {
-        const float macro_dir_sz   = 10.5f;
-        const float macro_title_sz = 14.0f;
-        const float macro_sub_sz   = 11.0f;
+        MC_PROF_SCOPE("canvas_macro");
+        const float macro_dir_sz   = std::max(9.0f,  std::min(11.0f, 9.0f  + st.cam.zoom * 7.0f));
+        const float macro_title_sz = std::max(10.5f, std::min(14.5f, 10.5f + st.cam.zoom * 13.0f));
+        const float macro_sub_sz   = std::max(9.0f,  std::min(11.5f, 9.0f  + st.cam.zoom * 8.0f));
         ImFont *df = pick_font(st, macro_dir_sz);
         ImFont *sf = pick_font(st, macro_sub_sz);
+        int hit_see_macro = -1;
 
         /* First pass: determine hovered container so bundled edges & hulls highlight cleanly */
         int hit_container = -1;
@@ -616,6 +676,8 @@ void viewer_draw_canvas(ViewerState &st) {
 
         /* 0c. Bundled Subsystem->Subsystem Highways (Architecture) & Struct->Struct Dataflow Edges */
         if (st.show_file_edges && !st.cluster_edges.empty() && hit_container < 0) {
+            MC_PROF_SCOPE("canvas_macro_edges");
+            int idle_ce = 0;
             for (const auto &ce : st.cluster_edges) {
                 if (ce.from_hull < 0 || ce.to_hull < 0 ||
                     ce.from_hull >= (int)st.cluster_hulls.size() || ce.to_hull >= (int)st.cluster_hulls.size()) continue;
@@ -623,6 +685,7 @@ void viewer_draw_canvas(ViewerState &st) {
                 const auto &hb = st.cluster_hulls[ce.to_hull];
                 bool incident = (active_hull >= 0) && (ce.from_hull == active_hull || ce.to_hull == active_hull);
                 if (active_hull >= 0 && !incident) continue;
+                if (active_hull < 0 && idle_ce >= 20) break;
 
                 ImVec2 a0 = w2s(st, origin, ha.x0, ha.y0), a1 = w2s(st, origin, ha.x1, ha.y1);
                 ImVec2 b0 = w2s(st, origin, hb.x0, hb.y0), b1 = w2s(st, origin, hb.x1, hb.y1);
@@ -639,23 +702,25 @@ void viewer_draw_canvas(ViewerState &st) {
                 }
                 if ((p0.x < origin.x && p1.x < origin.x) || (p0.x > clip_max.x && p1.x > clip_max.x) ||
                     (p0.y < origin.y && p1.y < origin.y) || (p0.y > clip_max.y && p1.y > clip_max.y)) continue;
+                if (active_hull < 0) idle_ce++;
 
-                int alpha = incident ? 235 : 135;
+                int alpha = incident ? 235 : 76;
                 ImU32 col = ce.is_backedge ? IM_COL32(245, 165, 65, alpha)
                           : (ce.mutate_count > 0 && ce.mutate_count * 2 >= ce.call_count) ? IM_COL32(235, 102, 96, alpha)
                           : (ce.read_count > ce.call_count) ? IM_COL32(95, 178, 245, alpha)
                           : IM_COL32(110, 208, 148, alpha);
                 float thick = incident ? std::min(5.0f, 2.2f + std::log2f(1.0f + (float)ce.total_weight) * 0.55f)
-                                       : std::min(3.8f, 1.4f + std::log2f(1.0f + (float)ce.total_weight) * 0.40f);
+                                       : std::min(3.0f, 1.2f + std::log2f(1.0f + (float)ce.total_weight) * 0.30f);
                 char elbl[48];
                 if (ce.mutate_count > 0) snprintf(elbl, sizeof(elbl), "%dC·%dW", ce.call_count, ce.mutate_count);
                 else if (ce.call_count > 0) snprintf(elbl, sizeof(elbl), "%dC", ce.call_count);
                 else snprintf(elbl, sizeof(elbl), "%dR", ce.read_count);
                 draw_curved_edge(dl, p0, p1, col, thick, ce.is_backedge,
-                                 (incident || ce.total_weight >= 18) ? elbl : nullptr, incident, nullptr, sf);
+                                 incident ? elbl : nullptr, incident, nullptr, sf);
             }
         }
         if (st.show_file_edges && !st.file_agg_edges.empty() && (st.cluster_edges.empty() || hit_container >= 0)) {
+            int idle_drawn = 0;
             for (const auto &fe : st.file_agg_edges) {
                 const auto &ca = st.containers[fe.from_container];
                 const auto &cb = st.containers[fe.to_container];
@@ -666,8 +731,11 @@ void viewer_draw_canvas(ViewerState &st) {
                 bool incident = (hit_container >= 0) &&
                                 (fe.from_container == hit_container || fe.to_container == hit_container);
                 if (hit_container >= 0 && !incident) continue;
-                /* In StructPrimacy macro view, keep idle dataflow subtle (show strongest edges until hovered) */
-                if (st.view_mode == ViewMode::StructPrimacy && hit_container < 0 && fe.total_weight < 4) continue;
+                /* In StructPrimacy / Classes macro view, cap idle dataflow to top 80 heaviest edges (O(1) per frame!) */
+                if ((st.view_mode == ViewMode::StructPrimacy || st.view_mode == ViewMode::Classes) && hit_container < 0) {
+                    if (fe.total_weight < 4 || idle_drawn >= 80) break;
+                    idle_drawn++;
+                }
 
                 ImVec2 a0 = w2s(st, origin, ca.x0, ca.y0), a1 = w2s(st, origin, ca.x1, ca.y1);
                 ImVec2 b0 = w2s(st, origin, cb.x0, cb.y0), b1 = w2s(st, origin, cb.x1, cb.y1);
@@ -687,7 +755,7 @@ void viewer_draw_canvas(ViewerState &st) {
                     (p0.y < origin.y && p1.y < origin.y) || (p0.y > clip_max.y && p1.y > clip_max.y))
                     continue;
 
-                int idle_alpha = (st.view_mode == ViewMode::StructPrimacy) ? 42 : 96;
+                int idle_alpha = (st.view_mode == ViewMode::StructPrimacy || st.view_mode == ViewMode::Classes) ? 42 : 96;
                 int alpha = (!in_a || !in_b) ? 24 : (incident ? 235 : idle_alpha);
                 ImU32 col;
                 if (fe.is_backedge) {
@@ -706,6 +774,58 @@ void viewer_draw_canvas(ViewerState &st) {
         }
 
         /* 0d. Macro File / Struct Cards with two-line crisp titles (never truncating basenames!) */
+        if (use_sdf) {
+            /* GPU Instanced SDF pass: full analytic AA rounded rects + borders + accent stripes
+               for ALL visible cards in ONE single OpenGL instanced draw call! */
+            for (size_t ci = 0; ci < st.containers.size(); ci++) {
+                const auto &c = st.containers[ci];
+                bool in_tgt = viewer_container_in_active_target(st, c);
+                if (!in_tgt && st.hide_out_of_target) continue;
+
+                ImVec2 p0 = w2s(st, origin, c.x0, c.y0);
+                ImVec2 p1 = w2s(st, origin, c.x1, c.y1);
+                if (p1.x < origin.x || p0.x > clip_max.x || p1.y < origin.y || p0.y > clip_max.y) continue;
+                float cw = p1.x - p0.x, ch = p1.y - p0.y;
+                if (cw < 1.2f && ch < 1.2f) continue;
+
+                bool is_hov = ((int)ci == hit_container);
+                bool c_mod = false;
+                if (!c.is_struct_container && c.id < st.file_changed.size() && st.file_changed[c.id]) c_mod = true;
+                else if (c.is_struct_container && c.id < st.struct_to_node.size() && st.struct_to_node[c.id] >= 0 &&
+                         (size_t)st.struct_to_node[c.id] < st.node_changed.size() && st.node_changed[st.struct_to_node[c.id]]) c_mod = true;
+                LangKind clk = viewer_container_lang(st, c);
+                bool lang_ok = (st.active_lang == 0 || (int)clk == st.active_lang);
+                int alpha = (!in_tgt || !lang_ok || (st.filter_changed_only && !c_mod)) ? 36 : 240;
+                bool is_entry_file = (st.view_mode == ViewMode::FileTU && c.tier == 0 && !c.is_header && !c.is_struct_container);
+                ImU32 fill = (c.is_header || c.is_struct_container)
+                    ? (is_hov ? IM_COL32(40, 60, 92, alpha) : IM_COL32(28, 41, 64, alpha))
+                    : (is_entry_file
+                        ? (is_hov ? IM_COL32(34, 68, 54, alpha) : IM_COL32(24, 48, 39, alpha))
+                        : (is_hov ? IM_COL32(40, 48, 66, alpha) : IM_COL32(25, 31, 45, alpha)));
+                ImU32 border = is_hov ? IM_COL32(130, 205, 255, 255)
+                             : (is_entry_file ? IM_COL32(88, 205, 138, alpha)
+                             : ((c.is_header || c.is_struct_container) ? IM_COL32(85, 142, 215, alpha) : IM_COL32(68, 84, 114, alpha)));
+                bool draw_mod_pill = c_mod && cw >= 80.0f && ch >= 32.0f;
+
+                SdfRectInstance ri = {};
+                ri.x0 = p0.x; ri.y0 = p0.y; ri.x1 = p1.x; ri.y1 = p1.y;
+                ri.fill_col = fill;
+                ri.border_col = border;
+                ri.radius = std::min(6.0f, std::min(cw, ch) * 0.28f);
+                ri.border_px = is_hov ? 2.2f : ((cw >= 6.0f && ch >= 5.0f) ? 1.25f : 0.75f);
+                if (clk != LangKind::Unknown && cw >= 10.0f) {
+                    ri.left_col = lang_accent_col(clk, alpha);
+                    ri.left_px = std::min(4.0f, cw * 0.18f);
+                }
+                if (c_mod && !draw_mod_pill) {
+                    ri.right_col = IM_COL32(42, 182, 106, alpha);
+                    ri.right_px = std::min(3.5f, cw * 0.25f);
+                }
+                sdf_push_rect(ri);
+            }
+            sdf_flush_batch(dl, origin, clip_max);
+        }
+
         for (size_t ci = 0; ci < st.containers.size(); ci++) {
             const auto &c = st.containers[ci];
             bool in_tgt = viewer_container_in_active_target(st, c);
@@ -714,6 +834,8 @@ void viewer_draw_canvas(ViewerState &st) {
             ImVec2 p0 = w2s(st, origin, c.x0, c.y0);
             ImVec2 p1 = w2s(st, origin, c.x1, c.y1);
             if (p1.x < origin.x || p0.x > clip_max.x || p1.y < origin.y || p0.y > clip_max.y) continue;
+            float cw = p1.x - p0.x, ch = p1.y - p0.y;
+            if (cw < 1.5f && ch < 1.5f) continue;
 
             bool is_hov = ((int)ci == hit_container);
             bool c_mod = false;
@@ -723,29 +845,52 @@ void viewer_draw_canvas(ViewerState &st) {
             LangKind clk = viewer_container_lang(st, c);
             bool lang_ok = (st.active_lang == 0 || (int)clk == st.active_lang);
             int alpha = (!in_tgt || !lang_ok || (st.filter_changed_only && !c_mod)) ? 36 : 240;
-            bool is_entry_file = (st.view_mode == ViewMode::FileTU && c.tier == 0 && !c.is_header && !c.is_struct_container);
-            ImU32 fill = (c.is_header || c.is_struct_container)
-                ? (is_hov ? IM_COL32(40, 60, 92, alpha) : IM_COL32(28, 41, 64, alpha))
-                : (is_entry_file
-                    ? (is_hov ? IM_COL32(34, 68, 54, alpha) : IM_COL32(24, 48, 39, alpha))
-                    : (is_hov ? IM_COL32(40, 48, 66, alpha) : IM_COL32(25, 31, 45, alpha)));
-            ImU32 border = is_hov ? IM_COL32(130, 205, 255, 255)
-                         : (is_entry_file ? IM_COL32(88, 205, 138, alpha)
-                         : ((c.is_header || c.is_struct_container) ? IM_COL32(85, 142, 215, alpha) : IM_COL32(68, 84, 114, alpha)));
-            dl->AddRectFilled(p0, p1, fill, 6.0f);
-            if (clk != LangKind::Unknown) {
-                dl->AddRectFilled(p0, ImVec2(std::min(p1.x, p0.x + 4.0f), p1.y),
-                                  lang_accent_col(clk, alpha), 6.0f, ImDrawFlags_RoundCornersLeft);
-            }
-            dl->AddRect(p0, p1, border, 6.0f, 0, is_hov ? 2.2f : 1.25f);
-
-            float cw = p1.x - p0.x, ch = p1.y - p0.y;
             bool draw_mod_pill = c_mod && cw >= 80.0f && ch >= 32.0f;
             bool draw_lang_pill = (clk != LangKind::Unknown && cw >= 84.0f && ch >= 58.0f);
-            if (c_mod && !draw_mod_pill) {
-                /* Compact emerald right-edge accent stripe on short/narrow modified cards (never overlaps text!) */
-                dl->AddRectFilled(ImVec2(std::max(p0.x, p1.x - 3.5f), p0.y), p1,
-                                  IM_COL32(42, 182, 106, alpha), 6.0f, ImDrawFlags_RoundCornersRight);
+
+            if (!use_sdf) {
+                bool is_entry_file = (st.view_mode == ViewMode::FileTU && c.tier == 0 && !c.is_header && !c.is_struct_container);
+                ImU32 fill = (c.is_header || c.is_struct_container)
+                    ? (is_hov ? IM_COL32(40, 60, 92, alpha) : IM_COL32(28, 41, 64, alpha))
+                    : (is_entry_file
+                        ? (is_hov ? IM_COL32(34, 68, 54, alpha) : IM_COL32(24, 48, 39, alpha))
+                        : (is_hov ? IM_COL32(40, 48, 66, alpha) : IM_COL32(25, 31, 45, alpha)));
+                ImU32 border = is_hov ? IM_COL32(130, 205, 255, 255)
+                             : (is_entry_file ? IM_COL32(88, 205, 138, alpha)
+                             : ((c.is_header || c.is_struct_container) ? IM_COL32(85, 142, 215, alpha) : IM_COL32(68, 84, 114, alpha)));
+
+                /* Fast geometric LOD: emit sharp 2-triangle rects for tiny zoomed-out cards
+                   (cuts ImGui vertex count by ~35x at 2% zoom on 3,480 containers!) */
+                if (cw < 18.0f || ch < 12.0f) {
+                    dl->AddRectFilled(p0, p1, fill, 0.0f);
+                    if (is_hov || (cw >= 8.0f && ch >= 6.0f)) {
+                        dl->AddRect(p0, p1, border, 0.0f, 0, is_hov ? 2.0f : 1.0f);
+                    }
+                    if (ci < container_notes.size() && container_notes[ci].count > 0) {
+                        std::string pill = format_note_pill(container_notes[ci].first_note, container_notes[ci].count);
+                        draw_note_pill(dl, sf, 11.0f, ImVec2(p1.x, p0.y), pill.c_str());
+                    }
+                    continue;
+                }
+
+                dl->AddRectFilled(p0, p1, fill, 6.0f);
+                if (clk != LangKind::Unknown) {
+                    dl->AddRectFilled(p0, ImVec2(std::min(p1.x, p0.x + 4.0f), p1.y),
+                                      lang_accent_col(clk, alpha), 6.0f, ImDrawFlags_RoundCornersLeft);
+                }
+                dl->AddRect(p0, p1, border, 6.0f, 0, is_hov ? 2.2f : 1.25f);
+
+                if (c_mod && !draw_mod_pill) {
+                    /* Compact emerald right-edge accent stripe on short/narrow modified cards (never overlaps text!) */
+                    dl->AddRectFilled(ImVec2(std::max(p0.x, p1.x - 3.5f), p0.y), p1,
+                                      IM_COL32(42, 182, 106, alpha), 6.0f, ImDrawFlags_RoundCornersRight);
+                }
+            } else if (cw <= 16.0f || ch <= 8.5f) {
+                if (ci < container_notes.size() && container_notes[ci].count > 0) {
+                    std::string pill = format_note_pill(container_notes[ci].first_note, container_notes[ci].count);
+                    draw_note_pill(dl, sf, 11.0f, ImVec2(p1.x, p0.y), pill.c_str());
+                }
+                continue;
             }
             if (cw > 16.0f && ch > 8.5f) {
                 std::string dir_part, base_part = c.title;
@@ -768,15 +913,32 @@ void viewer_draw_canvas(ViewerState &st) {
                 float ty = (show_dir || show_stats) ? (p0.y + 4.0f) : (p0.y + std::max(1.0f, (ch - card_title_sz) * 0.5f));
                 float text_w = cw - pad_x * 2.0f - ((draw_mod_pill && !show_stats && ch < 44.0f) ? 34.0f : 0.0f);
 
-                if (show_dir && text_w > 12.0f) {
-                    elide_text_exact(df, macro_dir_sz, buf, sizeof(buf), dir_part.c_str(), text_w);
+                int doc_ni = -1;
+                if (c.is_struct_container && c.id < st.struct_to_node.size()) doc_ni = st.struct_to_node[c.id];
+                else if (!c.is_struct_container && !c.node_indices.empty()) {
+                    for (int ni : c.node_indices) {
+                        if (st.nodes[ni].is_struct) { doc_ni = ni; break; }
+                    }
+                    if (doc_ni < 0) doc_ni = c.node_indices[0];
+                }
+                const std::string *macro_doc_ptr = nullptr;
+                if (doc_ni >= 0 && cw >= 92.0f && ch >= 40.0f) {
+                    const std::string &d = viewer_node_doc_comment(st, doc_ni);
+                    if (!d.empty()) macro_doc_ptr = &d;
+                }
+                bool has_np = (ci < container_notes.size() && container_notes[ci].count > 0);
+                bool show_doc_badge = (macro_doc_ptr != nullptr && !has_np && cw >= 96.0f);
+                float title_w = text_w - (show_doc_badge ? 34.0f : 0.0f);
+
+                if (show_dir && title_w > 12.0f) {
+                    elide_text_exact(df, macro_dir_sz, buf, sizeof(buf), dir_part.c_str(), title_w);
                     dl->AddText(df, macro_dir_sz, ImVec2(p0.x + pad_x, ty),
                                 in_tgt ? IM_COL32(135, 158, 190, 215) : IM_COL32(105, 115, 130, 75), buf);
                     ty += macro_dir_sz + 1.5f;
                 }
 
-                if (text_w > 10.0f) {
-                    elide_text_exact(cmf, card_title_sz, buf, sizeof(buf), base_part.c_str(), text_w);
+                if (title_w > 10.0f) {
+                    elide_text_exact(cmf, card_title_sz, buf, sizeof(buf), base_part.c_str(), title_w);
                     dl->AddText(cmf, card_title_sz, ImVec2(p0.x + pad_x, ty),
                                 in_tgt ? IM_COL32(246, 250, 255, 255) : IM_COL32(140, 150, 165, 95), buf);
                     ty += card_title_sz + 2.0f;
@@ -787,7 +949,9 @@ void viewer_draw_canvas(ViewerState &st) {
                     if (c.is_struct_container) {
                         char bstr[32];
                         viewer_format_bytes((uint32_t)c.total_loc, bstr, sizeof(bstr));
-                        if (c.writer_count > 0 || c.reader_count > 0)
+                        if (c.is_class_container && c.func_count > 0)
+                            snprintf(stats, sizeof(stats), "%s | %df | %dm", bstr, c.struct_count, c.func_count);
+                        else if (c.writer_count > 0 || c.reader_count > 0)
                             snprintf(stats, sizeof(stats), "%s | %df | W:%d R:%d", bstr, c.struct_count, c.writer_count, c.reader_count);
                         else
                             snprintf(stats, sizeof(stats), "%s | %df", bstr, c.struct_count);
@@ -799,6 +963,40 @@ void viewer_draw_canvas(ViewerState &st) {
                     elide_text_exact(csf, card_sub_sz, buf, sizeof(buf), stats, text_w);
                     dl->AddText(csf, card_sub_sz, ImVec2(p0.x + pad_x, ty),
                                 in_tgt ? IM_COL32(155, 182, 214, 235) : IM_COL32(115, 125, 140, 80), buf);
+                    ty += card_sub_sz + 4.0f;
+                }
+
+                /* Show doc comment preview right in the blank card space + subtle mint DOC badge */
+                if (macro_doc_ptr) {
+                    const std::string &doc = *macro_doc_ptr;
+                    if (show_doc_badge) {
+                        float dbsz = 8.5f;
+                        ImFont *dbf = pick_font(st, dbsz);
+                        ImVec2 dts = dbf->CalcTextSizeA(dbsz, FLT_MAX, 0.0f, "DOC");
+                        ImVec2 db0(p1.x - dts.x - 10.0f, p0.y + 4.0f);
+                        ImVec2 db1(p1.x - 4.0f, p0.y + 4.0f + dbsz + 3.0f);
+                        dl->AddRectFilled(db0, db1, IM_COL32(28, 92, 78, std::min(220, alpha)), 3.0f);
+                        dl->AddText(dbf, dbsz, ImVec2(db0.x + 3.0f, db0.y + 1.0f),
+                                    IM_COL32(175, 245, 218, std::min(245, alpha + 15)), "DOC");
+                    }
+                    /* Multi-line wrapped doc summary + clickable See: links in remaining blank card interior */
+                    float doc_bot = p1.y - bot_pad - 2.0f;
+                    float doc_sz = std::max(8.5f, std::min(10.5f, card_sub_sz));
+                    if (ty + doc_sz + 4.0f <= doc_bot && text_w >= 82.0f) {
+                        ImFont *docf = pick_font(st, doc_sz);
+                        bool has_refs = !st.nodes[doc_ni].doc_refs.empty();
+                        float text_bot = has_refs ? std::max(ty + doc_sz + 2.0f, doc_bot - 20.0f) : doc_bot;
+                        ImVec2 wrapped_sz = docf->CalcTextSizeA(doc_sz, FLT_MAX, text_w, doc.c_str());
+                        dl->PushClipRect(ImVec2(p0.x + pad_x, ty), ImVec2(p1.x - pad_x, text_bot), true);
+                        dl->AddText(docf, doc_sz, ImVec2(p0.x + pad_x, ty),
+                                    in_tgt ? IM_COL32(148, 206, 184, 210) : IM_COL32(105, 130, 120, 75),
+                                    doc.c_str(), nullptr, text_w);
+                        dl->PopClipRect();
+                        if (has_refs) {
+                            float see_y = std::min(text_bot + 2.0f, ty + wrapped_sz.y + 4.0f);
+                            draw_see_pills(ImVec2(p0.x + pad_x, see_y), text_w, doc_bot, doc_ni, alpha, hit_see_macro);
+                        }
+                    }
                 }
             }
             if (ci < container_notes.size() && container_notes[ci].count > 0) {
@@ -825,20 +1023,34 @@ void viewer_draw_canvas(ViewerState &st) {
         }
 
         /* 0e. Flow Column / Band Labels drawn as crisp pills on top so cards never obscure them */
-        for (const auto &tb : st.tier_bands) {
+        float prev_shelf_lbl_y1 = -1e9f;
+        float prev_col_lbl_x1   = -1e9f;
+        for (size_t tbi = 0; tbi < st.tier_bands.size(); tbi++) {
+            const auto &tb = st.tier_bands[tbi];
             ImVec2 ts = df->CalcTextSizeA(macro_dir_sz, FLT_MAX, 0.0f, tb.label.c_str());
             if (tb.is_column) {
                 ImVec2 p0 = w2s(st, origin, tb.x0, tb.y0);
                 ImVec2 p1 = w2s(st, origin, tb.x1, tb.y1);
                 if (p1.x < origin.x || p0.x > clip_max.x || p1.y < origin.y || p0.y > clip_max.y) continue;
-                float col_vis_w = std::max(28.0f, (p1.x - p0.x) - 8.0f);
-                elide_text_exact(df, macro_dir_sz, buf, sizeof(buf), tb.label.c_str(), col_vis_w - 10.0f);
-                ImVec2 ets = df->CalcTextSizeA(macro_dir_sz, FLT_MAX, 0.0f, buf);
                 float pill_h = macro_dir_sz + 5.0f;
                 float lx = std::max(origin.x + 6.0f, p0.x + 4.0f);
-                float ly = std::max(origin.y + 4.0f, p0.y - pill_h - 3.0f);
+                if (lx < prev_col_lbl_x1 + 4.0f) lx = prev_col_lbl_x1 + 4.0f;
+                /* Allow column pill to use the empty gap before the next column so narrow 1-file columns don't truncate! */
+                float max_pill_right = clip_max.x - 6.0f;
+                for (size_t nj = tbi + 1; nj < st.tier_bands.size(); nj++) {
+                    if (st.tier_bands[nj].is_column) {
+                        float nx = w2s(st, origin, st.tier_bands[nj].x0, st.tier_bands[nj].y0).x;
+                        if (nx > lx + 20.0f) { max_pill_right = std::min(max_pill_right, nx - 4.0f); break; }
+                    }
+                }
+                float col_vis_w = std::max(28.0f, max_pill_right - lx);
+                elide_text_exact(df, macro_dir_sz, buf, sizeof(buf), tb.label.c_str(), col_vis_w - 10.0f);
+                ImVec2 ets = df->CalcTextSizeA(macro_dir_sz, FLT_MAX, 0.0f, buf);
+                float tab_clearance = (185.0f * st.cam.zoom < 13.0f && !st.cluster_hulls.empty()) ? 14.0f : 3.0f;
+                float ly = std::max(origin.y + 4.0f, p0.y - pill_h - tab_clearance);
                 ImVec2 b0(lx, ly);
                 ImVec2 b1(lx + ets.x + 10.0f, ly + pill_h);
+                prev_col_lbl_x1 = b1.x;
                 dl->AddRectFilled(b0, b1, IM_COL32(18, 22, 32, 236), 4.0f);
                 dl->AddRect(b0, b1, IM_COL32(62, 82, 118, 190), 4.0f, 0, 1.0f);
                 dl->AddText(df, macro_dir_sz, ImVec2(b0.x + 5.0f, b0.y + 2.0f),
@@ -847,9 +1059,12 @@ void viewer_draw_canvas(ViewerState &st) {
                 ImVec2 p0 = w2s(st, origin, 0.0f, tb.y0);
                 ImVec2 p1 = w2s(st, origin, 0.0f, tb.y1);
                 if (p1.y < origin.y || p0.y > clip_max.y) continue;
+                float pill_h = macro_dir_sz + 4.0f;
                 float ly = std::max(origin.y + 4.0f, p0.y - macro_dir_sz * 0.5f - 2.0f);
+                if (ly < prev_shelf_lbl_y1 + 3.0f) ly = prev_shelf_lbl_y1 + 3.0f;
+                prev_shelf_lbl_y1 = ly + pill_h;
                 ImVec2 b0(origin.x + 10.0f, ly);
-                ImVec2 b1(origin.x + 10.0f + ts.x + 10.0f, ly + macro_dir_sz + 4.0f);
+                ImVec2 b1(origin.x + 10.0f + ts.x + 10.0f, ly + pill_h);
                 dl->AddRectFilled(b0, b1, IM_COL32(18, 21, 28, 232), 4.0f);
                 dl->AddRect(b0, b1, IM_COL32(54, 66, 88, 175), 4.0f, 0, 1.0f);
                 dl->AddText(df, macro_dir_sz, ImVec2(b0.x + 5.0f, b0.y + 1.5f),
@@ -885,7 +1100,9 @@ void viewer_draw_canvas(ViewerState &st) {
         bool clicked = hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Left) &&
                        ImGui::GetMouseDragDelta(ImGuiMouseButton_Left).x == 0.0f &&
                        ImGui::GetMouseDragDelta(ImGuiMouseButton_Left).y == 0.0f;
-        if (clicked && hit_container >= 0) {
+        if (clicked && hit_see_macro >= 0) {
+            viewer_select_node(st, hit_see_macro, true);
+        } else if (clicked && hit_container >= 0) {
             zoom_to_container(hit_container);
         }
 
@@ -943,17 +1160,64 @@ void viewer_draw_canvas(ViewerState &st) {
         }
     }
 
-    /* 1. Draw File/TU or Struct-Primacy containers (and track hovered File/TU container for right-click) */
+    /* 1. Draw File/TU, StructPrimacy, or Classes containers & collect visible containers for O(visible) culling */
     int hit_container_detail = -1;
-    for (size_t ci = 0; ci < st.containers.size(); ci++) {
+    int hit_see_detail = -1;
+    std::vector<int> visible_containers;
+    visible_containers.reserve(128);
+    {
+        MC_PROF_SCOPE("canvas_detail_containers");
+        if (use_sdf) {
+            /* First pass: collect visible containers and push all non-solo container rects into 1 GPU SDF batch! */
+            for (size_t ci = 0; ci < st.containers.size(); ci++) {
+                const auto &c = st.containers[ci];
+                bool in_tgt = viewer_container_in_active_target(st, c);
+                if (!in_tgt && st.hide_out_of_target) continue;
+
+                ImVec2 p0 = w2s(st, origin, c.x0, c.y0);
+                ImVec2 p1 = w2s(st, origin, c.x1, c.y1);
+                if (p1.x < origin.x || p0.x > clip_max.x || p1.y < origin.y || p0.y > clip_max.y) continue;
+                visible_containers.push_back((int)ci);
+                if (c.solo_struct) continue;
+
+                int ca = in_tgt ? 190 : 35;
+                ImU32 fill = c.is_header ? IM_COL32(24, 30, 44, ca)
+                           : c.is_struct_container ? IM_COL32(22, 27, 38, ca)
+                           : IM_COL32(21, 24, 32, ca);
+                ImU32 border = c.is_header ? IM_COL32(75, 115, 175, ca)
+                             : c.is_class_container ? IM_COL32(82, 118, 172, ca)
+                             : IM_COL32(55, 65, 85, ca);
+                LangKind dlk = viewer_container_lang(st, c);
+
+                SdfRectInstance ri = {};
+                ri.x0 = p0.x; ri.y0 = p0.y; ri.x1 = p1.x; ri.y1 = p1.y;
+                ri.fill_col = fill;
+                ri.border_col = border;
+                ri.radius = std::min(10.0f, std::min(p1.x - p0.x, p1.y - p0.y) * 0.25f);
+                ri.border_px = 1.3f;
+                if (dlk != LangKind::Unknown && (!c.is_struct_container || c.is_class_container)) {
+                    ri.left_col = lang_accent_col(dlk, ca);
+                    ri.left_px = 4.5f;
+                }
+                sdf_push_rect(ri);
+            }
+            sdf_flush_batch(dl, origin, clip_max);
+        }
+
+        size_t n_iter = use_sdf ? visible_containers.size() : st.containers.size();
+        for (size_t idx_c = 0; idx_c < n_iter; idx_c++) {
+        size_t ci = use_sdf ? (size_t)visible_containers[idx_c] : idx_c;
         const auto &c = st.containers[ci];
-        if (c.solo_struct) continue; /* solo structs draw their own card directly at LOD >= 1 */
         bool in_tgt = viewer_container_in_active_target(st, c);
-        if (!in_tgt && st.hide_out_of_target) continue;
+        if (!use_sdf && !in_tgt && st.hide_out_of_target) continue;
 
         ImVec2 p0 = w2s(st, origin, c.x0, c.y0);
         ImVec2 p1 = w2s(st, origin, c.x1, c.y1);
-        if (p1.x < origin.x || p0.x > clip_max.x || p1.y < origin.y || p0.y > clip_max.y) continue;
+        if (!use_sdf) {
+            if (p1.x < origin.x || p0.x > clip_max.x || p1.y < origin.y || p0.y > clip_max.y) continue;
+            visible_containers.push_back((int)ci);
+        }
+        if (c.solo_struct) continue; /* solo structs draw their own card directly at LOD >= 1 */
 
         if (hovered && !c.is_struct_container &&
             io.MousePos.x >= p0.x && io.MousePos.x <= p1.x &&
@@ -962,21 +1226,43 @@ void viewer_draw_canvas(ViewerState &st) {
         }
 
         int ca = in_tgt ? 190 : 35;
-        ImU32 fill = c.is_header ? IM_COL32(24, 30, 44, ca)
-                   : c.is_struct_container ? IM_COL32(22, 27, 38, ca)
-                   : IM_COL32(21, 24, 32, ca);
-        ImU32 border = c.is_header ? IM_COL32(75, 115, 175, ca) : IM_COL32(55, 65, 85, ca);
-        dl->AddRectFilled(p0, p1, fill, 10.0f);
         LangKind dlk = viewer_container_lang(st, c);
-        if (dlk != LangKind::Unknown && !c.is_struct_container) {
-            dl->AddRectFilled(p0, ImVec2(std::min(p1.x, p0.x + 4.5f), p1.y),
-                              lang_accent_col(dlk, ca), 10.0f, ImDrawFlags_RoundCornersLeft);
+        if (!use_sdf) {
+            ImU32 fill = c.is_header ? IM_COL32(24, 30, 44, ca)
+                       : c.is_struct_container ? IM_COL32(22, 27, 38, ca)
+                       : IM_COL32(21, 24, 32, ca);
+            ImU32 border = c.is_header ? IM_COL32(75, 115, 175, ca) : IM_COL32(55, 65, 85, ca);
+            dl->AddRectFilled(p0, p1, fill, 10.0f);
+            if (dlk != LangKind::Unknown && (!c.is_struct_container || c.is_class_container)) {
+                dl->AddRectFilled(p0, ImVec2(std::min(p1.x, p0.x + 4.5f), p1.y),
+                                  lang_accent_col(dlk, ca), 10.0f, ImDrawFlags_RoundCornersLeft);
+            }
+            dl->AddRect(p0, p1, border, 10.0f, 0, 1.3f);
         }
-        dl->AddRect(p0, p1, border, 10.0f, 0, 1.3f);
 
         float cw = p1.x - p0.x, ch = p1.y - p0.y;
-        /* Producer -> State -> Consumer lane backdrops & headers inside StructPrimacy containers */
-        if (c.is_struct_container && !c.solo_struct && (c.writer_count > 0 || c.reader_count > 0) && cw > 90.0f && ch > 44.0f) {
+            /* UML Class Card header in Classes view */
+            if (c.is_class_container && !c.solo_struct && cw > 60.0f && ch > 28.0f) {
+                float hdr_px = 52.0f * st.cam.zoom;
+                if (hdr_px >= 10.0f) {
+                    float csz = std::max(9.0f, std::min(g_hdr_sz, hdr_px - 4.0f));
+                    ImFont *cf = pick_font(st, csz);
+                    char chdr[192];
+                    if (hdr_px >= 24.0f)
+                        snprintf(chdr, sizeof(chdr), "class %s  (%df · %dm · %s)",
+                                 c.title.c_str(), c.struct_count, c.func_count, c.subtitle.c_str());
+                    else
+                        snprintf(chdr, sizeof(chdr), "class %s", c.title.c_str());
+                    elide_text_exact(cf, csz, buf, sizeof(buf), chdr, cw - 18.0f);
+                    dl->AddText(cf, csz, ImVec2(p0.x + 10.0f, p0.y + 6.0f),
+                                in_tgt ? IM_COL32(182, 212, 255, 245) : IM_COL32(120, 130, 145, 70), buf);
+                    dl->AddLine(ImVec2(p0.x + 6.0f, p0.y + std::min(ch - 2.0f, csz + 10.0f)),
+                                ImVec2(p1.x - 6.0f, p0.y + std::min(ch - 2.0f, csz + 10.0f)),
+                                IM_COL32(75, 110, 165, ca), 1.0f);
+                }
+            }
+            /* Producer -> State -> Consumer lane backdrops & headers inside StructPrimacy containers */
+            if (c.is_struct_container && !c.is_class_container && !c.solo_struct && (c.writer_count > 0 || c.reader_count > 0) && cw > 90.0f && ch > 44.0f) {
             float lane_hdr_px = 42.0f * st.cam.zoom;
             float lsz = std::max(8.5f, std::min(12.5f, std::min(g_sub_sz, lane_hdr_px - 4.0f)));
             bool show_lane_txt = (lane_hdr_px >= 12.0f);
@@ -1016,7 +1302,18 @@ void viewer_draw_canvas(ViewerState &st) {
             if (ln && ln[0]) snprintf(hdr, sizeof(hdr), "[%s] %s", ln, c.title.c_str());
             else snprintf(hdr, sizeof(hdr), "%s", c.title.c_str());
             elide_text_exact(fhf, fhdr_sz, buf, sizeof(buf), hdr, cw - 16.0f);
-            dl->AddText(fhf, fhdr_sz, ImVec2(p0.x + 10.0f, p0.y + 4.0f), IM_COL32(190, 210, 238, 240), buf);
+            if (file_hdr_px >= 14.0f) {
+                dl->AddText(fhf, fhdr_sz, ImVec2(p0.x + 10.0f, p0.y + 4.0f), IM_COL32(190, 210, 238, 240), buf);
+            } else if (buf[0]) {
+                /* Zoomed out (e.g. Codepath fit): perch container title as a compact folder-tab so it never overlaps children! */
+                float tsz_px = 9.5f;
+                ImFont *tf = pick_font(st, tsz_px);
+                ImVec2 tts = tf->CalcTextSizeA(tsz_px, FLT_MAX, 0.0f, buf);
+                ImVec2 t0(p0.x + 3.0f, p0.y - tsz_px - 3.5f);
+                ImVec2 t1(std::min(p1.x - 3.0f, t0.x + tts.x + 10.0f), p0.y + 1.0f);
+                dl->AddRectFilled(t0, t1, IM_COL32(24, 32, 48, 230), 4.0f, ImDrawFlags_RoundCornersTop);
+                dl->AddText(tf, tsz_px, ImVec2(t0.x + 5.0f, t0.y + 1.5f), IM_COL32(190, 214, 244, 245), buf);
+            }
 
             auto df_it = direct_file_notes.find(c.id);
             if (df_it != direct_file_notes.end() && df_it->second.count > 0) {
@@ -1045,6 +1342,81 @@ void viewer_draw_canvas(ViewerState &st) {
                 dl->AddText(sub_font, g_sub_sz, ImVec2(p0.x + 10.0f, p0.y + 6.0f + fhdr_sz), IM_COL32(130, 155, 190, 215), buf);
             }
         }
+
+        /* Keep container doc comment + clickable See: links visible in dead space when zoomed in! */
+        if (cw >= 220.0f && ch >= 90.0f) {
+            int doc_ni = -1;
+            if (c.is_struct_container && c.id < st.struct_to_node.size()) doc_ni = st.struct_to_node[c.id];
+            else if (!c.is_struct_container && !c.node_indices.empty()) {
+                for (int ni : c.node_indices) {
+                    if (st.nodes[ni].is_struct) { doc_ni = ni; break; }
+                }
+                if (doc_ni < 0) doc_ni = c.node_indices[0];
+            }
+            if (doc_ni >= 0) {
+                const std::string &doc = viewer_node_doc_comment(st, doc_ni);
+                if (!doc.empty()) {
+                    float dsz = std::max(10.0f, std::min(12.0f, g_sub_sz));
+                    ImFont *docf = pick_font(st, dsz);
+                    float box_x = 0.0f, box_y = 0.0f, box_w = 0.0f, box_max_h = 0.0f;
+                    bool placed = false;
+
+                    /* Place doc box strictly in true dead space (never behind child cards!) */
+                    if (doc_ni < (int)st.nodes.size()) {
+                        const GraphNode &sn = st.nodes[doc_ni];
+                        ImVec2 sp0 = w2s(st, origin, sn.x - sn.w * 0.5f, sn.y - sn.h * 0.5f);
+                        ImVec2 sp1 = w2s(st, origin, sn.x + sn.w * 0.5f, sn.y + sn.h * 0.5f);
+                        float right_space = (p1.x - sp1.x) - 18.0f;
+                        float left_space  = (sp0.x - p0.x) - 18.0f;
+                        if (right_space >= 120.0f && (sp1.y - sp0.y) >= 48.0f) {
+                            box_w = std::min(340.0f, right_space);
+                            box_x = sp1.x + 10.0f;
+                            box_y = sp0.y;
+                            box_max_h = std::max(54.0f, sp1.y - sp0.y);
+                            placed = true;
+                        } else if (left_space >= 120.0f && (sp1.y - sp0.y) >= 48.0f) {
+                            box_w = std::min(340.0f, left_space);
+                            box_x = p0.x + 8.0f;
+                            box_y = sp0.y;
+                            box_max_h = std::max(54.0f, sp1.y - sp0.y);
+                            placed = true;
+                        } else if (!c.is_struct_container && (sp0.y - p0.y) >= 48.0f && cw >= 320.0f) {
+                            box_w = std::min(340.0f, cw * 0.44f);
+                            box_x = p1.x - box_w - 10.0f;
+                            box_y = p0.y + 6.0f;
+                            box_max_h = (sp0.y - p0.y) - 12.0f;
+                            placed = true;
+                        } else if (doc_ni == st.selected_node || doc_ni == st.focused_node) {
+                            /* Wide struct fills container: float cleanly right beside or above card without overlapping */
+                            box_w = std::min(340.0f, std::max(220.0f, cw * 0.55f));
+                            box_x = p1.x + 10.0f;
+                            box_y = std::max(origin.y + 8.0f, sp0.y);
+                            box_max_h = 150.0f;
+                            placed = true;
+                        }
+                    }
+                    if (placed) {
+                        float inner_w = box_w - 14.0f;
+                        ImVec2 tsz = docf->CalcTextSizeA(dsz, FLT_MAX, inner_w, doc.c_str());
+                        bool has_refs = !st.nodes[doc_ni].doc_refs.empty();
+                        float want_h = std::min(box_max_h, tsz.y + (has_refs ? 34.0f : 14.0f));
+                        ImVec2 b0(box_x, box_y), b1(box_x + box_w, box_y + want_h);
+                        dl->AddRectFilled(b0, b1, IM_COL32(18, 28, 34, 218), 6.0f);
+                        dl->AddRect(b0, b1, IM_COL32(48, 110, 96, 185), 6.0f, 0, 1.0f);
+                        float text_bot = has_refs ? std::max(b0.y + dsz + 8.0f, b1.y - 22.0f) : (b1.y - 5.0f);
+                        dl->PushClipRect(ImVec2(b0.x + 7.0f, b0.y + 5.0f), ImVec2(b1.x - 7.0f, text_bot), true);
+                        dl->AddText(docf, dsz, ImVec2(b0.x + 7.0f, b0.y + 5.0f),
+                                    IM_COL32(162, 220, 198, 235), doc.c_str(), nullptr, inner_w);
+                        dl->PopClipRect();
+                        if (has_refs) {
+                            float see_y = std::min(text_bot + 2.0f, b0.y + 7.0f + tsz.y);
+                            draw_see_pills(ImVec2(b0.x + 7.0f, see_y), inner_w, b1.y - 3.0f, doc_ni, 235, hit_see_detail);
+                        }
+                    }
+                }
+            }
+        }
+    }
     }
 
     /* 2. O(degree) 1-hop active neighborhood */
@@ -1082,10 +1454,18 @@ void viewer_draw_canvas(ViewerState &st) {
         }
     };
 
+    auto for_each_visible_node = [&](auto &&fn) {
+        for (int ci : visible_containers) {
+            for (int ni : st.containers[ci].node_indices) fn((size_t)ni);
+        }
+        for (int ni : st.orphan_nodes) fn((size_t)ni);
+    };
+
     int hit_active_node = -1, hit_bg_node = -1;
     if (hovered) {
-        for (size_t i = 0; i < st.nodes.size(); i++) {
-            if (node_hidden((int)i)) continue;
+        MC_PROF_SCOPE("canvas_detail_hittest");
+        for_each_visible_node([&](size_t i) {
+            if (node_hidden((int)i)) return;
             const GraphNode &n = st.nodes[i];
             ImVec2 p0 = w2s(st, origin, n.x - n.w * 0.5f, n.y - n.h * 0.5f);
             ImVec2 p1 = w2s(st, origin, n.x + n.w * 0.5f, n.y + n.h * 0.5f);
@@ -1094,22 +1474,22 @@ void viewer_draw_canvas(ViewerState &st) {
                 if (st.focused_node >= 0 && node_active[i]) hit_active_node = (int)i;
                 else hit_bg_node = (int)i;
             }
-        }
+        });
     }
 
     int hit_incident_edge = -1, hit_any_edge = -1;
     int hov_agg_edge = -1;
     float best_inc_dist = 11.0f, best_any_dist = 9.0f;
     if (hovered && hit_active_node < 0) {
-        for (size_t i = 0; i < st.agg_edges.size(); i++) {
+        auto test_edge_idx = [&](size_t i) {
             const AggEdge &ae = st.agg_edges[i];
-            if (node_hidden(ae.from_node) || node_hidden(ae.to_node)) continue;
+            if (node_hidden(ae.from_node) || node_hidden(ae.to_node)) return;
             bool incident = (st.focused_node >= 0) &&
                             (ae.from_node == st.focused_node || ae.to_node == st.focused_node);
             bool visible = incident || st.show_all_edges || is_codepath ||
                            edge_notes.count((int)ae.first_edge_idx) > 0 ||
                            ((int)ae.first_edge_idx == st.selected_edge);
-            if (!visible) continue;
+            if (!visible) return;
             ImVec2 p0, p1;
             edge_endpoints_screen(ae, p0, p1);
             float d = dist_point_to_curved_edge(io.MousePos, p0, p1);
@@ -1122,6 +1502,11 @@ void viewer_draw_canvas(ViewerState &st) {
                 hit_any_edge = (int)ae.first_edge_idx;
                 if (hit_incident_edge < 0) hov_agg_edge = (int)i;
             }
+        };
+        if (st.show_all_edges || is_codepath || !edge_notes.empty()) {
+            for (size_t i = 0; i < st.agg_edges.size(); i++) test_edge_idx(i);
+        } else if (st.focused_node >= 0 && st.focused_node < (int)st.node_adj_edges.size()) {
+            for (int ei : st.node_adj_edges[st.focused_node]) test_edge_idx((size_t)ei);
         }
     }
 
@@ -1167,7 +1552,8 @@ void viewer_draw_canvas(ViewerState &st) {
     };
     HoveredFieldInfo hov_field;
 
-    auto draw_node_idx = [&](size_t i) {
+    enum class NodeDrawPass { FullImGui, SdfRectOnly, OverlayOnly };
+    auto draw_node_idx = [&](size_t i, NodeDrawPass pass = NodeDrawPass::FullImGui) {
         if (node_hidden((int)i)) return;
         const GraphNode &n = st.nodes[i];
         ImVec2 p0 = w2s(st, origin, n.x - n.w * 0.5f, n.y - n.h * 0.5f);
@@ -1185,68 +1571,100 @@ void viewer_draw_canvas(ViewerState &st) {
         bool in_blast = (i < st.node_blast_radius.size() && st.node_blast_radius[i] != 0);
         bool dimmed_by_diff = st.filter_changed_only && !is_mod && !in_blast && !is_sel && !is_foc;
         int alpha = (!in_tgt || !lang_ok || dimmed_by_diff) ? 34 : (n.is_unused ? (active ? 115 : 45) : (active ? 245 : 80));
-        ImU32 fill, border, accent = 0;
-        if (n.is_unused) {
-            fill   = IM_COL32(26, 28, 34, alpha);
-            border = IM_COL32(62, 66, 76, alpha);
-        } else if (n.is_struct && n.is_single_static_struct) {
-            /* Single-use static helper struct: distinct muted slate-violet card */
-            fill   = IM_COL32(34, 34, 48, alpha);
-            border = IM_COL32(115, 110, 150, alpha);
-            accent = IM_COL32(125, 118, 165, alpha);
-        } else {
-            switch (n.role) {
-                case NodeRole::Struct:
-                    fill   = IM_COL32(34, 56, 86, alpha);
-                    border = IM_COL32(95, 165, 240, alpha);
-                    accent = IM_COL32(95, 165, 240, alpha);
-                    break;
-                case NodeRole::EntryPoint:
-                    fill   = IM_COL32(30, 72, 52, alpha);
-                    border = IM_COL32(90, 225, 145, alpha);
-                    accent = IM_COL32(90, 225, 145, alpha);
-                    break;
-                case NodeRole::PublicFunc:
-                    fill   = IM_COL32(42, 50, 68, alpha);
-                    border = IM_COL32(130, 165, 215, alpha);
-                    accent = IM_COL32(130, 175, 235, alpha);
-                    break;
-                case NodeRole::StaticFunc:
-                default:
-                    fill   = IM_COL32(30, 34, 44, alpha);
-                    border = IM_COL32(76, 86, 108, alpha);
-                    break;
-            }
-        }
-        if (n.is_io_gateway && !n.is_unused && n.role != NodeRole::EntryPoint) {
-            fill   = IM_COL32(48, 38, 28, alpha);
-            border = IM_COL32(215, 145, 58, alpha);
-            accent = IM_COL32(245, 165, 60, alpha);
-        }
-
-        if (is_sel) border = IM_COL32(255, 210, 85, 255);
-        else if (is_foc) border = IM_COL32(110, 195, 255, 255);
-
-        float rounding = n.is_struct ? 7.0f : 4.0f;
-        dl->AddRectFilled(p0, p1, fill, rounding);
-        if (accent != 0) {
-            dl->AddRectFilled(p0, ImVec2(p1.x, std::min(p1.y, p0.y + 3.5f)),
-                              accent, rounding, ImDrawFlags_RoundCornersTop);
-        }
-        if (nlk != LangKind::Unknown && !n.is_unused) {
-            dl->AddRectFilled(p0, ImVec2(std::min(p1.x, p0.x + 3.0f), p1.y),
-                              lang_accent_col(nlk, alpha), rounding, ImDrawFlags_RoundCornersLeft);
-        }
-
         float bw = p1.x - p0.x, bh = p1.y - p0.y;
-        dl->AddRect(p0, p1, border, rounding, 0, is_sel ? 2.4f : 1.2f);
+        bool show_node_mod_pill = is_mod && bw > 68.0f && bh >= 34.0f;
+
+        if (pass != NodeDrawPass::OverlayOnly) {
+            ImU32 fill, border, accent = 0;
+            if (n.is_unused) {
+                fill   = IM_COL32(26, 28, 34, alpha);
+                border = IM_COL32(62, 66, 76, alpha);
+            } else if (n.is_struct && n.is_single_static_struct) {
+                /* Single-use static helper struct: distinct muted slate-violet card */
+                fill   = IM_COL32(34, 34, 48, alpha);
+                border = IM_COL32(115, 110, 150, alpha);
+                accent = IM_COL32(125, 118, 165, alpha);
+            } else {
+                switch (n.role) {
+                    case NodeRole::Struct:
+                        fill   = IM_COL32(34, 56, 86, alpha);
+                        border = IM_COL32(95, 165, 240, alpha);
+                        accent = IM_COL32(95, 165, 240, alpha);
+                        break;
+                    case NodeRole::EntryPoint:
+                        fill   = IM_COL32(30, 72, 52, alpha);
+                        border = IM_COL32(90, 225, 145, alpha);
+                        accent = IM_COL32(90, 225, 145, alpha);
+                        break;
+                    case NodeRole::PublicFunc:
+                        fill   = IM_COL32(42, 50, 68, alpha);
+                        border = IM_COL32(130, 165, 215, alpha);
+                        accent = IM_COL32(130, 175, 235, alpha);
+                        break;
+                    case NodeRole::StaticFunc:
+                    default:
+                        fill   = IM_COL32(30, 34, 44, alpha);
+                        border = IM_COL32(76, 86, 108, alpha);
+                        break;
+                }
+            }
+            if (n.is_io_gateway && !n.is_unused && n.role != NodeRole::EntryPoint) {
+                fill   = IM_COL32(48, 38, 28, alpha);
+                border = IM_COL32(215, 145, 58, alpha);
+                accent = IM_COL32(245, 165, 60, alpha);
+            }
+
+            if (is_sel) border = IM_COL32(255, 210, 85, 255);
+            else if (is_foc) border = IM_COL32(110, 195, 255, 255);
+
+            float rounding = n.is_struct ? 7.0f : 4.0f;
+            if (pass == NodeDrawPass::SdfRectOnly) {
+                SdfRectInstance ri = {};
+                ri.x0 = p0.x; ri.y0 = p0.y; ri.x1 = p1.x; ri.y1 = p1.y;
+                ri.fill_col = fill;
+                ri.border_col = border;
+                ri.radius = std::min(rounding, std::min(bw, bh) * 0.30f);
+                ri.border_px = is_sel ? 2.4f : 1.2f;
+                if (accent != 0 && bh >= 10.0f) {
+                    ri.top_col = accent;
+                    ri.top_px = std::min(3.5f, bh * 0.22f);
+                }
+                if (nlk != LangKind::Unknown && !n.is_unused && bw >= 10.0f) {
+                    ri.left_col = lang_accent_col(nlk, alpha);
+                    ri.left_px = std::min(3.0f, bw * 0.18f);
+                }
+                if (is_mod && !show_node_mod_pill) {
+                    ri.right_col = IM_COL32(42, 182, 106, std::min(245, alpha + 20));
+                    ri.right_px = std::min(3.5f, bw * 0.25f);
+                }
+                sdf_push_rect(ri);
+                return;
+            }
+
+            if (bw < 16.0f || bh < 10.0f) {
+                dl->AddRectFilled(p0, p1, fill, 0.0f);
+                if (is_sel || is_foc || (bw >= 7.0f && bh >= 5.0f))
+                    dl->AddRect(p0, p1, border, 0.0f, 0, is_sel ? 2.0f : 1.0f);
+                return;
+            }
+            dl->AddRectFilled(p0, p1, fill, rounding);
+            if (accent != 0) {
+                dl->AddRectFilled(p0, ImVec2(p1.x, std::min(p1.y, p0.y + 3.5f)),
+                                  accent, rounding, ImDrawFlags_RoundCornersTop);
+            }
+            if (nlk != LangKind::Unknown && !n.is_unused) {
+                dl->AddRectFilled(p0, ImVec2(std::min(p1.x, p0.x + 3.0f), p1.y),
+                                  lang_accent_col(nlk, alpha), rounding, ImDrawFlags_RoundCornersLeft);
+            }
+            dl->AddRect(p0, p1, border, rounding, 0, is_sel ? 2.4f : 1.2f);
+        }
+
         if (node_notes[i].count > 0) {
             std::string pill = format_note_pill(node_notes[i].first_note, node_notes[i].count);
             draw_note_pill(dl, sub_font, std::max(10.0f, std::min(12.0f, g_sub_sz)), ImVec2(p1.x, p0.y), pill.c_str());
         }
         /* Clean status indicators: MOD pill on tall cards, emerald right-edge stripe on compact single-line cards */
         float br_x = p1.x - 4.0f;
-        bool show_node_mod_pill = is_mod && bw > 68.0f && bh >= 34.0f;
         if (show_node_mod_pill) {
             float psz = 9.5f;
             ImFont *pf = pick_font(st, psz);
@@ -1257,24 +1675,39 @@ void viewer_draw_canvas(ViewerState &st) {
             dl->AddRectFilled(mb0, mb1, IM_COL32(34, 142, 84, std::min(245, alpha + 20)), 3.0f);
             dl->AddText(pf, psz, ImVec2(mb0.x + 4.0f, mb0.y + 1.0f), IM_COL32(236, 255, 244, 255), "MOD");
             br_x = mb0.x - 4.0f;
-        } else if (is_mod) {
+        } else if (is_mod && pass == NodeDrawPass::FullImGui) {
+            float rounding = n.is_struct ? 7.0f : 4.0f;
             dl->AddRectFilled(ImVec2(std::max(p0.x, p1.x - 3.5f), p0.y), p1,
                               IM_COL32(42, 182, 106, std::min(245, alpha + 20)), rounding, ImDrawFlags_RoundCornersRight);
         }
-        if (n.mt_hazard && bw > 68.0f && bh >= 34.0f) {
-            float psz = 9.5f;
-            ImFont *pf = pick_font(st, psz);
-            ImVec2 ts = pf->CalcTextSizeA(psz, FLT_MAX, 0.0f, "MT");
-            float pw = ts.x + 8.0f, ph = psz + 3.0f;
-            ImVec2 tb0(br_x - pw, p1.y - ph - 3.0f);
-            ImVec2 tb1(br_x, p1.y - 3.0f);
-            dl->AddRectFilled(tb0, tb1, IM_COL32(186, 78, 52, std::min(240, alpha + 20)), 3.0f);
-            dl->AddText(pf, psz, ImVec2(tb0.x + 4.0f, tb0.y + 1.0f), IM_COL32(255, 240, 232, 255), "MT");
-        }
+            if (n.mt_hazard && bw > 68.0f && bh >= 34.0f) {
+                float psz = 9.5f;
+                ImFont *pf = pick_font(st, psz);
+                ImVec2 ts = pf->CalcTextSizeA(psz, FLT_MAX, 0.0f, "MT");
+                float pw = ts.x + 8.0f, ph = psz + 3.0f;
+                ImVec2 tb0(br_x - pw, p1.y - ph - 3.0f);
+                ImVec2 tb1(br_x, p1.y - 3.0f);
+                dl->AddRectFilled(tb0, tb1, IM_COL32(186, 78, 52, std::min(240, alpha + 20)), 3.0f);
+                dl->AddText(pf, psz, ImVec2(tb0.x + 4.0f, tb0.y + 1.0f), IM_COL32(255, 240, 232, 255), "MT");
+            }
+            /* Subtle mint DOC indicator on documented detail cards */
+            if (bw >= 76.0f && bh >= 22.0f && node_notes[i].count == 0) {
+                const std::string &ndoc = viewer_node_doc_comment(st, (int)i);
+                if (!ndoc.empty()) {
+                    float dsz = 8.5f;
+                    ImFont *df_doc = pick_font(st, dsz);
+                    ImVec2 dts = df_doc->CalcTextSizeA(dsz, FLT_MAX, 0.0f, "DOC");
+                    ImVec2 db0(p1.x - dts.x - 9.0f, p0.y + 5.0f);
+                    ImVec2 db1(p1.x - 4.0f, p0.y + 5.0f + dsz + 2.5f);
+                    dl->AddRectFilled(db0, db1, IM_COL32(28, 92, 78, std::min(220, alpha)), 3.0f);
+                    dl->AddText(df_doc, dsz, ImVec2(db0.x + 2.5f, db0.y + 1.0f),
+                                IM_COL32(175, 245, 218, std::min(245, alpha + 15)), "DOC");
+                }
+            }
 
         /* Synchronized LOD text + inline struct memory layout + inline function body at LOD 2 */
         if (bw > 16.0f && bh > 8.5f) {
-            const char *title = viewer_node_name(st, (int)i);
+            const char *title = viewer_node_display_name(st, (int)i);
             char prefixed[160];
             if (lod >= 1 && n.role == NodeRole::EntryPoint) snprintf(prefixed, sizeof(prefixed), "ENTRY %s", title);
             else snprintf(prefixed, sizeof(prefixed), "%s", title);
@@ -1378,6 +1811,7 @@ void viewer_draw_canvas(ViewerState &st) {
                         uint32_t fi = sr.field_start + k;
                         if (fi >= st.idx.field_count) break;
                         const FieldRow &fr = st.idx.fields[fi];
+                        if (fr.size_bytes == 0 && (strstr(fr.type_spelling, "[const]") || strstr(fr.type_spelling, "[static]"))) continue;
                         if (fr.offset > cur) {
                             float px0 = sx + strip_w * ((float)cur / sr.size_bytes);
                             float px1 = sx + strip_w * ((float)fr.offset / sr.size_bytes);
@@ -1414,20 +1848,26 @@ void viewer_draw_canvas(ViewerState &st) {
                         uint32_t fi = sr.field_start + k;
                         if (fi >= st.idx.field_count) break;
                         const FieldRow &fr = st.idx.fields[fi];
-                        if (valid_layout && fr.offset > cursor) {
+                        bool is_const_f = (fr.size_bytes == 0 && strstr(fr.type_spelling, "[const]") != nullptr);
+                        bool is_stat_f  = (fr.size_bytes == 0 && strstr(fr.type_spelling, "[static]") != nullptr);
+                        if (valid_layout && !is_const_f && !is_stat_f && fr.offset > cursor) {
                             char ob[16], sb[32];
                             snprintf(ob, sizeof(ob), "+%u", cursor);
                             viewer_format_bytes(fr.offset - cursor, sb, sizeof(sb));
                             rows.push_back({true, false, ob, "[padding]", "", sb});
                         }
                         char ob[16], sb[32];
-                        if (valid_layout) snprintf(ob, sizeof(ob), "+%u", fr.offset);
-                        else snprintf(ob, sizeof(ob), "+?");
-                        if (fr.is_bitfield) snprintf(sb, sizeof(sb), ":%ub", fr.bitfield_width);
-                        else viewer_format_bytes(fr.size_bytes, sb, sizeof(sb));
+                        if (is_const_f)      { snprintf(ob, sizeof(ob), "CONST"); snprintf(sb, sizeof(sb), "-"); }
+                        else if (is_stat_f)  { snprintf(ob, sizeof(ob), "STAT");  snprintf(sb, sizeof(sb), "-"); }
+                        else {
+                            if (valid_layout) snprintf(ob, sizeof(ob), "+%u", fr.offset);
+                            else snprintf(ob, sizeof(ob), "+?");
+                            if (fr.is_bitfield) snprintf(sb, sizeof(sb), ":%ub", fr.bitfield_width);
+                            else viewer_format_bytes(fr.size_bytes, sb, sizeof(sb));
+                        }
                         bool is_str = (fr.type_spelling[0] == '"');
                         rows.push_back({false, is_str, ob, fr.name, fr.type_spelling, sb});
-                        if (valid_layout) {
+                        if (valid_layout && !is_const_f && !is_stat_f) {
                             uint32_t fend = field_end(fr);
                             if (fend > cursor) cursor = fend;
                         }
@@ -1642,19 +2082,47 @@ void viewer_draw_canvas(ViewerState &st) {
         }
     };
 
-    /* Execute Z-ordered draw passes:
-       1) Non-incident background edges
-       2) Non-active background nodes
-       3) Incident / selected / noted edges (ON TOP of unrelated background nodes!)
-       4) Active nodes (selected node + connected 1-hop siblings, ON TOP of incident edges!) */
-    for (size_t i = 0; i < st.agg_edges.size(); i++) draw_edge_idx(i, false);
+    /* Execute Z-ordered draw passes (O(degree) edge iteration unless show_all_edges / codepath!) */
+    bool full_edge_scan = st.show_all_edges || is_codepath || !edge_notes.empty() || st.selected_edge >= 0;
+    if (full_edge_scan) {
+        for (size_t i = 0; i < st.agg_edges.size(); i++) draw_edge_idx(i, false);
+    }
+    auto draw_node_layer = [&](auto &&pred) {
+        if (use_sdf) {
+            for_each_visible_node([&](size_t i) { if (pred(i)) draw_node_idx(i, NodeDrawPass::SdfRectOnly); });
+            sdf_flush_batch(dl, origin, clip_max);
+            for_each_visible_node([&](size_t i) { if (pred(i)) draw_node_idx(i, NodeDrawPass::OverlayOnly); });
+        } else {
+            for_each_visible_node([&](size_t i) { if (pred(i)) draw_node_idx(i, NodeDrawPass::FullImGui); });
+        }
+    };
+
     if (st.focused_node >= 0) {
-        for (size_t i = 0; i < st.nodes.size(); i++) if (!node_active[i]) draw_node_idx(i);
-        for (size_t i = 0; i < st.agg_edges.size(); i++) draw_edge_idx(i, true);
-        for (size_t i = 0; i < st.nodes.size(); i++) if (node_active[i]) draw_node_idx(i);
+        {
+            MC_PROF_SCOPE("canvas_detail_nodes");
+            draw_node_layer([&](size_t i) { return !node_active[i]; });
+        }
+        {
+            MC_PROF_SCOPE("canvas_detail_edges");
+            if (full_edge_scan) {
+                for (size_t i = 0; i < st.agg_edges.size(); i++) draw_edge_idx(i, true);
+            } else if (st.focused_node < (int)st.node_adj_edges.size()) {
+                for (int ei : st.node_adj_edges[st.focused_node]) draw_edge_idx((size_t)ei, true);
+            }
+        }
+        {
+            MC_PROF_SCOPE("canvas_detail_nodes");
+            draw_node_layer([&](size_t i) { return node_active[i] != 0; });
+        }
     } else {
-        for (size_t i = 0; i < st.nodes.size(); i++) draw_node_idx(i);
-        for (size_t i = 0; i < st.agg_edges.size(); i++) draw_edge_idx(i, true);
+        {
+            MC_PROF_SCOPE("canvas_detail_nodes");
+            draw_node_layer([&](size_t) { return true; });
+        }
+        if (full_edge_scan) {
+            MC_PROF_SCOPE("canvas_detail_edges");
+            for (size_t i = 0; i < st.agg_edges.size(); i++) draw_edge_idx(i, true);
+        }
     }
 
     int hit_node = (hit_active_node >= 0) ? hit_active_node : ((hit_incident_edge < 0) ? hit_bg_node : -1);
@@ -1727,11 +2195,15 @@ void viewer_draw_canvas(ViewerState &st) {
                    ImGui::GetMouseDragDelta(ImGuiMouseButton_Left).y == 0.0f;
     if (hovered && hit_node >= 0 && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left) &&
         is_codepath && !st.nodes[hit_node].is_struct) {
+        viewer_nav_record_before_move(st);
         st.codepath_root_fn = st.nodes[hit_node].row_idx;
         viewer_build_layout(st);
         viewer_fit_view(st, avail.x, avail.y);
+        viewer_nav_record_after_move(st);
     } else if (clicked) {
-        if (hit_active_node >= 0) {
+        if (hit_see_detail >= 0) {
+            viewer_select_node(st, hit_see_detail, true);
+        } else if (hit_active_node >= 0) {
             if (io.KeyShift && st.selected_node >= 0) viewer_select_shortest_path(st, st.selected_node, hit_active_node);
             else viewer_select_node(st, hit_active_node, false);
         } else if (hit_incident_edge >= 0) {

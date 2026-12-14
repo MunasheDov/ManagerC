@@ -11,7 +11,8 @@ struct ImFont;
 enum class ViewMode {
     FileTU = 1,
     StructPrimacy = 2,
-    Codepath = 3
+    Codepath = 3,
+    Classes = 4
 };
 
 enum class NodeRole {
@@ -26,7 +27,8 @@ enum class LangKind {
     C = 1,
     Cpp = 2,
     Asm = 3,
-    Python = 4
+    Python = 4,
+    CSharp = 5
 };
 
 struct GraphNode {
@@ -50,7 +52,8 @@ struct GraphNode {
     bool is_single_static_struct = false;   /* internal struct used by <=1 static function */
     std::vector<std::string> body_lines;    /* lazily cached real source lines for LOD-2 inline body */
     bool body_loaded = false;
-    std::string doc_comment;                /* lazily cached leading doc comment above decl */
+    std::string doc_comment;                /* lazily cached leading doc comment above decl (XML-cleaned) */
+    std::vector<std::string> doc_refs;      /* symbol names extracted from XML <see cref="..."/> tags */
     bool doc_loaded = false;
 
     /* Struct multi-column field display */
@@ -133,6 +136,7 @@ struct ContainerBox {
     std::vector<std::string> includes;      /* #include list for File/TU containers */
     bool is_header = false;
     bool is_struct_container = false;
+    bool is_class_container = false;
     bool solo_struct = false;
     int tier = 0;
     uint32_t cluster_id = 0;
@@ -144,6 +148,7 @@ struct ContainerBox {
     int total_loc = 0;
     float rel_loc = 0.0f;
     float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+    std::vector<int> node_indices;          /* nodes contained inside this container (for O(visible) frustum culling) */
 };
 
 struct Camera {
@@ -154,6 +159,15 @@ struct Camera {
     float anchor_sx = 0.0f;
     float anchor_sy = 0.0f;
     bool easing = false;
+};
+
+struct NavSnapshot {
+    ViewMode view_mode = ViewMode::FileTU;
+    float pan_x = 0.0f;
+    float pan_y = 0.0f;
+    float zoom = 1.0f;
+    std::string selected_sid;
+    uint32_t codepath_root_fn = INDEX_INVALID_IDX;
 };
 
 struct ViewerState {
@@ -168,6 +182,7 @@ struct ViewerState {
     std::vector<AggEdge> agg_edges;
     std::vector<std::vector<int>> node_adj_edges;
     std::vector<ContainerBox> containers;
+    std::vector<int> orphan_nodes;          /* nodes not belonging to any container (e.g. Codepath) */
     std::vector<FileAggEdge> file_agg_edges;
     std::vector<ClusterHull> cluster_hulls;
     std::vector<ClusterAggEdge> cluster_edges;
@@ -175,6 +190,12 @@ struct ViewerState {
     std::vector<std::vector<std::string>> file_includes; /* indexed by file_idx */
     int max_fn_loc = 1;
     bool show_file_edges = true;
+    bool use_sdf_rects = true;              /* GPU instanced SDF rounded-rect renderer (default ON) */
+
+    /* Cached inspector overview (rebuilt once in viewer_build_layout, zero per-frame sort!) */
+    int cached_unused_count = 0;
+    std::vector<int> cached_entry_points;
+    std::vector<int> cached_top_structs;
 
     /* Codepath view controls */
     uint32_t codepath_root_fn = INDEX_INVALID_IDX;
@@ -205,10 +226,12 @@ struct ViewerState {
     int active_target = -1;                 /* -1 = All targets */
     bool hide_out_of_target = false;
     int active_lang = 0;                    /* 0 = All languages, else (int)LangKind */
-    int lang_counts[5] = { 0, 0, 0, 0, 0 }; /* file counts per LangKind */
+    int lang_counts[6] = { 0, 0, 0, 0, 0, 0 }; /* file counts per LangKind */
 
     /* Navigation breadcrumbs & pinned nodes */
     std::vector<int> breadcrumbs;
+    std::vector<NavSnapshot> nav_history;   /* Browser-style camera + view + selection Back/Forward stack */
+    int nav_pos = -1;
     std::vector<int> pinned_nodes;
     int orphaned_pins = 0;
     float last_canvas_w = 1000.0f;
@@ -299,15 +322,23 @@ struct ViewerState {
 
 /* graph_layout.cpp */
 void viewer_build_layout(ViewerState &st);
+void viewer_start_prewarm(const ViewerState &st);
+void viewer_stop_prewarm();
 void viewer_fit_view(ViewerState &st, float canvas_w, float canvas_h);
 void viewer_rebuild_prompt(ViewerState &st);
 bool viewer_edge_endpoints(const ViewerState &st, const EdgeRow &ed, int &from_n, int &to_n);
-void viewer_select_node(ViewerState &st, int node_idx, bool pan_to = false);
+void viewer_select_node(ViewerState &st, int node_idx, bool pan_to = false, bool record_history = true);
+void viewer_nav_record_before_move(ViewerState &st);
+void viewer_nav_record_after_move(ViewerState &st);
+bool viewer_nav_back(ViewerState &st);
+bool viewer_nav_forward(ViewerState &st);
 void viewer_toggle_pin(ViewerState &st, int node_idx);
 bool viewer_is_pinned(const ViewerState &st, int node_idx);
 const char *viewer_node_name(const ViewerState &st, int node_idx);
+const char *viewer_node_display_name(const ViewerState &st, int node_idx);
 const char *viewer_node_file_base(const ViewerState &st, int node_idx);
 const std::string &viewer_node_doc_comment(ViewerState &st, int node_idx);
+int viewer_find_symbol_node(const ViewerState &st, const char *sym);
 LangKind viewer_file_lang(const char *path);
 const char *viewer_lang_name(LangKind lk);
 LangKind viewer_node_lang(const ViewerState &st, int node_idx);

@@ -1,10 +1,58 @@
 #include "viewer_state.h"
+#include "mc_prof.h"
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <set>
+#include <string_view>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+
+/* Zero-allocation open-addressed hash table (uint64_t -> int) for O(E) edge aggregation. */
+struct FlatU64Map {
+    static constexpr uint64_t EMPTY = ~0ull;
+    std::vector<uint64_t> keys;
+    std::vector<int> vals;
+    size_t mask = 0;
+
+    void init(size_t expected) {
+        size_t cap = 64;
+        while (cap < expected * 2) cap <<= 1;
+        keys.assign(cap, EMPTY);
+        vals.assign(cap, -1);
+        mask = cap - 1;
+    }
+
+    static inline size_t mix(uint64_t k) {
+        k ^= k >> 33;
+        k *= 0xff51afd7ed558ccdull;
+        k ^= k >> 33;
+        return (size_t)k;
+    }
+
+    inline int find_or_insert(uint64_t k, int new_val, bool &inserted) {
+        size_t slot = mix(k) & mask;
+        while (true) {
+            uint64_t cur = keys[slot];
+            if (cur == EMPTY) {
+                keys[slot] = k;
+                vals[slot] = new_val;
+                inserted = true;
+                return new_val;
+            }
+            if (cur == k) {
+                inserted = false;
+                return vals[slot];
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+};
 
 static std::string basename_of(const char *path) {
     if (!path) return "";
@@ -49,6 +97,65 @@ const char *viewer_node_name(const ViewerState &st, int node_idx) {
     return n.is_struct ? st.idx.structs[n.row_idx].name : st.idx.funcs[n.row_idx].name;
 }
 
+const char *viewer_node_display_name(const ViewerState &st, int node_idx) {
+    if (node_idx < 0 || node_idx >= (int)st.nodes.size()) return "";
+    const GraphNode &n = st.nodes[node_idx];
+    if (n.is_struct) return st.idx.structs[n.row_idx].name;
+    const char *full = st.idx.funcs[n.row_idx].name;
+    if (!full || !full[0]) return "";
+    /* In Codepath view there are no enclosing class/file containers, so keep class qualifier */
+    if (st.view_mode == ViewMode::Codepath) return full;
+
+    /* Determine the enclosing struct/class name (if grouped under a specific struct/class) */
+    const char *owner = nullptr;
+    if ((st.view_mode == ViewMode::Classes || st.view_mode == ViewMode::StructPrimacy) &&
+        n.group_id < st.idx.struct_count) {
+        owner = st.idx.structs[n.group_id].name;
+    } else if (n.param_struct_idx < st.idx.struct_count) {
+        owner = st.idx.structs[n.param_struct_idx].name;
+    }
+
+    /* Strip OOP class prefix (Owner.Method or Owner::Method) ONLY when the qualifier
+       actually matches the enclosing owner class! Never strip Foo.Tick inside Bar
+       (e.g. RetreatAction.Tick vs ForageAction.Tick grouped under CrawlerBrain). */
+    const char *last_dot = strrchr(full, '.');
+    const char *last_col = strrchr(full, ':');
+    const char *sep = nullptr;
+    size_t qlen = 0;
+    if (last_dot && last_dot > full && last_dot[1]) {
+        sep = last_dot + 1;
+        qlen = (size_t)(last_dot - full);
+    }
+    if (last_col && last_col > full + 1 && last_col[-1] == ':' && last_col[1]) {
+        if (!sep || last_col + 1 > sep) {
+            sep = last_col + 1;
+            qlen = (size_t)(last_col - 1 - full);
+        }
+    }
+    if (sep && owner && owner[0]) {
+        size_t olen = strlen(owner);
+        /* Match exact owner ("Unit_Core" == "Unit_Core") or trailing nested suffix ("Outer.Inner" ends with "Inner") */
+        if ((qlen == olen && strncmp(full, owner, olen) == 0) ||
+            (qlen > olen && (full[qlen - olen - 1] == '.' || full[qlen - olen - 1] == ':') &&
+             strncmp(full + qlen - olen, owner, olen) == 0)) {
+            return sep;
+        }
+    }
+
+    /* In Classes / StructPrimacy views, also strip C-style OOP prefix (e.g. packet_validate -> validate) */
+    if ((st.view_mode == ViewMode::Classes || st.view_mode == ViewMode::StructPrimacy) && owner && owner[0]) {
+        size_t slen = strlen(owner);
+        if (slen >= 2 && strlen(full) > slen + 1 && full[slen] == '_') {
+            bool match = true;
+            for (size_t k = 0; k < slen; k++) {
+                if (tolower((unsigned char)full[k]) != tolower((unsigned char)owner[k])) { match = false; break; }
+            }
+            if (match) return full + slen + 1;
+        }
+    }
+    return full;
+}
+
 const char *viewer_node_file_base(const ViewerState &st, int node_idx) {
     if (node_idx < 0 || node_idx >= (int)st.nodes.size()) return "";
     const GraphNode &n = st.nodes[node_idx];
@@ -75,6 +182,7 @@ LangKind viewer_file_lang(const char *path) {
     if (has_ext_ci(path, ".asm") || has_ext_ci(path, ".inc") ||
         has_ext_ci(path, ".s")   || has_ext_ci(path, ".uasm")) return LangKind::Asm;
     if (has_ext_ci(path, ".py")) return LangKind::Python;
+    if (has_ext_ci(path, ".cs")) return LangKind::CSharp;
     if (has_ext_ci(path, ".cpp") || has_ext_ci(path, ".cc") ||
         has_ext_ci(path, ".cxx") || has_ext_ci(path, ".hpp") || has_ext_ci(path, ".hh")) return LangKind::Cpp;
     if (has_ext_ci(path, ".c") || has_ext_ci(path, ".h")) return LangKind::C;
@@ -87,6 +195,7 @@ const char *viewer_lang_name(LangKind lk) {
         case LangKind::Cpp:    return "C++";
         case LangKind::Asm:    return "ASM";
         case LangKind::Python: return "PY";
+        case LangKind::CSharp: return "C#";
         default:               return "";
     }
 }
@@ -111,12 +220,112 @@ LangKind viewer_container_lang(const ViewerState &st, const ContainerBox &c) {
     return LangKind::Unknown;
 }
 
+static std::string clean_xml_doc_text(const std::string &in, std::vector<std::string> &out_refs) {
+    std::string out;
+    out.reserve(in.size());
+    size_t i = 0, n = in.size();
+    auto add_ref = [&](const std::string &raw_ref) {
+        std::string r = raw_ref;
+        if (r.size() > 2 && r[1] == ':' && (r[0] == 'T' || r[0] == 'M' || r[0] == 'P' || r[0] == 'F'))
+            r = r.substr(2);
+        size_t cut = r.find_first_of("(<{");
+        if (cut != std::string::npos) r = r.substr(0, cut);
+        if (r.empty()) return;
+        for (const auto &ex : out_refs) if (ex == r) return;
+        if (out_refs.size() < 12) out_refs.push_back(r);
+    };
+    while (i < n) {
+        if (in[i] == '<') {
+            size_t close = in.find('>', i + 1);
+            if (close != std::string::npos && close - i < 160) {
+                std::string tag = in.substr(i + 1, close - i - 1);
+                auto extract_attr = [&](const char *attr) -> std::string {
+                    std::string pat = std::string(attr) + "=\"";
+                    size_t p = tag.find(pat);
+                    if (p == std::string::npos) {
+                        pat = std::string(attr) + "='";
+                        p = tag.find(pat);
+                    }
+                    if (p == std::string::npos) return "";
+                    char q = pat.back();
+                    size_t s = p + pat.size();
+                    size_t e = tag.find(q, s);
+                    return (e != std::string::npos) ? tag.substr(s, e - s) : "";
+                };
+                if (tag.rfind("see", 0) == 0) {
+                    std::string ref = extract_attr("cref");
+                    if (!ref.empty()) {
+                        add_ref(ref);
+                        out += ref;
+                    }
+                } else if (tag.rfind("paramref", 0) == 0 || tag.rfind("typeparamref", 0) == 0) {
+                    std::string nm = extract_attr("name");
+                    if (!nm.empty()) out += nm;
+                } else if (tag.rfind("param ", 0) == 0) {
+                    std::string nm = extract_attr("name");
+                    if (!nm.empty()) {
+                        if (!out.empty() && out.back() != '\n') out += '\n';
+                        out += nm + ": ";
+                    }
+                } else if (tag == "para" || tag == "/para" || tag == "br" || tag == "br/") {
+                    if (!out.empty() && out.back() != '\n') out += '\n';
+                }
+                i = close + 1;
+                continue;
+            }
+        }
+        if (in[i] == '&') {
+            if (in.compare(i, 4, "&lt;") == 0) { out += '<'; i += 4; continue; }
+            if (in.compare(i, 4, "&gt;") == 0) { out += '>'; i += 4; continue; }
+            if (in.compare(i, 5, "&amp;") == 0) { out += '&'; i += 5; continue; }
+            if (in.compare(i, 6, "&quot;") == 0) { out += '"'; i += 6; continue; }
+            if (in.compare(i, 6, "&apos;") == 0) { out += '\''; i += 6; continue; }
+        }
+        out += in[i++];
+    }
+    size_t a = out.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return "";
+    size_t b = out.find_last_not_of(" \t\r\n");
+    out = out.substr(a, b - a + 1);
+    if (out.size() > 420) out = out.substr(0, 417) + "...";
+    return out;
+}
+
+int viewer_find_symbol_node(const ViewerState &st, const char *sym) {
+    if (!sym || !sym[0]) return -1;
+    size_t slen = strlen(sym);
+    int best = -1;
+    int best_score = 0;
+    for (size_t i = 0; i < st.nodes.size(); i++) {
+        const char *nm = viewer_node_name(st, (int)i);
+        if (!nm || !nm[0]) continue;
+        if (strcmp(nm, sym) == 0) return (int)i;
+        size_t nlen = strlen(nm);
+        if (nlen > slen + 1 && (nm[nlen - slen - 1] == '.' || nm[nlen - slen - 1] == ':') &&
+            strcmp(nm + nlen - slen, sym) == 0) {
+            int sc = st.nodes[i].is_struct ? 3 : 2;
+            if (sc > best_score) { best_score = sc; best = (int)i; }
+        }
+    }
+    if (best < 0) {
+        const char *dot = strchr(sym, '.');
+        if (dot && dot > sym) {
+            std::string cls(sym, (size_t)(dot - sym));
+            for (size_t i = 0; i < st.nodes.size(); i++) {
+                if (st.nodes[i].is_struct && cls == viewer_node_name(st, (int)i)) return (int)i;
+            }
+        }
+    }
+    return best;
+}
+
 const std::string &viewer_node_doc_comment(ViewerState &st, int node_idx) {
     static const std::string k_empty;
     if (node_idx < 0 || node_idx >= (int)st.nodes.size()) return k_empty;
     GraphNode &n = st.nodes[node_idx];
     if (n.doc_loaded) return n.doc_comment;
     n.doc_loaded = true;
+    n.doc_refs.clear();
 
     uint32_t fidx = n.is_struct ? st.idx.structs[n.row_idx].file_idx : st.idx.funcs[n.row_idx].file_idx;
     uint32_t decl_ln = n.is_struct ? st.idx.structs[n.row_idx].line : st.idx.funcs[n.row_idx].line;
@@ -125,7 +334,7 @@ const std::string &viewer_node_doc_comment(ViewerState &st, int node_idx) {
     FILE *f = fopen(st.idx.files[fidx].path, "r");
     if (!f) return n.doc_comment;
 
-    uint32_t win_start = (decl_ln > 25) ? (decl_ln - 25) : 1;
+    uint32_t win_start = (decl_ln > 32) ? (decl_ln - 32) : 1;
     std::vector<std::string> lines;
     char lbuf[1024];
     uint32_t ln = 0;
@@ -148,8 +357,15 @@ const std::string &viewer_node_doc_comment(ViewerState &st, int node_idx) {
         return s.substr(a, b - a + 1);
     };
 
-    /* Walk upward from line immediately above decl_ln over contiguous // or block comment */
+    /* Walk upward from line immediately above decl_ln, skipping C#/Unity [Attributes] */
     int i = (int)lines.size() - 1;
+    while (i >= 0) {
+        std::string t = trim(lines[i]);
+        if (!t.empty() && t[0] == '[') { i--; continue; }
+        break;
+    }
+    if (i < 0) return n.doc_comment;
+
     std::string last = trim(lines[i]);
     std::vector<std::string> raw;
     if (last.rfind("//", 0) == 0) {
@@ -199,11 +415,10 @@ const std::string &viewer_node_doc_comment(ViewerState &st, int node_idx) {
         bool all_sep = true;
         for (char c : l) if (c != '-' && c != '=' && c != '*' && c != '_') { all_sep = false; break; }
         if (all_sep) continue;
-        if (!out.empty()) out += "\n";
+        if (!out.empty()) out += ' ';
         out += l;
-        if (out.size() > 360) { out = out.substr(0, 357) + "..."; break; }
     }
-    n.doc_comment = out;
+    n.doc_comment = clean_xml_doc_text(out, n.doc_refs);
     return n.doc_comment;
 }
 
@@ -223,8 +438,84 @@ void viewer_format_bytes(uint32_t bytes, char *out, size_t cap) {
     else snprintf(out, cap, "%u B", bytes);
 }
 
-void viewer_select_node(ViewerState &st, int node_idx, bool pan_to) {
+static NavSnapshot capture_nav_snapshot(const ViewerState &st) {
+    NavSnapshot sn;
+    sn.view_mode = st.view_mode;
+    sn.pan_x = st.cam.pan_x;
+    sn.pan_y = st.cam.pan_y;
+    sn.zoom  = st.cam.zoom;
+    sn.selected_sid = st.selected_sid;
+    sn.codepath_root_fn = st.codepath_root_fn;
+    return sn;
+}
+
+static bool nav_snapshots_similar(const NavSnapshot &a, const NavSnapshot &b) {
+    return a.view_mode == b.view_mode &&
+           a.selected_sid == b.selected_sid &&
+           a.codepath_root_fn == b.codepath_root_fn &&
+           std::fabs(a.zoom - b.zoom) < 0.01f &&
+           std::fabs(a.pan_x - b.pan_x) < 12.0f &&
+           std::fabs(a.pan_y - b.pan_y) < 12.0f;
+}
+
+static void push_nav_snapshot(ViewerState &st, const NavSnapshot &sn) {
+    if (st.nav_pos >= 0 && st.nav_pos < (int)st.nav_history.size() &&
+        nav_snapshots_similar(st.nav_history[st.nav_pos], sn)) {
+        return;
+    }
+    if (st.nav_pos + 1 < (int)st.nav_history.size()) {
+        st.nav_history.resize((size_t)(st.nav_pos + 1));
+    }
+    st.nav_history.push_back(sn);
+    if (st.nav_history.size() > 64) {
+        st.nav_history.erase(st.nav_history.begin());
+    }
+    st.nav_pos = (int)st.nav_history.size() - 1;
+}
+
+void viewer_nav_record_before_move(ViewerState &st) {
+    push_nav_snapshot(st, capture_nav_snapshot(st));
+}
+
+void viewer_nav_record_after_move(ViewerState &st) {
+    push_nav_snapshot(st, capture_nav_snapshot(st));
+}
+
+static void apply_nav_snapshot(ViewerState &st, const NavSnapshot &sn) {
+    bool need_layout = (st.view_mode != sn.view_mode) ||
+                       (sn.view_mode == ViewMode::Codepath && st.codepath_root_fn != sn.codepath_root_fn);
+    st.view_mode = sn.view_mode;
+    st.codepath_root_fn = sn.codepath_root_fn;
+    st.selected_sid = sn.selected_sid;
+    if (need_layout) {
+        viewer_build_layout(st);
+    } else {
+        st.selected_node = -1;
+        st.focused_node = -1;
+        st.selected_edge = -1;
+        if (!sn.selected_sid.empty()) {
+            for (size_t i = 0; i < st.nodes.size(); i++) {
+                const GraphNode &n = st.nodes[i];
+                const char *nsid = n.is_struct ? st.idx.structs[n.row_idx].sid : st.idx.funcs[n.row_idx].sid;
+                if (sn.selected_sid == nsid) {
+                    st.selected_node = (int)i;
+                    st.focused_node = (int)i;
+                    break;
+                }
+            }
+        }
+    }
+    st.cam.pan_x = sn.pan_x;
+    st.cam.pan_y = sn.pan_y;
+    st.cam.zoom = st.cam.target_zoom = sn.zoom;
+    st.cam.easing = false;
+}
+
+void viewer_select_node(ViewerState &st, int node_idx, bool pan_to, bool record_history) {
     if (node_idx < 0 || node_idx >= (int)st.nodes.size()) return;
+    if (record_history && pan_to) {
+        viewer_nav_record_before_move(st);
+    }
     st.selected_node = node_idx;
     st.focused_node = node_idx;
     st.selected_edge = -1;
@@ -251,7 +542,30 @@ void viewer_select_node(ViewerState &st, int node_idx, bool pan_to) {
         }
         st.cam.pan_x = st.last_canvas_w * 0.5f - n.x * st.cam.zoom;
         st.cam.pan_y = st.last_canvas_h * 0.5f - n.y * st.cam.zoom;
+        if (record_history) {
+            viewer_nav_record_after_move(st);
+        }
     }
+}
+
+bool viewer_nav_back(ViewerState &st) {
+    if (st.nav_history.empty() || st.nav_pos <= 0) return false;
+    /* If the user panned/zoomed manually after the last recorded stop, save current view so Forward returns here! */
+    NavSnapshot cur = capture_nav_snapshot(st);
+    if (st.nav_pos == (int)st.nav_history.size() - 1 && !nav_snapshots_similar(st.nav_history[st.nav_pos], cur)) {
+        push_nav_snapshot(st, cur);
+    }
+    if (st.nav_pos <= 0) return false;
+    st.nav_pos--;
+    apply_nav_snapshot(st, st.nav_history[st.nav_pos]);
+    return true;
+}
+
+bool viewer_nav_forward(ViewerState &st) {
+    if (st.nav_pos + 1 >= (int)st.nav_history.size()) return false;
+    st.nav_pos++;
+    apply_nav_snapshot(st, st.nav_history[st.nav_pos]);
+    return true;
 }
 
 static int edge_kind_priority(uint32_t kind) {
@@ -307,22 +621,21 @@ static std::vector<std::string> scan_file_includes(const char *path) {
     return out;
 }
 
-/* Check if a function signature mentions a struct name in its parameter list. */
-static uint32_t find_param_struct(const CodebaseIndex &idx, const FuncRow &fr) {
+/* O(len(sig)) hash lookup of struct names mentioned in a function's parameter list.
+   Replaces O(N_funcs * N_structs) strstr scan (1,325ms -> ~4ms on 24,745 funcs x 2,645 structs). */
+static uint32_t find_param_struct_fast(const std::unordered_map<std::string_view, uint32_t> &struct_name_map,
+                                       const FuncRow &fr) {
     const char *lp = strchr(fr.signature, '(');
     if (!lp) return INDEX_INVALID_IDX;
-    /* Prefer structs explicitly named in the parameter list */
-    for (uint32_t si = 0; si < idx.struct_count; si++) {
-        const char *sn = idx.structs[si].name;
-        if (!sn[0] || strncmp(sn, "anon_", 5) == 0) continue;
-        const char *hit = strstr(lp, sn);
-        if (hit) {
-            /* Word boundary check */
-            char before = (hit > lp) ? hit[-1] : ' ';
-            char after = hit[strlen(sn)];
-            bool ok_b = !(isalnum((unsigned char)before) || before == '_');
-            bool ok_a = !(isalnum((unsigned char)after) || after == '_');
-            if (ok_b && ok_a) return si;
+    const char *p = lp + 1;
+    while (*p) {
+        if (isalpha((unsigned char)*p) || *p == '_') {
+            const char *s = p;
+            while (isalnum((unsigned char)*p) || *p == '_') p++;
+            auto it = struct_name_map.find(std::string_view(s, (size_t)(p - s)));
+            if (it != struct_name_map.end()) return it->second;
+        } else {
+            p++;
         }
     }
     return INDEX_INVALID_IDX;
@@ -379,7 +692,130 @@ static void compute_struct_dims(const CodebaseIndex &idx, uint32_t si, uint32_t 
     out_h = std::max(by_bytes, by_fields);
 }
 
+struct LayoutSnapshot {
+    bool valid = false;
+    std::string index_path;
+    uint64_t gen_ts = 0;
+    uint32_t cp_root = INDEX_INVALID_IDX;
+    int cp_depth = 0;
+
+    std::vector<GraphNode> nodes;
+    std::vector<int> struct_to_node;
+    std::vector<int> func_to_node;
+    std::vector<AggEdge> agg_edges;
+    std::vector<std::vector<int>> node_adj_edges;
+    std::vector<ContainerBox> containers;
+    std::vector<int> orphan_nodes;
+    std::vector<FileAggEdge> file_agg_edges;
+    std::vector<ClusterHull> cluster_hulls;
+    std::vector<ClusterAggEdge> cluster_edges;
+    std::vector<TierBand> tier_bands;
+    int max_fn_loc = 1;
+    int cached_unused_count = 0;
+    std::vector<int> cached_entry_points;
+    std::vector<int> cached_top_structs;
+    std::vector<uint8_t> file_changed;
+    std::vector<uint8_t> node_changed;
+    std::vector<uint8_t> node_blast_radius;
+    int changed_file_count = 0;
+    int changed_node_count = 0;
+    std::string git_diff_summary;
+};
+
+static LayoutSnapshot s_layout_cache[5]; /* indexed by (int)ViewMode (1..4) */
+static std::mutex     s_layout_cache_mu;
+static std::thread    s_prewarm_thread;
+static std::atomic<bool> s_prewarm_cancel{false};
+
+void viewer_stop_prewarm() {
+    s_prewarm_cancel.store(true);
+    if (s_prewarm_thread.joinable()) s_prewarm_thread.join();
+    s_prewarm_cancel.store(false);
+}
+
+static void save_layout_snapshot(const ViewerState &st, LayoutSnapshot &sn) {
+    sn.valid = true;
+    sn.index_path = st.index_path;
+    sn.gen_ts = st.idx.generated_at;
+    sn.cp_root = st.codepath_root_fn;
+    sn.cp_depth = st.codepath_max_depth;
+    sn.nodes = st.nodes;
+    sn.struct_to_node = st.struct_to_node;
+    sn.func_to_node = st.func_to_node;
+    sn.agg_edges = st.agg_edges;
+    sn.node_adj_edges = st.node_adj_edges;
+    sn.containers = st.containers;
+    sn.orphan_nodes = st.orphan_nodes;
+    sn.file_agg_edges = st.file_agg_edges;
+    sn.cluster_hulls = st.cluster_hulls;
+    sn.cluster_edges = st.cluster_edges;
+    sn.tier_bands = st.tier_bands;
+    sn.max_fn_loc = st.max_fn_loc;
+    sn.cached_unused_count = st.cached_unused_count;
+    sn.cached_entry_points = st.cached_entry_points;
+    sn.cached_top_structs = st.cached_top_structs;
+    sn.file_changed = st.file_changed;
+    sn.node_changed = st.node_changed;
+    sn.node_blast_radius = st.node_blast_radius;
+    sn.changed_file_count = st.changed_file_count;
+    sn.changed_node_count = st.changed_node_count;
+    sn.git_diff_summary = st.git_diff_summary;
+}
+
+static bool restore_layout_snapshot(ViewerState &st, const LayoutSnapshot &sn) {
+    if (!sn.valid || sn.index_path != st.index_path || sn.gen_ts != st.idx.generated_at) return false;
+    if (st.view_mode == ViewMode::Codepath &&
+        (sn.cp_root != st.codepath_root_fn || sn.cp_depth != st.codepath_max_depth))
+        return false;
+    st.nodes = sn.nodes;
+    st.struct_to_node = sn.struct_to_node;
+    st.func_to_node = sn.func_to_node;
+    st.agg_edges = sn.agg_edges;
+    st.node_adj_edges = sn.node_adj_edges;
+    st.containers = sn.containers;
+    st.orphan_nodes = sn.orphan_nodes;
+    st.file_agg_edges = sn.file_agg_edges;
+    st.cluster_hulls = sn.cluster_hulls;
+    st.cluster_edges = sn.cluster_edges;
+    st.tier_bands = sn.tier_bands;
+    st.max_fn_loc = sn.max_fn_loc;
+    st.cached_unused_count = sn.cached_unused_count;
+    st.cached_entry_points = sn.cached_entry_points;
+    st.cached_top_structs = sn.cached_top_structs;
+    st.file_changed = sn.file_changed;
+    st.node_changed = sn.node_changed;
+    st.node_blast_radius = sn.node_blast_radius;
+    st.changed_file_count = sn.changed_file_count;
+    st.changed_node_count = sn.changed_node_count;
+    st.git_diff_summary = sn.git_diff_summary;
+
+    /* Re-apply selection by SID across view switches */
+    st.selected_node = -1;
+    st.focused_node = -1;
+    st.selected_edge = -1;
+    st.breadcrumbs.clear();
+    if (!st.selected_sid.empty()) {
+        for (size_t i = 0; i < st.nodes.size(); i++) {
+            const GraphNode &n = st.nodes[i];
+            const char *sid = n.is_struct ? st.idx.structs[n.row_idx].sid : st.idx.funcs[n.row_idx].sid;
+            if (st.selected_sid == sid) {
+                viewer_select_node(st, (int)i, false);
+                break;
+            }
+        }
+    }
+    return true;
+}
+
 void viewer_build_layout(ViewerState &st) {
+    MC_PROF_SCOPE("layout_build_total");
+    int vm_slot = (int)st.view_mode;
+    if (vm_slot >= 1 && vm_slot <= 4) {
+        std::lock_guard<std::mutex> lk(s_layout_cache_mu);
+        if (restore_layout_snapshot(st, s_layout_cache[vm_slot])) {
+            return;
+        }
+    }
     const CodebaseIndex &idx = st.idx;
     st.nodes.clear();
     st.containers.clear();
@@ -389,12 +825,16 @@ void viewer_build_layout(ViewerState &st) {
     st.tier_bands.clear();
     st.agg_edges.clear();
     st.node_adj_edges.clear();
+    st.orphan_nodes.clear();
+    st.cached_unused_count = 0;
+    st.cached_entry_points.clear();
+    st.cached_top_structs.clear();
     st.struct_to_node.assign(idx.struct_count, -1);
     st.func_to_node.assign(idx.function_count, -1);
-    for (int l = 0; l < 5; l++) st.lang_counts[l] = 0;
+    for (int l = 0; l < 6; l++) st.lang_counts[l] = 0;
     for (uint32_t fi = 0; fi < idx.file_count; fi++) {
         LangKind lk = viewer_file_lang(idx.files[fi].path);
-        st.lang_counts[(int)lk]++;
+        if ((int)lk >= 0 && (int)lk < 6) st.lang_counts[(int)lk]++;
     }
 
     /* Cache #include lists once per index load */
@@ -414,32 +854,41 @@ void viewer_build_layout(ViewerState &st) {
 
     st.max_fn_loc = 1;
     uint32_t max_struct_bytes = 1;
-    for (uint32_t si = 0; si < idx.struct_count; si++) {
-        max_struct_bytes = std::max(max_struct_bytes, idx.structs[si].size_bytes);
-    }
-    for (uint32_t fi = 0; fi < idx.function_count; fi++) {
-        const FuncRow &fr = idx.funcs[fi];
-        int loc = (fr.end_line >= fr.line && fr.line > 0) ? (int)(fr.end_line - fr.line + 1) : 1;
-        fn_loc[fi] = loc;
-        st.max_fn_loc = std::max(st.max_fn_loc, loc);
-        fn_struct[fi] = find_param_struct(idx, fr);
-    }
-
-    for (uint32_t e = 0; e < idx.edge_count; e++) {
-        const EdgeRow &ed = idx.edges[e];
-        if (ed.kind == EDGE_CALL && ed.to_fn < idx.function_count) {
-            fn_calls[ed.to_fn]++;
-        }
-        if ((ed.kind == EDGE_INDIRECT || ed.kind == EDGE_CALLBACK) && ed.to_fn < idx.function_count) {
-            fn_indirect[ed.to_fn] = true;
-        }
-        if (ed.from_fn < idx.function_count && ed.struct_idx < idx.struct_count) {
-            if (fn_struct[ed.from_fn] == INDEX_INVALID_IDX) {
-                fn_struct[ed.from_fn] = ed.struct_idx;
+    {
+        MC_PROF_SCOPE("layout_precompute");
+        std::unordered_map<std::string_view, uint32_t> struct_name_map;
+        struct_name_map.reserve(idx.struct_count * 2 + 16);
+        for (uint32_t si = 0; si < idx.struct_count; si++) {
+            max_struct_bytes = std::max(max_struct_bytes, idx.structs[si].size_bytes);
+            const char *sn = idx.structs[si].name;
+            if (sn[0] && strncmp(sn, "anon_", 5) != 0) {
+                struct_name_map.emplace(std::string_view(sn), si);
             }
-            if (ed.struct_idx == fn_struct[ed.from_fn] &&
-                (ed.kind == EDGE_MUTATE || ed.kind == EDGE_INIT || ed.kind == EDGE_DESTROY)) {
-                fn_mutates_struct[ed.from_fn] = true;
+        }
+        for (uint32_t fi = 0; fi < idx.function_count; fi++) {
+            const FuncRow &fr = idx.funcs[fi];
+            int loc = (fr.end_line >= fr.line && fr.line > 0) ? (int)(fr.end_line - fr.line + 1) : 1;
+            fn_loc[fi] = loc;
+            st.max_fn_loc = std::max(st.max_fn_loc, loc);
+            fn_struct[fi] = find_param_struct_fast(struct_name_map, fr);
+        }
+
+        for (uint32_t e = 0; e < idx.edge_count; e++) {
+            const EdgeRow &ed = idx.edges[e];
+            if (ed.kind == EDGE_CALL && ed.to_fn < idx.function_count) {
+                fn_calls[ed.to_fn]++;
+            }
+            if ((ed.kind == EDGE_INDIRECT || ed.kind == EDGE_CALLBACK) && ed.to_fn < idx.function_count) {
+                fn_indirect[ed.to_fn] = true;
+            }
+            if (ed.from_fn < idx.function_count && ed.struct_idx < idx.struct_count) {
+                if (fn_struct[ed.from_fn] == INDEX_INVALID_IDX) {
+                    fn_struct[ed.from_fn] = ed.struct_idx;
+                }
+                if (ed.struct_idx == fn_struct[ed.from_fn] &&
+                    (ed.kind == EDGE_MUTATE || ed.kind == EDGE_INIT || ed.kind == EDGE_DESTROY)) {
+                    fn_mutates_struct[ed.from_fn] = true;
+                }
             }
         }
     }
@@ -533,6 +982,7 @@ void viewer_build_layout(ViewerState &st) {
     /* VIEW MODE A: LAYERED ARCHITECTURE + COUPLING CLUSTERS (File / TU)  */
     /* ================================================================== */
     if (st.view_mode == ViewMode::FileTU) {
+        MC_PROF_SCOPE("layout_mode_filetu");
         struct FileCard {
             uint32_t fid = 0;
             uint32_t cluster_id = 0;
@@ -863,6 +1313,25 @@ void viewer_build_layout(ViewerState &st) {
             }
             if (!changed) break;
         }
+        /* If cyclic OOP coupling pushed >70% of subsystems into one layer, stratify cleanly by net flow ratio */
+        int active_sub_cnt = 0;
+        int l_counts[MAX_LAYERS] = {0};
+        for (const auto &ss : subs) if (!ss.isolated) { active_sub_cnt++; l_counts[ss.layer]++; }
+        int max_l_cnt = 0;
+        for (int l = 0; l < MAX_LAYERS; l++) max_l_cnt = std::max(max_l_cnt, l_counts[l]);
+        if (active_sub_cnt >= 6 && max_l_cnt * 10 > active_sub_cnt * 7) {
+            std::vector<int> act;
+            for (size_t s = 0; s < subs.size(); s++) if (!subs[s].isolated) act.push_back((int)s);
+            std::sort(act.begin(), act.end(), [&](int a, int b) {
+                double fa = (double)(sub_out[a] - sub_in[a]) / (double)std::max(1, sub_out[a] + sub_in[a]);
+                double fb = (double)(sub_out[b] - sub_in[b]) / (double)std::max(1, sub_out[b] + sub_in[b]);
+                if (std::fabs(fa - fb) > 1e-4) return fa > fb;
+                return subs[a].total_loc > subs[b].total_loc;
+            });
+            for (size_t k = 0; k < act.size(); k++) {
+                subs[act[k]].layer = (int)((k * MAX_LAYERS) / act.size());
+            }
+        }
         std::set<int> used_layers;
         for (const auto &ss : subs) if (!ss.isolated) used_layers.insert(ss.layer);
         std::map<int, int> layer_remap;
@@ -871,9 +1340,9 @@ void viewer_build_layout(ViewerState &st) {
         for (auto &ss : subs) if (!ss.isolated) ss.layer = layer_remap[ss.layer];
 
         /* 3. Compact 2D Skyline Pack files INSIDE each Subsystem Box */
-        const float SUB_PAD = 34.0f;
-        const float SUB_HDR_H = 185.0f;
-        const float FILE_GAP = 28.0f;
+        const float SUB_PAD = 52.0f;
+        const float SUB_HDR_H = 195.0f;
+        const float FILE_GAP = 64.0f;
         for (auto &ss : subs) {
             std::sort(ss.members.begin(), ss.members.end(), [&](int a, int b) {
                 if (cards[a].has_entry != cards[b].has_entry) return cards[a].has_entry > cards[b].has_entry;
@@ -953,21 +1422,21 @@ void viewer_build_layout(ViewerState &st) {
             });
             for (size_t k = 0; k < cols[l].size(); k++) sub_order_y[cols[l][k]] = (float)k;
         }
+        /* O(E) precomputed barycenter ordering (never scan sedge_map inside std::sort!) */
         for (int pass = 0; pass < 2; pass++) {
             for (int l = 1; l < num_layers; l++) {
+                std::vector<double> bsum(subs.size(), 0.0), bw(subs.size(), 0.0);
+                for (const auto &kv : sedge_map) {
+                    int sa = kv.first.first, sb = kv.first.second;
+                    if (subs[sb].layer == l && subs[sa].layer < l) {
+                        bsum[sb] += sub_order_y[sa] * kv.second.weight;
+                        bw[sb]   += kv.second.weight;
+                    }
+                }
+                std::vector<double> bary(subs.size(), 1e9);
+                for (int s : cols[l]) if (bw[s] > 0.0) bary[s] = bsum[s] / bw[s];
                 std::sort(cols[l].begin(), cols[l].end(), [&](int a, int b) {
-                    auto bary = [&](int s) -> double {
-                        double sum = 0.0, w = 0.0;
-                        for (const auto &kv : sedge_map) {
-                            if (kv.first.second == s && subs[kv.first.first].layer < l) {
-                                sum += sub_order_y[kv.first.first] * kv.second.weight;
-                                w += kv.second.weight;
-                            }
-                        }
-                        return w > 0.0 ? (sum / w) : 1e9;
-                    };
-                    double ba = bary(a), bb = bary(b);
-                    if (std::fabs(ba - bb) > 1e-3) return ba < bb;
+                    if (std::fabs(bary[a] - bary[b]) > 1e-3) return bary[a] < bary[b];
                     return subs[a].total_loc > subs[b].total_loc;
                 });
                 for (size_t k = 0; k < cols[l].size(); k++) sub_order_y[cols[l][k]] = (float)k;
@@ -975,8 +1444,15 @@ void viewer_build_layout(ViewerState &st) {
         }
 
         /* 5. Position Subsystem Columns Left-to-Right with Routing Channels */
-        const float COL_GAP_X = 360.0f;
-        const float ROW_GAP_Y = 175.0f;
+        const float COL_GAP_X = 520.0f;
+        /* Scale vertical gap between subsystems so perched folder-tabs NEVER collide at fit zoom */
+        float est_h = 0.0f;
+        for (int l = 0; l < num_layers; l++) {
+            float ch = 0.0f;
+            for (int s : cols[l]) ch += subs[s].h;
+            est_h = std::max(est_h, ch);
+        }
+        const float ROW_GAP_Y = std::max(280.0f, std::min(750.0f, est_h * 0.024f));
         std::vector<float> col_w(num_layers, 0.0f), col_h(num_layers, 0.0f);
         float max_col_h = 0.0f;
         for (int l = 0; l < num_layers; l++) {
@@ -1016,7 +1492,8 @@ void viewer_build_layout(ViewerState &st) {
         }
 
         if (!iso_subs.empty()) {
-            float iso_y = flow_y1 + 140.0f;
+            float iso_gap = std::max(240.0f, max_col_h * 0.026f);
+            float iso_y = flow_y1 + iso_gap;
             float iso_x = 80.0f;
             float max_iso_w = std::max(2800.0f, cur_x - COL_GAP_X - 80.0f);
             float row_h = 0.0f, iso_y1 = iso_y;
@@ -1028,7 +1505,7 @@ void viewer_build_layout(ViewerState &st) {
                 }
                 subs[s].x0 = iso_x;
                 subs[s].y0 = iso_y;
-                iso_x += subs[s].w + 64.0f;
+                iso_x += subs[s].w + 96.0f;
                 row_h = std::max(row_h, subs[s].h);
                 iso_y1 = std::max(iso_y1, iso_y + subs[s].h);
             }
@@ -1037,7 +1514,7 @@ void viewer_build_layout(ViewerState &st) {
             tb.label = "STANDALONE / UNCOUPLED";
             tb.x0 = 56.0f;
             tb.x1 = std::max(cur_x - COL_GAP_X + 24.0f, iso_x);
-            tb.y0 = flow_y1 + 92.0f;
+            tb.y0 = flow_y1 + iso_gap * 0.55f;
             tb.y1 = iso_y1 + 24.0f;
             tb.is_column = false;
             st.tier_bands.push_back(tb);
@@ -1131,6 +1608,8 @@ void viewer_build_layout(ViewerState &st) {
             ce.is_backedge = (subs[kv.first.first].layer > subs[kv.first.second].layer);
             st.cluster_edges.push_back(ce);
         }
+        std::sort(st.cluster_edges.begin(), st.cluster_edges.end(),
+                  [](const ClusterAggEdge &a, const ClusterAggEdge &b) { return a.total_weight > b.total_weight; });
         for (const auto &kv : fedge_map) {
             int ca = card_to_container[kv.first.first];
             int cb = card_to_container[kv.first.second];
@@ -1162,6 +1641,7 @@ void viewer_build_layout(ViewerState &st) {
     /* VIEW MODE C: CODEPATH / EXECUTION FLOW DAG (Call-Site Line Order)  */
     /* ================================================================== */
     else if (st.view_mode == ViewMode::Codepath) {
+        MC_PROF_SCOPE("layout_mode_codepath");
         /* Choose default root: first main(), else highest out-degree function */
         if (st.codepath_root_fn >= idx.function_count) {
             uint32_t best = INDEX_INVALID_IDX;
@@ -1316,9 +1796,379 @@ void viewer_build_layout(ViewerState &st) {
         }
     }
     /* ================================================================== */
+    /* VIEW MODE D: CLASSES / OOP VIEW (C#, C++, Python, & C-style OOP)   */
+    /* Groups each class/struct with its owned methods (Class.Method,     */
+    /* Class::Method, or C first-arg self / prefix_ functions) as UML     */
+    /* class cards stratified L->R by inter-class dependency flow.        */
+    /* ================================================================== */
+    else if (st.view_mode == ViewMode::Classes) {
+        MC_PROF_SCOPE("layout_mode_classes");
+        std::unordered_map<std::string_view, uint32_t> cls_name_map;
+        std::unordered_map<std::string, uint32_t> cls_lower_map;
+        cls_name_map.reserve(idx.struct_count * 2 + 16);
+        cls_lower_map.reserve(idx.struct_count * 2 + 16);
+        for (uint32_t si = 0; si < idx.struct_count; si++) {
+            const char *sn = idx.structs[si].name;
+            if (!sn[0] || strncmp(sn, "anon_", 5) == 0) continue;
+            cls_name_map.emplace(std::string_view(sn), si);
+            std::string lo(sn);
+            for (char &c : lo) c = (char)tolower((unsigned char)c);
+            cls_lower_map.emplace(std::move(lo), si);
+        }
+
+        /* Resolve owning class for every function:
+           1. Explicit OOP qualifier (ClassName.Method or ClassName::Method)
+           2. C-style OOP: first parameter mentions a struct type (self ptr)
+           3. C-style OOP: function name starts with lower(struct_name) + "_" and touches that struct */
+        std::vector<uint32_t> fn_owner(idx.function_count, INDEX_INVALID_IDX);
+        std::vector<std::vector<uint32_t>> cls_methods(idx.struct_count);
+        std::vector<uint32_t> free_funcs;
+
+        for (uint32_t fi = 0; fi < idx.function_count; fi++) {
+            const FuncRow &fr = idx.funcs[fi];
+            const char *fn = fr.name;
+            uint32_t owner = INDEX_INVALID_IDX;
+
+            /* 1. Explicit OOP qualifier (C# / Python '.' or C++ '::') */
+            const char *dot = strrchr(fn, '.');
+            const char *col = strrchr(fn, ':');
+            if (dot && dot > fn) {
+                auto it = cls_name_map.find(std::string_view(fn, (size_t)(dot - fn)));
+                if (it != cls_name_map.end()) owner = it->second;
+            }
+            if (owner == INDEX_INVALID_IDX && col && col > fn + 1 && col[-1] == ':') {
+                auto it = cls_name_map.find(std::string_view(fn, (size_t)(col - 1 - fn)));
+                if (it != cls_name_map.end()) owner = it->second;
+            }
+
+            /* 2. C-style OOP: first parameter takes Struct* / const Struct* self */
+            if (owner == INDEX_INVALID_IDX) {
+                const char *lp = strchr(fr.signature, '(');
+                if (lp) {
+                    const char *p = lp + 1;
+                    while (*p && *p != ',' && *p != ')') {
+                        if (isalpha((unsigned char)*p) || *p == '_') {
+                            const char *s = p;
+                            while (isalnum((unsigned char)*p) || *p == '_') p++;
+                            auto it = cls_name_map.find(std::string_view(s, (size_t)(p - s)));
+                            if (it != cls_name_map.end()) { owner = it->second; break; }
+                        } else p++;
+                    }
+                }
+            }
+
+            /* 3. C-style OOP: prefix_fn matching lower(struct_name) + "_" */
+            if (owner == INDEX_INVALID_IDX) {
+                const char *us = strchr(fn, '_');
+                if (us && us > fn + 1) {
+                    std::string pre(fn, (size_t)(us - fn));
+                    for (char &c : pre) c = (char)tolower((unsigned char)c);
+                    auto it = cls_lower_map.find(pre);
+                    if (it != cls_lower_map.end()) owner = it->second;
+                }
+            }
+
+            fn_owner[fi] = owner;
+            if (owner < idx.struct_count) {
+                cls_methods[owner].push_back(fi);
+            } else {
+                free_funcs.push_back(fi);
+            }
+        }
+
+        /* Build inter-class dependency graph (calls + struct reads/mutations between classes) */
+        struct CEdgeAcc { int calls = 0, reads = 0, muts = 0, weight = 0; };
+        std::map<std::pair<uint32_t, uint32_t>, CEdgeAcc> cflow_map;
+        std::vector<int> c_in(idx.struct_count, 0), c_out(idx.struct_count, 0);
+        for (uint32_t e = 0; e < idx.edge_count; e++) {
+            const EdgeRow &ed = idx.edges[e];
+            if (ed.from_fn >= idx.function_count) continue;
+            uint32_t ca = fn_owner[ed.from_fn];
+            if (ca >= idx.struct_count) continue;
+            uint32_t cb = INDEX_INVALID_IDX;
+            if (ed.struct_idx < idx.struct_count) cb = ed.struct_idx;
+            else if (ed.to_fn < idx.function_count) cb = fn_owner[ed.to_fn];
+            if (cb >= idx.struct_count || ca == cb) continue;
+            auto &acc = cflow_map[{ca, cb}];
+            if (ed.kind == EDGE_MUTATE || ed.kind == EDGE_INIT || ed.kind == EDGE_DESTROY) {
+                acc.muts++; acc.weight += 3;
+            } else if (ed.kind == EDGE_READ) {
+                acc.reads++; acc.weight += 2;
+            } else {
+                acc.calls++; acc.weight += 2;
+            }
+        }
+        for (const auto &kv : cflow_map) {
+            c_out[kv.first.first] += kv.second.weight;
+            c_in[kv.first.second] += kv.second.weight;
+        }
+
+        /* Pack each Class Card: top State/Fields block + bottom owned Methods grid */
+        struct ClassCard {
+            float sw = 0, sh = 0;
+            int scols = 1, srows = 0;
+            std::vector<GraphNode> m_nodes;
+            float mw = 0, mh = 0;
+            float box_w = 0, box_h = 0;
+            int layer = 0;
+            bool is_active = false;
+        };
+        std::vector<ClassCard> ccards(idx.struct_count);
+        const float CLS_HDR_H = 54.0f;
+        const float CLS_SEC_GAP = 20.0f;
+        std::vector<uint32_t> active_classes, data_classes;
+
+        for (uint32_t si = 0; si < idx.struct_count; si++) {
+            ClassCard &cc = ccards[si];
+            compute_struct_dims(idx, si, max_struct_bytes, cc.sw, cc.sh, cc.scols, cc.srows);
+            auto &mv = cls_methods[si];
+            if (!mv.empty()) {
+                int mc = std::max(1, std::min(5, (int)std::ceil(std::sqrt((double)mv.size() * 0.85))));
+                pack_fn_grid(mv, si, std::max(cc.sw, (float)mc * FN_W + (float)(mc - 1) * GAP_X),
+                             mc, cc.m_nodes, cc.mw, cc.mh);
+                for (auto &gn : cc.m_nodes) gn.param_struct_idx = si;
+                cc.box_w = PAD * 2 + std::max(cc.sw, cc.mw);
+                cc.box_h = PAD * 2 + CLS_HDR_H + cc.sh + CLS_SEC_GAP + cc.mh;
+                cc.is_active = true;
+                active_classes.push_back(si);
+            } else {
+                cc.box_w = cc.sw;
+                cc.box_h = cc.sh;
+                cc.is_active = false;
+                if (c_in[si] > 0 || c_out[si] > 0) active_classes.push_back(si);
+                else data_classes.push_back(si);
+            }
+        }
+
+        /* Stratify active classes into 4 L->R architectural columns by net dependency flow */
+        const int MAX_CL = 4;
+        if (!active_classes.empty()) {
+            std::sort(active_classes.begin(), active_classes.end(), [&](uint32_t a, uint32_t b) {
+                double fa = (double)(c_out[a] - c_in[a]) / (double)std::max(1, c_out[a] + c_in[a]);
+                double fb = (double)(c_out[b] - c_in[b]) / (double)std::max(1, c_out[b] + c_in[b]);
+                if (std::fabs(fa - fb) > 1e-4) return fa > fb;
+                if (cls_methods[a].size() != cls_methods[b].size()) return cls_methods[a].size() > cls_methods[b].size();
+                return idx.structs[a].size_bytes > idx.structs[b].size_bytes;
+            });
+            for (size_t k = 0; k < active_classes.size(); k++) {
+                ccards[active_classes[k]].layer = (int)((k * MAX_CL) / active_classes.size());
+            }
+        }
+
+        std::vector<std::vector<uint32_t>> ccols(MAX_CL);
+        for (uint32_t si : active_classes) ccols[ccards[si].layer].push_back(si);
+
+        /* O(E) precomputed barycenter ordering within each column */
+        std::vector<float> c_order_y(idx.struct_count, 0.0f);
+        for (int l = 0; l < MAX_CL; l++) {
+            std::sort(ccols[l].begin(), ccols[l].end(), [&](uint32_t a, uint32_t b) {
+                int da = (int)cls_methods[a].size() + c_in[a] + c_out[a];
+                int db = (int)cls_methods[b].size() + c_in[b] + c_out[b];
+                if (da != db) return da > db;
+                return idx.structs[a].size_bytes > idx.structs[b].size_bytes;
+            });
+            for (size_t k = 0; k < ccols[l].size(); k++) c_order_y[ccols[l][k]] = (float)k;
+        }
+        for (int l = 1; l < MAX_CL; l++) {
+            std::vector<double> bsum(idx.struct_count, 0.0), bw(idx.struct_count, 0.0);
+            for (const auto &kv : cflow_map) {
+                uint32_t ca = kv.first.first, cb = kv.first.second;
+                if (ccards[cb].layer == l && ccards[ca].layer < l) {
+                    bsum[cb] += c_order_y[ca] * kv.second.weight;
+                    bw[cb]   += kv.second.weight;
+                }
+            }
+            std::vector<double> bary(idx.struct_count, 1e9);
+            for (uint32_t s : ccols[l]) if (bw[s] > 0.0) bary[s] = bsum[s] / bw[s];
+            std::sort(ccols[l].begin(), ccols[l].end(), [&](uint32_t a, uint32_t b) {
+                if (std::fabs(bary[a] - bary[b]) > 1e-3) return bary[a] < bary[b];
+                return cls_methods[a].size() > cls_methods[b].size();
+            });
+            for (size_t k = 0; k < ccols[l].size(); k++) c_order_y[ccols[l][k]] = (float)k;
+        }
+
+        const float CCOL_GAP_X = 480.0f;
+        const float CROW_GAP_Y = 110.0f;
+        float cur_x = 80.0f, flow_y0 = 100.0f, flow_y1 = flow_y0;
+        static const char *cl_labels[4] = { "CONTROLLERS / ENTRY", "CORE CLASSES", "COMPONENTS", "DATA / MODELS" };
+        std::vector<int> cls_to_container(idx.struct_count, -1);
+
+        auto emit_class_card = [&](uint32_t si, float x0, float y0, int tier) {
+            const ClassCard &cc = ccards[si];
+            bool has_m = !cc.m_nodes.empty();
+            ContainerBox cbox;
+            cbox.id = si;
+            cbox.title = idx.structs[si].name;
+            cbox.subtitle = basename_of(idx.structs[si].file_idx < idx.file_count ? idx.files[idx.structs[si].file_idx].path : "");
+            cbox.is_struct_container = true;
+            cbox.is_class_container = true;
+            cbox.solo_struct = !has_m;
+            cbox.tier = tier;
+            cbox.struct_count = (int)idx.structs[si].field_count;
+            cbox.func_count = (int)cc.m_nodes.size();
+            cbox.total_loc = (int)idx.structs[si].size_bytes;
+            cbox.rel_loc = std::sqrt((float)idx.structs[si].size_bytes / (float)std::max(1u, max_struct_bytes));
+            cbox.x0 = x0; cbox.y0 = y0; cbox.x1 = x0 + cc.box_w; cbox.y1 = y0 + cc.box_h;
+            cls_to_container[si] = (int)st.containers.size();
+            st.containers.push_back(cbox);
+
+            GraphNode sn;
+            sn.is_struct = true;
+            sn.role = NodeRole::Struct;
+            sn.row_idx = si;
+            sn.group_id = si;
+            sn.w = cc.sw; sn.h = cc.sh;
+            sn.struct_field_cols = cc.scols;
+            sn.struct_display_rows = cc.srows;
+            sn.x = x0 + cc.box_w * 0.5f;
+            sn.y = has_m ? (y0 + PAD + CLS_HDR_H + cc.sh * 0.5f) : (y0 + cc.box_h * 0.5f);
+            st.struct_to_node[si] = (int)st.nodes.size();
+            st.nodes.push_back(sn);
+
+            if (has_m) {
+                float mx0 = x0 + (cc.box_w - cc.mw) * 0.5f;
+                float my0 = y0 + PAD + CLS_HDR_H + cc.sh + CLS_SEC_GAP;
+                for (GraphNode gn : cc.m_nodes) {
+                    gn.x += mx0; gn.y += my0;
+                    st.func_to_node[gn.row_idx] = (int)st.nodes.size();
+                    st.nodes.push_back(gn);
+                }
+            }
+        };
+
+        for (int l = 0; l < MAX_CL; l++) {
+            if (ccols[l].empty()) continue;
+            float tot_h = 0.0f;
+            for (uint32_t si : ccols[l]) tot_h += ccards[si].box_h + CROW_GAP_Y;
+            int subc = 1;
+            if (ccols[l].size() >= 5 && tot_h > 1800.0f) {
+                subc = std::max(2, std::min(10, (int)std::ceil(std::sqrt((double)tot_h / 2200.0))));
+                subc = std::min(subc, (int)ccols[l].size());
+            }
+            std::vector<float> sub_y(subc, flow_y0), sub_w(subc, 0.0f);
+            std::vector<std::vector<uint32_t>> sub_items(subc);
+            for (uint32_t si : ccols[l]) {
+                int best = 0;
+                for (int c = 1; c < subc; c++) if (sub_y[c] < sub_y[best]) best = c;
+                sub_items[best].push_back(si);
+                sub_y[best] += ccards[si].box_h + CROW_GAP_Y;
+                sub_w[best] = std::max(sub_w[best], ccards[si].box_w);
+            }
+            float col_start_x = cur_x, sx = cur_x;
+            for (int c = 0; c < subc; c++) {
+                float cy = flow_y0;
+                for (uint32_t si : sub_items[c]) {
+                    emit_class_card(si, sx + (sub_w[c] - ccards[si].box_w) * 0.5f, cy, l);
+                    cy += ccards[si].box_h + CROW_GAP_Y;
+                    flow_y1 = std::max(flow_y1, cy - CROW_GAP_Y);
+                }
+                sx += sub_w[c] + (c + 1 < subc ? 96.0f : 0.0f);
+            }
+            if (sx < col_start_x + 560.0f) sx = col_start_x + 560.0f;
+            TierBand tb;
+            tb.tier = l;
+            tb.label = cl_labels[l];
+            tb.x0 = col_start_x - 24.0f; tb.x1 = sx + 24.0f;
+            tb.y0 = flow_y0 - 240.0f; tb.y1 = flow_y1 + 24.0f;
+            tb.is_column = true;
+            st.tier_bands.push_back(tb);
+            cur_x = sx + CCOL_GAP_X;
+        }
+        for (auto &tb : st.tier_bands) if (tb.is_column) tb.y1 = flow_y1 + 24.0f;
+
+        /* Inter-class dependency edges sorted by weight desc */
+        for (const auto &kv : cflow_map) {
+            int ca = cls_to_container[kv.first.first];
+            int cb = cls_to_container[kv.first.second];
+            if (ca < 0 || cb < 0 || ca == cb) continue;
+            FileAggEdge fe;
+            fe.from_container = ca; fe.to_container = cb;
+            fe.call_count = kv.second.calls; fe.read_count = kv.second.reads;
+            fe.mutate_count = kv.second.muts; fe.total_weight = kv.second.weight;
+            fe.is_backedge = (st.containers[ca].tier > st.containers[cb].tier);
+            st.file_agg_edges.push_back(fe);
+        }
+        std::sort(st.file_agg_edges.begin(), st.file_agg_edges.end(),
+                  [](const FileAggEdge &a, const FileAggEdge &b) { return a.total_weight > b.total_weight; });
+
+        /* Bottom shelves: Data-only POD structs & Free/Utility functions */
+        float flow_h = std::max(1.0f, flow_y1 - flow_y0);
+        float shelf_sep = std::max(340.0f, std::min(1600.0f, flow_h * 0.045f));
+        float shelf_hdr = std::max(110.0f, std::min(550.0f, flow_h * 0.018f));
+        float shelf_gap = 72.0f;
+        float shelf_y = (flow_y1 > flow_y0) ? (flow_y1 + shelf_sep) : 100.0f;
+        float shelf_max_w = std::max(2600.0f, cur_x - CCOL_GAP_X - 80.0f);
+
+        if (!data_classes.empty()) {
+            std::sort(data_classes.begin(), data_classes.end(), [&](uint32_t a, uint32_t b) {
+                return idx.structs[a].size_bytes > idx.structs[b].size_bytes;
+            });
+            float ax = 80.0f, ay = shelf_y, row_h = 0.0f, ay1 = shelf_y;
+            for (uint32_t si : data_classes) {
+                if (ax > 80.0f && ax + ccards[si].box_w > 80.0f + shelf_max_w) {
+                    ax = 80.0f; ay += row_h + shelf_gap; row_h = 0.0f;
+                }
+                emit_class_card(si, ax, ay, MAX_CL);
+                ax += ccards[si].box_w + shelf_gap;
+                row_h = std::max(row_h, ccards[si].box_h);
+                ay1 = std::max(ay1, ay + ccards[si].box_h);
+            }
+            TierBand tb;
+            tb.tier = MAX_CL; tb.label = "DATA TYPES / POD STRUCTS";
+            tb.x0 = 60.0f; tb.x1 = std::max(80.0f + shelf_max_w, ax);
+            tb.y0 = shelf_y - shelf_hdr; tb.y1 = ay1 + 24.0f; tb.is_column = false;
+            st.tier_bands.push_back(tb);
+            shelf_y = ay1 + shelf_sep;
+        }
+
+        if (!free_funcs.empty()) {
+            std::map<uint32_t, std::vector<uint32_t>> free_by_file;
+            for (uint32_t fi : free_funcs) free_by_file[idx.funcs[fi].file_idx].push_back(fi);
+            float fx = 80.0f, fy = shelf_y, row_h = 0.0f, fy1 = shelf_y;
+            for (auto &kv : free_by_file) {
+                uint32_t fid = kv.first;
+                std::vector<GraphNode> fns;
+                float fw = 0.0f, fh = 0.0f;
+                int max_c = std::max(1, std::min(5, (int)std::ceil(std::sqrt((double)kv.second.size()))));
+                pack_fn_grid(kv.second, fid, max_c * FN_W + (max_c - 1) * GAP_X, max_c, fns, fw, fh);
+                float bw = PAD * 2 + std::max(fw, 460.0f);
+                float bh = PAD * 2 + 34.0f + std::max(fh, 70.0f);
+                if (fx > 80.0f && fx + bw > 80.0f + shelf_max_w) {
+                    fx = 80.0f; fy += row_h + shelf_gap; row_h = 0.0f;
+                }
+                int uloc = 0;
+                for (uint32_t fi : kv.second) uloc += fn_loc[fi];
+                ContainerBox cbox;
+                cbox.id = fid;
+                cbox.title = (fid < idx.file_count) ? rel_path_of(common_root, idx.files[fid].path) : "Other";
+                cbox.func_count = (int)kv.second.size();
+                cbox.total_loc = uloc;
+                cbox.tier = MAX_CL + 1;
+                cbox.x0 = fx; cbox.y0 = fy; cbox.x1 = fx + bw; cbox.y1 = fy + bh;
+                st.containers.push_back(cbox);
+
+                float ox = fx + (bw - fw) * 0.5f, oy = fy + PAD + 34.0f;
+                for (GraphNode gn : fns) {
+                    gn.x += ox; gn.y += oy;
+                    st.func_to_node[gn.row_idx] = (int)st.nodes.size();
+                    st.nodes.push_back(gn);
+                }
+                fx += bw + shelf_gap;
+                row_h = std::max(row_h, bh);
+                fy1 = std::max(fy1, fy + bh);
+            }
+            TierBand tb;
+            tb.tier = MAX_CL + 1; tb.label = "FREE / UTILITY FUNCTIONS";
+            tb.x0 = 60.0f; tb.x1 = std::max(80.0f + shelf_max_w, fx);
+            tb.y0 = shelf_y - shelf_hdr; tb.y1 = fy1 + 24.0f; tb.is_column = false;
+            st.tier_bands.push_back(tb);
+        }
+    }
+    /* ================================================================== */
     /* VIEW MODE B: PRODUCER -> STATE -> CONSUMER DATAFLOW LAYOUT         */
     /* ================================================================== */
     else {
+        MC_PROF_SCOPE("layout_mode_structs");
         /* 1. Partition functions into Writers (MUTATE) vs Readers (READ-only) per primary struct */
         std::vector<std::vector<uint32_t>> s_writers(idx.struct_count), s_readers(idx.struct_count);
         std::vector<uint32_t> free_funcs;
@@ -1446,6 +2296,23 @@ void viewer_build_layout(ViewerState &st) {
             }
             if (!changed) break;
         }
+        /* If cyclic OOP dataflow pushed >70% of structs into one layer, stratify cleanly by net flow ratio */
+        int sl_counts[MAX_SLAYERS] = {0};
+        for (uint32_t si : active_structs) sl_counts[blocks[si].layer]++;
+        int max_sl_cnt = 0;
+        for (int l = 0; l < MAX_SLAYERS; l++) max_sl_cnt = std::max(max_sl_cnt, sl_counts[l]);
+        if (active_structs.size() >= 12 && max_sl_cnt * 10 > (int)active_structs.size() * 7) {
+            std::vector<uint32_t> act = active_structs;
+            std::sort(act.begin(), act.end(), [&](uint32_t a, uint32_t b) {
+                double fa = (double)(s_out[a] - s_in[a]) / (double)std::max(1, s_out[a] + s_in[a]);
+                double fb = (double)(s_out[b] - s_in[b]) / (double)std::max(1, s_out[b] + s_in[b]);
+                if (std::fabs(fa - fb) > 1e-4) return fa > fb;
+                return idx.structs[a].size_bytes > idx.structs[b].size_bytes;
+            });
+            for (size_t k = 0; k < act.size(); k++) {
+                blocks[act[k]].layer = (int)((k * MAX_SLAYERS) / act.size());
+            }
+        }
         std::set<int> used_sl;
         for (uint32_t si : active_structs) used_sl.insert(blocks[si].layer);
         std::map<int, int> sl_remap;
@@ -1465,21 +2332,21 @@ void viewer_build_layout(ViewerState &st) {
             });
             for (size_t k = 0; k < scols_v[l].size(); k++) s_order_y[scols_v[l][k]] = (float)k;
         }
-        /* Barycenter ordering to align connected structs horizontally */
+        /* O(E) precomputed barycenter ordering (avoids O(N log N * E) freeze on 2,600+ structs!) */
         for (int pass = 0; pass < 2; pass++) {
             for (int l = 1; l < num_sl; l++) {
+                std::vector<double> bsum(idx.struct_count, 0.0), bw(idx.struct_count, 0.0);
+                for (const auto &kv : sflow_map) {
+                    uint32_t sa = kv.first.first, sb = kv.first.second;
+                    if (blocks[sb].layer == l && blocks[sa].layer < l) {
+                        bsum[sb] += s_order_y[sa] * kv.second.weight;
+                        bw[sb]   += kv.second.weight;
+                    }
+                }
+                std::vector<double> bary(idx.struct_count, 1e9);
+                for (uint32_t s : scols_v[l]) if (bw[s] > 0.0) bary[s] = bsum[s] / bw[s];
                 std::sort(scols_v[l].begin(), scols_v[l].end(), [&](uint32_t a, uint32_t b) {
-                    auto bary = [&](uint32_t s) -> double {
-                        double sum = 0.0, w = 0.0;
-                        for (const auto &kv : sflow_map) {
-                            if (kv.first.second == s && blocks[kv.first.first].layer < l) {
-                                sum += s_order_y[kv.first.first] * kv.second.weight; w += kv.second.weight;
-                            }
-                        }
-                        return w > 0.0 ? (sum / w) : 1e9;
-                    };
-                    double ba = bary(a), bb = bary(b);
-                    if (std::fabs(ba - bb) > 1e-3) return ba < bb;
+                    if (std::fabs(bary[a] - bary[b]) > 1e-3) return bary[a] < bary[b];
                     return idx.structs[a].size_bytes > idx.structs[b].size_bytes;
                 });
                 for (size_t k = 0; k < scols_v[l].size(); k++) s_order_y[scols_v[l][k]] = (float)k;
@@ -1487,8 +2354,8 @@ void viewer_build_layout(ViewerState &st) {
         }
 
         /* 5. Position Active Struct Columns Left-to-Right (with multi-subcolumn wrapping if a column is huge) */
-        const float SCOL_GAP_X = 200.0f;
-        const float SROW_GAP_Y = 56.0f;
+        const float SCOL_GAP_X = 480.0f;
+        const float SROW_GAP_Y = 110.0f;
         float cur_x = 80.0f;
         float flow_y0 = 100.0f;
         float flow_y1 = flow_y0;
@@ -1558,12 +2425,14 @@ void viewer_build_layout(ViewerState &st) {
 
         for (int l = 0; l < num_sl; l++) {
             if (scols_v[l].empty()) continue;
-            /* Balance tall columns into 2..3 subcolumns so Fit View stays landscape & legible */
+            /* Balance tall columns into 2..10 subcolumns so Fit View stays landscape even at 2,600+ structs */
             float tot_h = 0.0f;
             for (uint32_t si : scols_v[l]) tot_h += blocks[si].box_h + SROW_GAP_Y;
             int subc = 1;
-            if (scols_v[l].size() >= 12 && tot_h > 3600.0f) subc = 3;
-            else if (scols_v[l].size() >= 5 && tot_h > 1800.0f) subc = 2;
+            if (scols_v[l].size() >= 5 && tot_h > 1800.0f) {
+                subc = std::max(2, std::min(10, (int)std::ceil(std::sqrt((double)tot_h / 2200.0))));
+                subc = std::min(subc, (int)scols_v[l].size());
+            }
             std::vector<float> sub_y(subc, flow_y0), sub_w(subc, 0.0f);
             std::vector<std::vector<uint32_t>> sub_items(subc);
             for (uint32_t si : scols_v[l]) {
@@ -1582,7 +2451,7 @@ void viewer_build_layout(ViewerState &st) {
                     cy += blocks[si].box_h + SROW_GAP_Y;
                     flow_y1 = std::max(flow_y1, cy - SROW_GAP_Y);
                 }
-                sx += sub_w[c] + (c + 1 < subc ? 48.0f : 0.0f);
+                sx += sub_w[c] + (c + 1 < subc ? 96.0f : 0.0f);
             }
             /* Enforce minimum column width so column headers never truncate to 2 letters */
             float min_col_end = col_start_x + 560.0f;
@@ -1605,7 +2474,7 @@ void viewer_build_layout(ViewerState &st) {
         /* Equalize column vertical band bottoms */
         for (auto &tb : st.tier_bands) if (tb.is_column) tb.y1 = flow_y1 + 24.0f;
 
-        /* 6. Emit Struct -> Struct Dataflow Edges into st.file_agg_edges */
+        /* 6. Emit Struct -> Struct Dataflow Edges into st.file_agg_edges (sorted by weight desc for fast idle cap) */
         for (const auto &kv : sflow_map) {
             int ca = struct_to_container[kv.first.first];
             int cb = struct_to_container[kv.first.second];
@@ -1620,9 +2489,15 @@ void viewer_build_layout(ViewerState &st) {
             fe.is_backedge = (st.containers[ca].tier > st.containers[cb].tier);
             st.file_agg_edges.push_back(fe);
         }
+        std::sort(st.file_agg_edges.begin(), st.file_agg_edges.end(),
+                  [](const FileAggEdge &a, const FileAggEdge &b) { return a.total_weight > b.total_weight; });
 
         /* 7. Auxiliary / Standalone Structs (0 accessing functions) in a compact band below */
-        float shelf_y = (flow_y1 > flow_y0) ? (flow_y1 + 130.0f) : 100.0f;
+        float flow_h = std::max(1.0f, flow_y1 - flow_y0);
+        float shelf_sep = std::max(340.0f, std::min(1600.0f, flow_h * 0.045f));
+        float shelf_hdr = std::max(110.0f, std::min(550.0f, flow_h * 0.018f));
+        float shelf_card_gap = 72.0f;
+        float shelf_y = (flow_y1 > flow_y0) ? (flow_y1 + shelf_sep) : 100.0f;
         float shelf_max_w = std::max(2600.0f, cur_x - SCOL_GAP_X - 80.0f);
         if (!aux_structs.empty()) {
             std::sort(aux_structs.begin(), aux_structs.end(), [&](uint32_t a, uint32_t b) {
@@ -1631,10 +2506,10 @@ void viewer_build_layout(ViewerState &st) {
             float ax = 80.0f, ay = shelf_y, row_h = 0.0f, ay1 = shelf_y;
             for (uint32_t si : aux_structs) {
                 if (ax > 80.0f && ax + blocks[si].box_w > 80.0f + shelf_max_w) {
-                    ax = 80.0f; ay += row_h + 32.0f; row_h = 0.0f;
+                    ax = 80.0f; ay += row_h + shelf_card_gap; row_h = 0.0f;
                 }
                 emit_struct_block(si, ax, ay, num_sl);
-                ax += blocks[si].box_w + 32.0f;
+                ax += blocks[si].box_w + shelf_card_gap;
                 row_h = std::max(row_h, blocks[si].box_h);
                 ay1 = std::max(ay1, ay + blocks[si].box_h);
             }
@@ -1642,10 +2517,10 @@ void viewer_build_layout(ViewerState &st) {
             tb.tier = num_sl;
             tb.label = "AUXILIARY / DATA-ONLY STRUCTS";
             tb.x0 = 60.0f; tb.x1 = std::max(80.0f + shelf_max_w, ax);
-            tb.y0 = shelf_y - 44.0f; tb.y1 = ay1 + 20.0f;
+            tb.y0 = shelf_y - shelf_hdr; tb.y1 = ay1 + 24.0f;
             tb.is_column = false;
             st.tier_bands.push_back(tb);
-            shelf_y = ay1 + 120.0f;
+            shelf_y = ay1 + shelf_sep;
         }
 
         /* 8. Stateless / Utility Functions (no struct access), grouped by file */
@@ -1659,10 +2534,10 @@ void viewer_build_layout(ViewerState &st) {
                 float fw = 0.0f, fh = 0.0f;
                 int max_c = std::max(1, std::min(5, (int)std::ceil(std::sqrt((double)kv.second.size()))));
                 pack_fn_grid(kv.second, fid, max_c * FN_W + (max_c - 1) * GAP_X, max_c, fns, fw, fh);
-                float bw = PAD * 2 + std::max(fw, 320.0f);
+                float bw = PAD * 2 + std::max(fw, 460.0f);
                 float bh = PAD * 2 + 34.0f + std::max(fh, 70.0f);
                 if (fx > 80.0f && fx + bw > 80.0f + shelf_max_w) {
-                    fx = 80.0f; fy += row_h + 32.0f; row_h = 0.0f;
+                    fx = 80.0f; fy += row_h + shelf_card_gap; row_h = 0.0f;
                 }
                 int uloc = 0;
                 for (uint32_t fi : kv.second) uloc += fn_loc[fi];
@@ -1682,7 +2557,7 @@ void viewer_build_layout(ViewerState &st) {
                     st.func_to_node[gn.row_idx] = (int)st.nodes.size();
                     st.nodes.push_back(gn);
                 }
-                fx += bw + 32.0f;
+                fx += bw + shelf_card_gap;
                 row_h = std::max(row_h, bh);
                 fy1 = std::max(fy1, fy + bh);
             }
@@ -1690,7 +2565,7 @@ void viewer_build_layout(ViewerState &st) {
             tb.tier = num_sl + 1;
             tb.label = "STATELESS / UTILITY FUNCTIONS";
             tb.x0 = 60.0f; tb.x1 = std::max(80.0f + shelf_max_w, fx);
-            tb.y0 = shelf_y - 44.0f; tb.y1 = fy1 + 20.0f;
+            tb.y0 = shelf_y - shelf_hdr; tb.y1 = fy1 + 24.0f;
             tb.is_column = false;
             st.tier_bands.push_back(tb);
         }
@@ -1698,24 +2573,38 @@ void viewer_build_layout(ViewerState &st) {
 
 
 
-    /* Deduplicate and aggregate edges per (from_node, to_node) pair */
-    std::map<std::pair<int, int>, int> agg_map;
-    std::vector<std::set<std::string>> agg_fields;
+    /* Deduplicate and aggregate edges per (from_node, to_node) pair — flat open-addressed hash table (zero node allocs!) */
+    {
+    MC_PROF_SCOPE("layout_agg_edges");
+    FlatU64Map agg_map;
+    agg_map.init(idx.edge_count / 2 + 64);
+    struct SmallFields {
+        const char *names[3] = { nullptr, nullptr, nullptr };
+        uint16_t count = 0;
+        void add(const char *s) {
+            if (!s || !s[0]) return;
+            for (int k = 0; k < 3 && names[k]; k++) {
+                if (names[k] == s || strcmp(names[k], s) == 0) return;
+            }
+            if (count < 3) names[count] = s;
+            count++;
+        }
+    };
+    std::vector<SmallFields> agg_fields;
+    agg_fields.reserve(idx.edge_count / 2 + 64);
+    st.agg_edges.reserve(idx.edge_count / 2 + 64);
     st.node_adj_edges.assign(st.nodes.size(), {});
 
     for (uint32_t e = 0; e < idx.edge_count; e++) {
         int a = -1, b = -1;
         if (!viewer_edge_endpoints(st, idx.edges[e], a, b)) continue;
 
-        uint32_t fa = st.nodes[a].is_struct ? idx.structs[st.nodes[a].row_idx].file_idx : idx.funcs[st.nodes[a].row_idx].file_idx;
-        uint32_t fb = st.nodes[b].is_struct ? idx.structs[st.nodes[b].row_idx].file_idx : idx.funcs[st.nodes[b].row_idx].file_idx;
-
-        auto key = std::make_pair(a, b);
-        auto it = agg_map.find(key);
-        int idx_agg = -1;
-        if (it == agg_map.end()) {
-            idx_agg = (int)st.agg_edges.size();
-            agg_map[key] = idx_agg;
+        uint64_t key = ((uint64_t)(uint32_t)a << 32) | (uint64_t)(uint32_t)b;
+        bool inserted = false;
+        int idx_agg = agg_map.find_or_insert(key, (int)st.agg_edges.size(), inserted);
+        if (inserted) {
+            uint32_t fa = st.nodes[a].is_struct ? idx.structs[st.nodes[a].row_idx].file_idx : idx.funcs[st.nodes[a].row_idx].file_idx;
+            uint32_t fb = st.nodes[b].is_struct ? idx.structs[st.nodes[b].row_idx].file_idx : idx.funcs[st.nodes[b].row_idx].file_idx;
             AggEdge ae;
             ae.from_node = a;
             ae.to_node = b;
@@ -1725,14 +2614,13 @@ void viewer_build_layout(ViewerState &st) {
             ae.cross_file = (fa != fb);
             ae.is_backedge = (st.view_mode == ViewMode::Codepath) &&
                              (st.nodes[a].codepath_depth >= st.nodes[b].codepath_depth);
-            st.agg_edges.push_back(ae);
+            st.agg_edges.push_back(std::move(ae));
             agg_fields.emplace_back();
             st.node_adj_edges[a].push_back(idx_agg);
             st.node_adj_edges[b].push_back(idx_agg);
             st.nodes[a].degree++;
             st.nodes[b].degree++;
         } else {
-            idx_agg = it->second;
             AggEdge &ae = st.agg_edges[idx_agg];
             ae.count++;
             if (edge_kind_priority(idx.edges[e].kind) > edge_kind_priority(ae.kind)) {
@@ -1741,24 +2629,30 @@ void viewer_build_layout(ViewerState &st) {
             }
         }
         if (idx.edges[e].field_idx != INDEX_INVALID_IDX && idx.edges[e].field_idx < idx.field_count) {
-            agg_fields[idx_agg].insert(idx.fields[idx.edges[e].field_idx].name);
+            agg_fields[idx_agg].add(idx.fields[idx.edges[e].field_idx].name);
         }
     }
+    char lbuf[160];
     for (size_t i = 0; i < st.agg_edges.size(); i++) {
         AggEdge &ae = st.agg_edges[i];
-        ae.label = edge_kind_name(ae.kind);
-        if (!agg_fields[i].empty()) {
-            ae.label += " .";
-            int shown = 0;
-            for (const auto &fn : agg_fields[i]) {
-                if (shown > 0) ae.label += ", .";
-                if (shown == 2) { ae.label += "+" + std::to_string(agg_fields[i].size() - 2); break; }
-                ae.label += fn;
-                shown++;
-            }
+        const char *ek = edge_kind_name(ae.kind);
+        const SmallFields &sf = agg_fields[i];
+        if (sf.count > 2 && sf.names[1]) {
+            snprintf(lbuf, sizeof(lbuf), "%s .%s, .%s, .+%u", ek, sf.names[0], sf.names[1], (unsigned)(sf.count - 2));
+            ae.label.assign(lbuf);
+        } else if (sf.count == 2 && sf.names[1]) {
+            snprintf(lbuf, sizeof(lbuf), "%s .%s, .%s", ek, sf.names[0], sf.names[1]);
+            ae.label.assign(lbuf);
+        } else if (sf.count == 1) {
+            snprintf(lbuf, sizeof(lbuf), "%s .%s", ek, sf.names[0]);
+            ae.label.assign(lbuf);
         } else if (ae.count > 1) {
-            ae.label += " x" + std::to_string(ae.count);
+            snprintf(lbuf, sizeof(lbuf), "%s x%d", ek, ae.count);
+            ae.label.assign(lbuf);
+        } else {
+            ae.label.assign(ek);
         }
+    }
     }
 
     /* Start with nothing selected on launch; restore selection by SID across view switches */
@@ -1777,7 +2671,24 @@ void viewer_build_layout(ViewerState &st) {
         }
     }
 
-    /* Flag unused structs (0 incident edges & not referenced as a field type) + single-use static structs */
+    /* Flag unused structs (0 incident edges & not referenced as a field type) + single-use static structs.
+       O(F + S) hash set of field type identifiers (replaces O(S * F) strstr scan: 275ms -> ~3ms). */
+    {
+    MC_PROF_SCOPE("layout_unused_structs");
+    std::unordered_set<std::string_view> field_type_idents;
+    field_type_idents.reserve(idx.field_count + 64);
+    for (uint32_t fi = 0; fi < idx.field_count; fi++) {
+        const char *p = idx.fields[fi].type_spelling;
+        while (*p) {
+            if (isalpha((unsigned char)*p) || *p == '_') {
+                const char *s = p;
+                while (isalnum((unsigned char)*p) || *p == '_') p++;
+                field_type_idents.emplace(s, (size_t)(p - s));
+            } else {
+                p++;
+            }
+        }
+    }
     for (size_t i = 0; i < st.nodes.size(); i++) {
         GraphNode &n = st.nodes[i];
         if (!n.is_struct) continue;
@@ -1794,23 +2705,57 @@ void viewer_build_layout(ViewerState &st) {
                 if (st.nodes[other].role != NodeRole::StaticFunc) any_public = true;
             }
         }
-        /* Check if referenced as a field type by any other struct */
-        bool used_as_field = false;
-        if (distinct_funcs == 0 && sr.name[0]) {
-            for (uint32_t fi = 0; fi < idx.field_count; fi++) {
-                if (strstr(idx.fields[fi].type_spelling, sr.name)) { used_as_field = true; break; }
-            }
-        }
+        bool used_as_field = (distinct_funcs == 0 && sr.name[0] &&
+                              field_type_idents.count(std::string_view(sr.name)) > 0);
         if (distinct_funcs == 0 && !used_as_field) {
             n.is_unused = true;
         } else if (!in_header && distinct_funcs <= 1 && !any_public) {
             n.is_single_static_struct = true;
         }
     }
+    }
 
-    viewer_analyze_boundaries(st);
-    viewer_discover_targets(st);
-    viewer_refresh_git_diff(st);
+    { MC_PROF_SCOPE("layout_boundaries"); viewer_analyze_boundaries(st); }
+    { MC_PROF_SCOPE("layout_targets");    viewer_discover_targets(st); }
+    { MC_PROF_SCOPE("layout_git_diff");   viewer_refresh_git_diff(st); }
+
+    if (vm_slot >= 1 && vm_slot <= 4) {
+        std::lock_guard<std::mutex> lk(s_layout_cache_mu);
+        save_layout_snapshot(st, s_layout_cache[vm_slot]);
+    }
+}
+
+void viewer_start_prewarm(const ViewerState &st) {
+    viewer_stop_prewarm();
+    if (st.idx.file_count == 0) return;
+
+    /* Snapshot read-only inputs for background worker (idx pointer stays valid until viewer_stop_prewarm!) */
+    CodebaseIndex idx_copy = st.idx;
+    std::string index_path = st.index_path;
+    std::string project_dir = st.project_dir;
+    auto file_includes = st.file_includes;
+    ViewMode cur_mode = st.view_mode;
+
+    s_prewarm_thread = std::thread([idx_copy, index_path, project_dir, file_includes, cur_mode]() {
+        const ViewMode order[3] = { ViewMode::StructPrimacy, ViewMode::Classes, ViewMode::FileTU };
+        for (ViewMode vm : order) {
+            if (s_prewarm_cancel.load()) break;
+            if (vm == cur_mode) continue;
+            {
+                std::lock_guard<std::mutex> lk(s_layout_cache_mu);
+                const auto &sn = s_layout_cache[(int)vm];
+                if (sn.valid && sn.index_path == index_path && sn.gen_ts == idx_copy.generated_at)
+                    continue;
+            }
+            ViewerState tmp;
+            tmp.idx = idx_copy;
+            tmp.index_path = index_path;
+            tmp.project_dir = project_dir;
+            tmp.file_includes = file_includes;
+            tmp.view_mode = vm;
+            viewer_build_layout(tmp);
+        }
+    });
 }
 
 static bool is_io_sink_name(const char *name) {
@@ -1863,10 +2808,11 @@ void viewer_analyze_boundaries(ViewerState &st) {
     }
     for (uint32_t e = 0; e < st.idx.edge_count; e++) {
         const EdgeRow &ed = st.idx.edges[e];
+        if (ed.kind != EDGE_CALL && ed.kind != EDGE_INDIRECT && ed.kind != EDGE_CALLBACK) continue;
         if (ed.from_fn >= st.func_to_node.size()) continue;
         int fn_node = st.func_to_node[ed.from_fn];
         if (fn_node < 0) continue;
-        if (ed.kind == EDGE_CALL && is_io_sink_name(ed.target_name))
+        if (is_io_sink_name(ed.target_name))
             st.nodes[fn_node].is_io_gateway = true;
         if (is_lock_or_sync_name(ed.target_name))
             fn_has_lock[fn_node] = true;
@@ -1897,49 +2843,110 @@ void viewer_analyze_boundaries(ViewerState &st) {
         }
     }
 
-    /* Propagate thread bits along call graph (excluding spawner -> thread_entry so main doesn't bleed into worker) */
-    bool changed = true;
-    for (int iter = 0; iter < 16 && changed; iter++) {
-        changed = false;
+    /* Propagate thread bits ONLY when at least one worker thread spawn exists (skips 16x121k scan otherwise!) */
+    if (next_thread_bit > 1u) {
+        std::vector<int> call_edges;
+        call_edges.reserve(st.agg_edges.size() / 3 + 16);
+        for (size_t ei = 0; ei < st.agg_edges.size(); ei++) {
+            const auto &ae = st.agg_edges[ei];
+            if (ae.kind == EDGE_CALL || ae.kind == EDGE_CALLBACK || ae.kind == EDGE_INDIRECT)
+                call_edges.push_back((int)ei);
+        }
+        bool changed = true;
+        for (int iter = 0; iter < 16 && changed; iter++) {
+            changed = false;
+            for (int ei : call_edges) {
+                const auto &ae = st.agg_edges[ei];
+                if (st.nodes[ae.from_node].is_sync_channel || st.nodes[ae.to_node].is_sync_channel) continue;
+                if (!spawn_lines[ae.from_node].empty() && (st.nodes[ae.to_node].thread_mask & ~1u) != 0) continue;
+                uint32_t src_mask = st.nodes[ae.from_node].thread_mask;
+                if ((st.nodes[ae.to_node].thread_mask | src_mask) != st.nodes[ae.to_node].thread_mask) {
+                    st.nodes[ae.to_node].thread_mask |= src_mask;
+                    changed = true;
+                }
+            }
+        }
+
+        /* Flag a struct ONLY if it has unlocked mutation from a worker thread (bit >= 1) */
+        std::vector<uint32_t> unlocked_worker_mut(st.nodes.size(), 0);
+        std::vector<uint32_t> unlocked_access_mask(st.nodes.size(), 0);
         for (const auto &ae : st.agg_edges) {
-            if (ae.kind != EDGE_CALL && ae.kind != EDGE_CALLBACK && ae.kind != EDGE_INDIRECT) continue;
-            if (st.nodes[ae.from_node].is_sync_channel || st.nodes[ae.to_node].is_sync_channel) continue;
-            if (!spawn_lines[ae.from_node].empty() && (st.nodes[ae.to_node].thread_mask & ~1u) != 0) continue;
-            uint32_t src_mask = st.nodes[ae.from_node].thread_mask;
-            if ((st.nodes[ae.to_node].thread_mask | src_mask) != st.nodes[ae.to_node].thread_mask) {
-                st.nodes[ae.to_node].thread_mask |= src_mask;
-                changed = true;
+            if (!st.nodes[ae.to_node].is_struct || st.nodes[ae.to_node].is_sync_channel) continue;
+            uint32_t fm = st.nodes[ae.from_node].thread_mask;
+            if (fm == 0) continue;
+            if (!fn_has_lock[ae.from_node]) {
+                unlocked_access_mask[ae.to_node] |= fm;
+                if (ae.kind == EDGE_MUTATE && (fm & ~1u) != 0) {
+                    unlocked_worker_mut[ae.to_node] |= fm;
+                }
+            }
+        }
+        for (size_t i = 0; i < st.nodes.size(); i++) {
+            if (!st.nodes[i].is_struct || unlocked_worker_mut[i] == 0) continue;
+            uint32_t m = unlocked_access_mask[i];
+            if (m && (m & (m - 1u)) != 0) {
+                st.nodes[i].mt_hazard = true;
+                for (uint32_t b = 0; b < 32; b++) {
+                    if ((m & (1u << b)) && !thread_names[b].empty()) {
+                        st.nodes[i].mt_threads.push_back(thread_names[b]);
+                    }
+                }
             }
         }
     }
 
-    /* Flag a struct ONLY if it has unlocked mutation from a worker thread (bit >= 1)
-       OR unlocked concurrent mutation across >= 2 distinct active threads (where at least
-       one worker thread touches it without lock protection). */
-    std::vector<uint32_t> unlocked_worker_mut(st.nodes.size(), 0);
-    std::vector<uint32_t> unlocked_access_mask(st.nodes.size(), 0);
-    for (const auto &ae : st.agg_edges) {
-        if (!st.nodes[ae.to_node].is_struct || st.nodes[ae.to_node].is_sync_channel) continue;
-        uint32_t fm = st.nodes[ae.from_node].thread_mask;
-        if (fm == 0) continue;
-        if (!fn_has_lock[ae.from_node]) {
-            unlocked_access_mask[ae.to_node] |= fm;
-            if (ae.kind == EDGE_MUTATE && (fm & ~1u) != 0) {
-                unlocked_worker_mut[ae.to_node] |= fm;
+    /* Populate per-container node_indices for O(visible) detail frustum culling & hit-testing */
+    if (st.containers.empty()) {
+        st.orphan_nodes.reserve(st.nodes.size());
+        for (size_t i = 0; i < st.nodes.size(); i++) st.orphan_nodes.push_back((int)i);
+    } else {
+        std::unordered_map<uint64_t, int> struct_c, file_c;
+        struct_c.reserve(st.containers.size());
+        file_c.reserve(st.containers.size());
+        for (size_t ci = 0; ci < st.containers.size(); ci++) {
+            const auto &c = st.containers[ci];
+            if (c.is_struct_container) struct_c[c.id] = (int)ci;
+            else file_c[c.id] = (int)ci;
+        }
+        for (size_t i = 0; i < st.nodes.size(); i++) {
+            const GraphNode &n = st.nodes[i];
+            int ci = -1;
+            if (st.view_mode == ViewMode::StructPrimacy || st.view_mode == ViewMode::Classes) {
+                auto it = struct_c.find(n.group_id);
+                if (it != struct_c.end()) {
+                    const auto &c = st.containers[it->second];
+                    if (n.x >= c.x0 - 2.0f && n.x <= c.x1 + 2.0f && n.y >= c.y0 - 2.0f && n.y <= c.y1 + 2.0f)
+                        ci = it->second;
+                }
+                if (ci < 0) {
+                    auto it2 = file_c.find(n.group_id);
+                    if (it2 != file_c.end()) ci = it2->second;
+                }
+            } else {
+                auto it = file_c.find(n.group_id);
+                if (it != file_c.end()) ci = it->second;
             }
+            if (ci >= 0) st.containers[ci].node_indices.push_back((int)i);
+            else st.orphan_nodes.push_back((int)i);
         }
     }
+
+    /* Precompute cached inspector summary once (zero per-frame 27k-node scan or struct sort!) */
+    std::vector<int> all_structs;
+    all_structs.reserve(st.idx.struct_count);
     for (size_t i = 0; i < st.nodes.size(); i++) {
-        if (!st.nodes[i].is_struct || unlocked_worker_mut[i] == 0) continue;
-        uint32_t m = unlocked_access_mask[i];
-        if (m && (m & (m - 1u)) != 0) {
-            st.nodes[i].mt_hazard = true;
-            for (uint32_t b = 0; b < 32; b++) {
-                if ((m & (1u << b)) && !thread_names[b].empty()) {
-                    st.nodes[i].mt_threads.push_back(thread_names[b]);
-                }
-            }
-        }
+        if (st.nodes[i].is_unused) st.cached_unused_count++;
+        if (st.nodes[i].role == NodeRole::EntryPoint) st.cached_entry_points.push_back((int)i);
+        if (st.nodes[i].is_struct) all_structs.push_back((int)i);
+    }
+    size_t top_k = std::min<size_t>(all_structs.size(), 16);
+    if (top_k > 0) {
+        std::partial_sort(all_structs.begin(), all_structs.begin() + (ptrdiff_t)top_k, all_structs.end(),
+                          [&](int a, int b) {
+                              return st.idx.structs[st.nodes[a].row_idx].size_bytes >
+                                     st.idx.structs[st.nodes[b].row_idx].size_bytes;
+                          });
+        st.cached_top_structs.assign(all_structs.begin(), all_structs.begin() + (ptrdiff_t)top_k);
     }
 }
 

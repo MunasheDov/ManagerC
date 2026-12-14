@@ -53,7 +53,7 @@ IMGUI_SRCS := third_party/imgui/imgui.cpp \
               third_party/imgui/backends/imgui_impl_sdl2.cpp \
               third_party/imgui/backends/imgui_impl_opengl3.cpp
 IMGUI_OBJ  := $(patsubst third_party/imgui/%.cpp,$(BUILD)/imgui/%.o,$(IMGUI_SRCS))
-VIEWER_SRCS := src/viewer/main.cpp src/viewer/graph_layout.cpp src/viewer/canvas.cpp src/viewer/panels.cpp src/viewer/pins.cpp src/viewer/targets.cpp src/viewer/file_dialog.cpp src/viewer/command_palette.cpp src/viewer/git_diff.cpp
+VIEWER_SRCS := src/viewer/main.cpp src/viewer/graph_layout.cpp src/viewer/canvas.cpp src/viewer/panels.cpp src/viewer/pins.cpp src/viewer/targets.cpp src/viewer/file_dialog.cpp src/viewer/command_palette.cpp src/viewer/git_diff.cpp src/viewer/sdf_renderer.cpp
 VIEWER_OBJ  := $(patsubst src/viewer/%.cpp,$(BUILD)/viewer/%.o,$(VIEWER_SRCS))
 
 .PHONY: all clean test distclean
@@ -71,7 +71,7 @@ $(CORE_OBJ): src/core.c include/core.h include/schema.h third_party/marshal/mars
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(INC) -c $< -o $@
 
-FRONTEND_SRCS := src/frontends/fe_asm.c src/frontends/fe_python.c
+FRONTEND_SRCS := src/frontends/fe_asm.c src/frontends/fe_python.c src/frontends/fe_csharp.c
 FRONTEND_OBJ  := $(patsubst src/frontends/%.c,$(BUILD)/frontends/%.o,$(FRONTEND_SRCS))
 
 $(BUILD)/frontends/%.o: src/frontends/%.c include/frontend.h include/schema.h

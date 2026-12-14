@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -33,68 +34,91 @@ void viewer_refresh_git_diff(ViewerState &st) {
     }
     if (dir.empty()) return;
 
-    /* Check if inside a git repository and get its canonical toplevel */
-    std::string top_cmd = "git -C " + sh_quote(dir) + " rev-parse --show-toplevel 2>/dev/null";
-    FILE *fp = popen(top_cmd.c_str(), "r");
-    if (!fp) return;
-    char lbuf[1024] = {};
-    std::string git_root;
-    if (fgets(lbuf, sizeof(lbuf), fp)) {
-        size_t len = strlen(lbuf);
-        while (len > 0 && (lbuf[len - 1] == '\n' || lbuf[len - 1] == '\r')) lbuf[--len] = '\0';
-        git_root = lbuf;
-    }
-    if (pclose(fp) != 0 || git_root.empty()) return;
-
-    std::error_code ec;
-    fs::path root_p = fs::weakly_canonical(fs::path(git_root), ec);
-    if (!ec) git_root = root_p.string();
-
     struct Hunk { uint32_t s, e; };
-    std::unordered_map<std::string, std::vector<Hunk>> changed_hunks;
-    std::unordered_map<std::string, bool> whole_file_changed;
+    struct GitDiffCache {
+        std::string dir;
+        uint64_t gen_ts = 0;
+        std::string git_root;
+        std::unordered_map<std::string, std::vector<Hunk>> changed_hunks;
+        std::unordered_map<std::string, bool> whole_file_changed;
+        bool valid = false;
+    };
+    static GitDiffCache s_cache;
+    static std::mutex s_cache_mu;
+    std::lock_guard<std::mutex> lk(s_cache_mu);
 
-    /* 1. Parse git diff --unified=0 HEAD (staged + unstaged working tree changes vs HEAD) */
-    std::string diff_cmd = "git -C " + sh_quote(git_root) + " diff --unified=0 HEAD -- 2>/dev/null";
-    fp = popen(diff_cmd.c_str(), "r");
-    if (fp) {
-        std::string cur_file;
-        while (fgets(lbuf, sizeof(lbuf), fp)) {
-            if (strncmp(lbuf, "+++ b/", 6) == 0) {
-                cur_file = lbuf + 6;
-                while (!cur_file.empty() && (cur_file.back() == '\n' || cur_file.back() == '\r'))
-                    cur_file.pop_back();
-            } else if (strncmp(lbuf, "+++ /dev/null", 13) == 0) {
-                cur_file.clear();
-            } else if (strncmp(lbuf, "@@ ", 3) == 0 && !cur_file.empty()) {
-                const char *plus = strchr(lbuf + 3, '+');
-                if (plus) {
-                    unsigned int ns = 0, nc = 1;
-                    if (sscanf(plus + 1, "%u,%u", &ns, &nc) == 2) {
-                        uint32_t ne = (nc == 0) ? ns : (ns + nc - 1);
-                        changed_hunks[cur_file].push_back({ns, ne});
-                    } else if (sscanf(plus + 1, "%u", &ns) == 1) {
-                        changed_hunks[cur_file].push_back({ns, ns});
+    if (!s_cache.valid || s_cache.dir != dir || s_cache.gen_ts != st.idx.generated_at) {
+        s_cache.dir = dir;
+        s_cache.gen_ts = st.idx.generated_at;
+        s_cache.git_root.clear();
+        s_cache.changed_hunks.clear();
+        s_cache.whole_file_changed.clear();
+        s_cache.valid = true;
+
+        /* Check if inside a git repository and get its canonical toplevel */
+        std::string top_cmd = "git -C " + sh_quote(dir) + " rev-parse --show-toplevel 2>/dev/null";
+        FILE *fp = popen(top_cmd.c_str(), "r");
+        if (!fp) return;
+        char lbuf[1024] = {};
+        if (fgets(lbuf, sizeof(lbuf), fp)) {
+            size_t len = strlen(lbuf);
+            while (len > 0 && (lbuf[len - 1] == '\n' || lbuf[len - 1] == '\r')) lbuf[--len] = '\0';
+            s_cache.git_root = lbuf;
+        }
+        if (pclose(fp) != 0 || s_cache.git_root.empty()) { s_cache.git_root.clear(); return; }
+
+        std::error_code ec;
+        fs::path root_p = fs::weakly_canonical(fs::path(s_cache.git_root), ec);
+        if (!ec) s_cache.git_root = root_p.string();
+
+        /* 1. Parse git diff --unified=0 HEAD (staged + unstaged working tree changes vs HEAD) */
+        std::string diff_cmd = "git -C " + sh_quote(s_cache.git_root) + " diff --unified=0 HEAD -- 2>/dev/null";
+        fp = popen(diff_cmd.c_str(), "r");
+        if (fp) {
+            std::string cur_file;
+            while (fgets(lbuf, sizeof(lbuf), fp)) {
+                if (strncmp(lbuf, "+++ b/", 6) == 0) {
+                    cur_file = lbuf + 6;
+                    while (!cur_file.empty() && (cur_file.back() == '\n' || cur_file.back() == '\r'))
+                        cur_file.pop_back();
+                } else if (strncmp(lbuf, "+++ /dev/null", 13) == 0) {
+                    cur_file.clear();
+                } else if (strncmp(lbuf, "@@ ", 3) == 0 && !cur_file.empty()) {
+                    const char *plus = strchr(lbuf + 3, '+');
+                    if (plus) {
+                        unsigned int ns = 0, nc = 1;
+                        if (sscanf(plus + 1, "%u,%u", &ns, &nc) == 2) {
+                            uint32_t ne = (nc == 0) ? ns : (ns + nc - 1);
+                            s_cache.changed_hunks[cur_file].push_back({ns, ne});
+                        } else if (sscanf(plus + 1, "%u", &ns) == 1) {
+                            s_cache.changed_hunks[cur_file].push_back({ns, ns});
+                        }
                     }
                 }
             }
+            pclose(fp);
         }
-        pclose(fp);
+
+        /* 2. Also include untracked source files via git status --porcelain */
+        std::string st_cmd = "git -C " + sh_quote(s_cache.git_root) + " status --porcelain 2>/dev/null";
+        fp = popen(st_cmd.c_str(), "r");
+        if (fp) {
+            while (fgets(lbuf, sizeof(lbuf), fp)) {
+                if (lbuf[0] == '?' && lbuf[1] == '?' && lbuf[2] == ' ') {
+                    std::string rel = lbuf + 3;
+                    while (!rel.empty() && (rel.back() == '\n' || rel.back() == '\r')) rel.pop_back();
+                    s_cache.whole_file_changed[rel] = true;
+                }
+            }
+            pclose(fp);
+        }
     }
 
-    /* 2. Also include untracked C/C++ files via git status --porcelain */
-    std::string st_cmd = "git -C " + sh_quote(git_root) + " status --porcelain 2>/dev/null";
-    fp = popen(st_cmd.c_str(), "r");
-    if (fp) {
-        while (fgets(lbuf, sizeof(lbuf), fp)) {
-            if (lbuf[0] == '?' && lbuf[1] == '?' && lbuf[2] == ' ') {
-                std::string rel = lbuf + 3;
-                while (!rel.empty() && (rel.back() == '\n' || rel.back() == '\r')) rel.pop_back();
-                whole_file_changed[rel] = true;
-            }
-        }
-        pclose(fp);
-    }
+    if (s_cache.git_root.empty()) return;
+    std::error_code ec;
+    const std::string &git_root = s_cache.git_root;
+    const auto &changed_hunks = s_cache.changed_hunks;
+    const auto &whole_file_changed = s_cache.whole_file_changed;
 
     if (changed_hunks.empty() && whole_file_changed.empty()) return;
 

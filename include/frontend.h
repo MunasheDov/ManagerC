@@ -46,6 +46,7 @@ typedef struct LangFrontend {
 
 extern const LangFrontend g_fe_asm;
 extern const LangFrontend g_fe_python;
+extern const LangFrontend g_fe_csharp;
 
 #ifdef __cplusplus
 }

@@ -4,6 +4,7 @@
  * plus every struct, function, file, build target, and recent project).
  */
 #include "viewer_state.h"
+#include "mc_prof.h"
 #include "imgui.h"
 #include "imgui_internal.h"
 #include <SDL.h>
@@ -256,13 +257,16 @@ void viewer_draw_command_palette(ViewerState &st, float canvas_w, float canvas_h
 
     /* Core Navigation & View Verbs */
     add_cmd("View: Architecture (File / TU)", "Layered dependency graph + coupling clusters", "1", 100, [&]() {
-        st.view_mode = ViewMode::FileTU; viewer_build_layout(st); viewer_fit_view(st, canvas_w, canvas_h);
+        viewer_nav_record_before_move(st); st.view_mode = ViewMode::FileTU; viewer_build_layout(st); viewer_fit_view(st, canvas_w, canvas_h); viewer_nav_record_after_move(st);
     });
-    add_cmd("View: Struct Primacy (Treemap)", "World-space squarified treemap of structs & functions", "2", 99, [&]() {
-        st.view_mode = ViewMode::StructPrimacy; viewer_build_layout(st); viewer_fit_view(st, canvas_w, canvas_h);
+    add_cmd("View: Struct Primacy (Dataflow)", "Producer -> State -> Consumer dataflow graph", "2", 99, [&]() {
+        viewer_nav_record_before_move(st); st.view_mode = ViewMode::StructPrimacy; viewer_build_layout(st); viewer_fit_view(st, canvas_w, canvas_h); viewer_nav_record_after_move(st);
     });
-    add_cmd("View: Codepath (Call Graph)", "Left-to-right execution spine with struct READ/MUTATE pills", "3", 98, [&]() {
-        st.view_mode = ViewMode::Codepath; viewer_build_layout(st); viewer_fit_view(st, canvas_w, canvas_h);
+    add_cmd("View: Classes (OOP / C-OOP)", "Class cards grouping state/fields with owned methods (C#/C++/Py/C)", "3", 98, [&]() {
+        viewer_nav_record_before_move(st); st.view_mode = ViewMode::Classes; viewer_build_layout(st); viewer_fit_view(st, canvas_w, canvas_h); viewer_nav_record_after_move(st);
+    });
+    add_cmd("View: Codepath (Call Graph)", "Left-to-right execution spine with struct READ/MUTATE pills", "4", 97, [&]() {
+        viewer_nav_record_before_move(st); st.view_mode = ViewMode::Codepath; viewer_build_layout(st); viewer_fit_view(st, canvas_w, canvas_h); viewer_nav_record_after_move(st);
     });
     add_cmd("File: Open Project or Index...", "Prospero-style path picker & recent projects", "Ctrl+O", 97, [&]() {
         viewer_request_open_dialog(st);
@@ -273,7 +277,15 @@ void viewer_draw_command_palette(ViewerState &st, float canvas_w, float canvas_h
         });
     }
     add_cmd("Camera: Fit All to View", "Frame entire graph in viewport", "F", 95, [&]() {
+        viewer_nav_record_before_move(st);
         viewer_fit_view(st, canvas_w, canvas_h);
+        viewer_nav_record_after_move(st);
+    });
+    add_cmd("Debug: Toggle Profiler HUD", McProfiler::get().show_hud ? "Currently ON" : "Currently OFF", "F3", 65, [&]() {
+        McProfiler::get().show_hud = !McProfiler::get().show_hud;
+    });
+    add_cmd("Render: Toggle SDF Rects (GPU Instanced)", st.use_sdf_rects ? "Currently ON (SDF)" : "Currently OFF (ImGui LOD)", "", 64, [&]() {
+        st.use_sdf_rects = !st.use_sdf_rects;
     });
 
     /* Prompt & Annotation Verbs */
@@ -464,12 +476,14 @@ void viewer_draw_command_palette(ViewerState &st, float canvas_w, float canvas_h
             fe.run = [&, ci]() {
                 if (ci >= st.containers.size()) return;
                 const auto &c = st.containers[ci];
+                viewer_nav_record_before_move(st);
                 float gw = std::max(1.0f, c.x1 - c.x0), gh = std::max(1.0f, c.y1 - c.y0);
                 float z = std::max(0.42f, std::min(1.05f, std::min((canvas_w - 80.0f) / gw, (canvas_h - 80.0f) / gh)));
                 st.cam.zoom = st.cam.target_zoom = z;
                 st.cam.easing = false;
                 st.cam.pan_x = canvas_w * 0.5f - (c.x0 + c.x1) * 0.5f * z;
                 st.cam.pan_y = canvas_h * 0.5f - (c.y0 + c.y1) * 0.5f * z;
+                viewer_nav_record_after_move(st);
             };
             all.push_back(std::move(fe));
         }

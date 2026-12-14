@@ -1657,67 +1657,76 @@ static WEdge *build_file_graph(Builder *b, uint32_t *out_nedges, double **out_de
 static int louvain_pass(int nn, WEdge *edges, uint32_t ne,
                         double *deg, double m2, double gamma,
                         int *comm, double *com_deg) {
-    if (m2 <= 0 || nn <= 0) return 0;
-    /* adjacency scratch: per-node neighbor weights recomputed by scan
-       (graphs here are small; clarity over speed). */
+    if (m2 <= 0 || nn <= 0 || ne == 0) return 0;
+
+    /* Build O(ne) CSR adjacency list so each iteration is O(ne) instead of O(nn * deg * ne) */
+    uint32_t *off = (uint32_t *)calloc((size_t)nn + 1, sizeof(uint32_t));
+    for (uint32_t e = 0; e < ne; e++) {
+        if ((int)edges[e].a < nn && (int)edges[e].b < nn && edges[e].a != edges[e].b) {
+            off[edges[e].a + 1]++;
+            off[edges[e].b + 1]++;
+        }
+    }
+    for (int i = 0; i < nn; i++) off[i + 1] += off[i];
+    uint32_t total_adj = off[nn];
+    int *adj_to = (int *)xmalloc(sizeof(int) * (total_adj ? total_adj : 1));
+    double *adj_w = (double *)xmalloc(sizeof(double) * (total_adj ? total_adj : 1));
+    uint32_t *cur = (uint32_t *)xmalloc(sizeof(uint32_t) * nn);
+    memcpy(cur, off, sizeof(uint32_t) * nn);
+    for (uint32_t e = 0; e < ne; e++) {
+        int a = (int)edges[e].a, b = (int)edges[e].b;
+        if (a < nn && b < nn && a != b) {
+            uint32_t pa = cur[a]++, pb = cur[b]++;
+            adj_to[pa] = b; adj_w[pa] = edges[e].w;
+            adj_to[pb] = a; adj_w[pb] = edges[e].w;
+        }
+    }
+    free(cur);
+
+    double *cw = (double *)calloc((size_t)nn, sizeof(double));
+    int *touched = (int *)xmalloc(sizeof(int) * nn);
+
     int moves = 0;
-    for (int iter = 0; iter < 100; iter++) {
+    for (int iter = 0; iter < 60; iter++) {
         int moved_this_iter = 0;
         for (int u = 0; u < nn; u++) {
+            uint32_t s0 = off[u], s1 = off[u + 1];
+            if (s0 == s1) continue;
             int cu = comm[u];
-            /* weight from u to each community */
-            /* collect candidate communities of neighbors */
-            int best_c = cu; double best_gain = 0.0;
-            /* remove u first (gain measured against com without u) */
-            /* k_u,in(C) for each C; iterate unique neighbor comms */
-            int seen[1024]; int nseen = 0;
-            for (uint32_t e = 0; e < ne; e++) {
-                int v = -1;
-                if ((int)edges[e].a == u) v = (int)edges[e].b;
-                else if ((int)edges[e].b == u) v = (int)edges[e].a;
-                if (v < 0) continue;
-                int c = comm[v];
-                int dup = 0;
-                for (int k = 0; k < nseen; k++) if (seen[k] == c) { dup = 1; break; }
-                if (!dup && nseen < 1024) seen[nseen++] = c;
+            int nt = 0;
+            for (uint32_t j = s0; j < s1; j++) {
+                int c = comm[adj_to[j]];
+                if (cw[c] == 0.0) touched[nt++] = c;
+                cw[c] += adj_w[j];
             }
-            for (int si = 0; si < nseen; si++) {
-                int C = seen[si];
-                if (C == cu) continue;
-                double kin = 0;
-                for (uint32_t e = 0; e < ne; e++) {
-                    int v = -1;
-                    if ((int)edges[e].a == u) v = (int)edges[e].b;
-                    else if ((int)edges[e].b == u) v = (int)edges[e].a;
-                    if (v >= 0 && comm[v] == C) kin += edges[e].w;
+            double kin_cu = cw[cu];
+            int best_c = cu;
+            double best_gain = 0.0;
+            for (int ti = 0; ti < nt; ti++) {
+                int C = touched[ti];
+                if (C != cu) {
+                    double gain = (cw[C] - kin_cu)
+                        - gamma * deg[u] * (com_deg[C] - (com_deg[cu] - deg[u])) / m2;
+                    if (gain > best_gain + 1e-12) { best_gain = gain; best_c = C; }
                 }
-                double degC_without = com_deg[C] - (0);
-                /* deltaQ removing u from cu and inserting into C:
-                   gain = kin - gamma*deg(u)*deg(C)/m2
-                          - (kin_cu - gamma*deg(u)*deg(cu\ u)/m2 ...)
-                   Standard form: evaluate both placements exactly by
-                   temporarily recomputing. Simplified well-known form:
-                   gain = kin(C) - kin(cu) - gamma*deg(u)*(deg(C)-deg(cu)+deg(u))/m2 */
-                double kin_cu = 0;
-                for (uint32_t e = 0; e < ne; e++) {
-                    int v = -1;
-                    if ((int)edges[e].a == u) v = (int)edges[e].b;
-                    else if ((int)edges[e].b == u) v = (int)edges[e].a;
-                    if (v >= 0 && comm[v] == cu && v != u) kin_cu += edges[e].w;
-                }
-                double gain = (kin - kin_cu)
-                    - gamma * deg[u] * (degC_without - (com_deg[cu] - deg[u])) / m2;
-                if (gain > best_gain + 1e-12) { best_gain = gain; best_c = C; }
+                cw[C] = 0.0;
             }
             if (best_c != cu && best_gain > 0) {
                 com_deg[cu] -= deg[u];
                 com_deg[best_c] += deg[u];
                 comm[u] = best_c;
-                moved_this_iter++; moves++;
+                moved_this_iter++;
+                moves++;
             }
         }
         if (!moved_this_iter) break;
     }
+
+    free(touched);
+    free(cw);
+    free(adj_w);
+    free(adj_to);
+    free(off);
     return moves;
 }
 
@@ -2173,10 +2182,13 @@ int main(int argc, char **argv) {
     Builder b; memset(&b, 0, sizeof(b));
 
     /* Partition files across pluggable language frontends (ASM, Python, ...) vs libclang C/C++. */
-    static const LangFrontend *const k_frontends[] = { &g_fe_asm, &g_fe_python };
-    const size_t k_nfrontends = sizeof(k_frontends) / sizeof(k_frontends[0]);
-    const char **fe_files[2] = { NULL, NULL };
-    uint32_t fe_counts[2] = { 0, 0 };
+    static const LangFrontend *const k_frontends[] = { &g_fe_asm, &g_fe_python, &g_fe_csharp };
+    enum { K_NFRONTENDS = sizeof(k_frontends) / sizeof(k_frontends[0]) };
+    const size_t k_nfrontends = K_NFRONTENDS;
+    const char **fe_files[K_NFRONTENDS];
+    uint32_t fe_counts[K_NFRONTENDS];
+    memset(fe_files, 0, sizeof(fe_files));
+    memset(fe_counts, 0, sizeof(fe_counts));
     for (size_t fi = 0; fi < k_nfrontends; fi++)
         fe_files[fi] = xmalloc((nentries + 1) * sizeof(char *));
 

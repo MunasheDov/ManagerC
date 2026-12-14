@@ -1,4 +1,5 @@
 #include "viewer_state.h"
+#include "mc_prof.h"
 #include "imgui.h"
 #include <SDL.h>
 #include <algorithm>
@@ -267,6 +268,7 @@ static bool node_has_any_notes(const ViewerState &st, int node_idx) {
 }
 
 void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
+    MC_PROF_SCOPE("panel_toolbar");
     bool has_codepath_bar = (st.view_mode == ViewMode::Codepath);
     bool has_bar3 = has_codepath_bar || !st.breadcrumbs.empty() || !st.pinned_nodes.empty();
     float bar_h = has_bar3 ? 92.0f : 64.0f;
@@ -276,33 +278,50 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
     static ViewMode last_tab_mode = ViewMode::FileTU;
     bool mode_changed_ext = (last_tab_mode != st.view_mode);
 
-    ImGui::BeginChild("##tab_strip", ImVec2(320.0f, 28.0f), false, ImGuiWindowFlags_NoScrollbar);
+    ImGui::BeginChild("##tab_strip", ImVec2(390.0f, 28.0f), false, ImGuiWindowFlags_NoScrollbar);
     if (ImGui::BeginTabBar("##views_tabbar", ImGuiTabBarFlags_NoCloseWithMiddleMouseButton)) {
         ImGuiTabItemFlags f_arch = (mode_changed_ext && st.view_mode == ViewMode::FileTU) ? ImGuiTabItemFlags_SetSelected : 0;
         ImGuiTabItemFlags f_st   = (mode_changed_ext && st.view_mode == ViewMode::StructPrimacy) ? ImGuiTabItemFlags_SetSelected : 0;
+        ImGuiTabItemFlags f_cls  = (mode_changed_ext && st.view_mode == ViewMode::Classes) ? ImGuiTabItemFlags_SetSelected : 0;
         ImGuiTabItemFlags f_cp   = (mode_changed_ext && st.view_mode == ViewMode::Codepath) ? ImGuiTabItemFlags_SetSelected : 0;
 
         if (ImGui::BeginTabItem("Architecture", nullptr, f_arch)) {
             if (st.view_mode != ViewMode::FileTU && !mode_changed_ext) {
+                viewer_nav_record_before_move(st);
                 st.view_mode = ViewMode::FileTU;
                 viewer_build_layout(st);
                 viewer_fit_view(st, canvas_w, canvas_h);
+                viewer_nav_record_after_move(st);
             }
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("Structs", nullptr, f_st)) {
             if (st.view_mode != ViewMode::StructPrimacy && !mode_changed_ext) {
+                viewer_nav_record_before_move(st);
                 st.view_mode = ViewMode::StructPrimacy;
                 viewer_build_layout(st);
                 viewer_fit_view(st, canvas_w, canvas_h);
+                viewer_nav_record_after_move(st);
+            }
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Classes", nullptr, f_cls)) {
+            if (st.view_mode != ViewMode::Classes && !mode_changed_ext) {
+                viewer_nav_record_before_move(st);
+                st.view_mode = ViewMode::Classes;
+                viewer_build_layout(st);
+                viewer_fit_view(st, canvas_w, canvas_h);
+                viewer_nav_record_after_move(st);
             }
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("Codepath", nullptr, f_cp)) {
             if (st.view_mode != ViewMode::Codepath && !mode_changed_ext) {
+                viewer_nav_record_before_move(st);
                 st.view_mode = ViewMode::Codepath;
                 viewer_build_layout(st);
                 viewer_fit_view(st, canvas_w, canvas_h);
+                viewer_nav_record_after_move(st);
             }
             ImGui::EndTabItem();
         }
@@ -452,7 +471,11 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
 
     ImGui::TextDisabled("%.0f%%", st.cam.zoom * 100.0f);
     ImGui::SameLine();
-    if (ImGui::SmallButton("Fit")) viewer_fit_view(st, canvas_w, canvas_h);
+    if (ImGui::SmallButton("Fit")) {
+        viewer_nav_record_before_move(st);
+        viewer_fit_view(st, canvas_w, canvas_h);
+        viewer_nav_record_after_move(st);
+    }
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Fit all to view (F)");
     if (st.view_mode == ViewMode::FileTU) {
         ImGui::SameLine();
@@ -480,14 +503,14 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
     }
 
     int distinct_langs = 0;
-    for (int l = 1; l <= 4; l++) if (st.lang_counts[l] > 0) distinct_langs++;
+    for (int l = 1; l <= 5; l++) if (st.lang_counts[l] > 0) distinct_langs++;
     if (distinct_langs >= 2) {
         ImGui::SameLine();
         const char *cur_l = (st.active_lang == 0) ? "All Langs" : viewer_lang_name((LangKind)st.active_lang);
         ImGui::SetNextItemWidth(92.0f);
         if (ImGui::BeginCombo("##lang_filter", cur_l)) {
             if (ImGui::Selectable("All Langs", st.active_lang == 0)) st.active_lang = 0;
-            for (int l = 1; l <= 4; l++) {
+            for (int l = 1; l <= 5; l++) {
                 if (st.lang_counts[l] == 0) continue;
                 char llbl[48];
                 snprintf(llbl, sizeof(llbl), "%s (%d)", viewer_lang_name((LangKind)l), st.lang_counts[l]);
@@ -498,6 +521,9 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Filter view by programming language");
     }
 
+    ImGui::SameLine(); ImGui::TextDisabled("|"); ImGui::SameLine();
+    ImGui::Checkbox("SDF", &st.use_sdf_rects);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Alternative GPU instanced SDF rounded-rectangle renderer");
     ImGui::SameLine(); ImGui::TextDisabled("|"); ImGui::SameLine();
     if (ImGui::SmallButton("Save Pins")) {
         bool ok = viewer_save_pins(st, viewer_pins_path(st));
@@ -648,48 +674,71 @@ static void draw_real_source_box(ViewerState &st, uint32_t file_idx, uint32_t fn
     uint32_t sel_lo = has_sel ? std::min(st.sel_line_a, st.sel_line_b ? st.sel_line_b : st.sel_line_a) : 0;
     uint32_t sel_hi = has_sel ? std::max(st.sel_line_a, st.sel_line_b ? st.sel_line_b : st.sel_line_a) : 0;
 
-    ImGui::BeginChild("##real_src", ImVec2(0, height), true, ImGuiWindowFlags_HorizontalScrollbar);
-    if (st.code_font) ImGui::PushFont(st.code_font);
-    FILE *f = fopen(st.idx.files[file_idx].path, "r");
-    if (f) {
-        char lbuf[1024];
-        uint32_t ln = 0;
-        while (fgets(lbuf, sizeof(lbuf), f)) {
-            ln++;
-            if (ln >= start_ln && ln <= end_ln) {
-                size_t ll = strlen(lbuf);
-                while (ll > 0 && (lbuf[ll - 1] == '\n' || lbuf[ll - 1] == '\r')) lbuf[--ll] = '\0';
-                if (allow_line_select) {
-                    char row_txt[1088];
-                    snprintf(row_txt, sizeof(row_txt), "%4u | %s", ln, lbuf);
-                    bool in_sel = (has_sel && ln >= sel_lo && ln <= sel_hi);
-                    ImGui::PushID((int)ln);
-                    if (ImGui::Selectable(row_txt, in_sel, ImGuiSelectableFlags_SpanAllColumns)) {
-                        if (ImGui::GetIO().KeyShift && has_sel) {
-                            st.sel_line_b = ln;
-                        } else if (has_sel && sel_lo == ln && sel_hi == ln) {
-                            st.sel_line_a = st.sel_line_b = 0;
-                        } else {
-                            st.sel_src_file = file_idx;
-                            st.sel_src_fn = fn_idx;
-                            st.sel_line_a = st.sel_line_b = ln;
-                        }
-                    }
-                    ImGui::PopID();
-                } else {
-                    ImGui::Text("%4u | %s", ln, lbuf);
+    /* Cache extracted source lines so we don't fopen() + read disk on every frame */
+    static std::string s_cache_path;
+    static uint32_t s_cache_s = 0, s_cache_e = 0;
+    static bool s_cache_ok = false;
+    static std::vector<std::pair<uint32_t, std::string>> s_cache_lines;
+    const char *fpath = st.idx.files[file_idx].path;
+    if (s_cache_path != fpath || s_cache_s != start_ln || s_cache_e != end_ln) {
+        s_cache_path = fpath;
+        s_cache_s = start_ln;
+        s_cache_e = end_ln;
+        s_cache_lines.clear();
+        FILE *f = fopen(fpath, "r");
+        s_cache_ok = (f != nullptr);
+        if (f) {
+            char lbuf[1024];
+            uint32_t ln = 0;
+            while (fgets(lbuf, sizeof(lbuf), f)) {
+                ln++;
+                if (ln > end_ln) break;
+                if (ln >= start_ln) {
+                    size_t ll = strlen(lbuf);
+                    while (ll > 0 && (lbuf[ll - 1] == '\n' || lbuf[ll - 1] == '\r')) lbuf[--ll] = '\0';
+                    s_cache_lines.emplace_back(ln, std::string(lbuf, ll));
                 }
             }
+            fclose(f);
         }
-        fclose(f);
+    }
+
+    ImGui::BeginChild("##real_src", ImVec2(0, height), true, ImGuiWindowFlags_HorizontalScrollbar);
+    if (st.code_font) ImGui::PushFont(st.code_font);
+    if (s_cache_ok) {
+        for (const auto &kv : s_cache_lines) {
+            uint32_t ln = kv.first;
+            const std::string &ltxt = kv.second;
+            if (allow_line_select) {
+                char row_txt[1088];
+                snprintf(row_txt, sizeof(row_txt), "%4u | %s", ln, ltxt.c_str());
+                bool in_sel = (has_sel && ln >= sel_lo && ln <= sel_hi);
+                ImGui::PushID((int)ln);
+                if (ImGui::Selectable(row_txt, in_sel, ImGuiSelectableFlags_SpanAllColumns)) {
+                    if (ImGui::GetIO().KeyShift && has_sel) {
+                        st.sel_line_b = ln;
+                    } else if (has_sel && sel_lo == ln && sel_hi == ln) {
+                        st.sel_line_a = st.sel_line_b = 0;
+                    } else {
+                        st.sel_src_file = file_idx;
+                        st.sel_src_fn = fn_idx;
+                        st.sel_line_a = st.sel_line_b = ln;
+                    }
+                }
+                ImGui::PopID();
+            } else {
+                ImGui::Text("%4u | %s", ln, ltxt.c_str());
+            }
+        }
     } else {
-        ImGui::TextDisabled("Cannot open %s", st.idx.files[file_idx].path);
+        ImGui::TextDisabled("Cannot open %s", fpath);
     }
     if (st.code_font) ImGui::PopFont();
     ImGui::EndChild();
 }
 
 void viewer_draw_inspector(ViewerState &st) {
+    MC_PROF_SCOPE("panel_inspector");
     ImGui::Text("Inspector");
     if (st.selected_node >= 0 && st.selected_node < (int)st.nodes.size()) {
         ImGui::SameLine();
@@ -698,10 +747,12 @@ void viewer_draw_inspector(ViewerState &st) {
         if (!st.nodes[st.selected_node].is_struct) {
             ImGui::SameLine();
             if (ImGui::SmallButton("Trace Codepath")) {
+                viewer_nav_record_before_move(st);
                 st.codepath_root_fn = st.nodes[st.selected_node].row_idx;
                 st.view_mode = ViewMode::Codepath;
                 viewer_build_layout(st);
                 viewer_fit_view(st, st.last_canvas_w, st.last_canvas_h);
+                viewer_nav_record_after_move(st);
             }
         }
     }
@@ -720,6 +771,22 @@ void viewer_draw_inspector(ViewerState &st) {
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.68f, 0.86f, 0.78f, 1.0f));
                 ImGui::TextWrapped("%s", sdoc.c_str());
                 ImGui::PopStyleColor();
+                const auto &refs = st.nodes[st.selected_node].doc_refs;
+                if (!refs.empty()) {
+                    bool any_link = false;
+                    for (size_t ri = 0; ri < refs.size(); ri++) {
+                        int target_ni = viewer_find_symbol_node(st, refs[ri].c_str());
+                        if (target_ni < 0) continue;
+                        if (any_link) ImGui::SameLine();
+                        else { ImGui::TextDisabled("See:"); ImGui::SameLine(); }
+                        any_link = true;
+                        ImGui::PushID(45000 + (int)ri);
+                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.24f, 0.34f, 1.0f));
+                        if (ImGui::SmallButton(refs[ri].c_str())) viewer_select_node(st, target_ni, true);
+                        ImGui::PopStyleColor();
+                        ImGui::PopID();
+                    }
+                }
             }
             if (n.mt_hazard && !n.mt_threads.empty()) {
                 std::string th_list;
@@ -750,7 +817,9 @@ void viewer_draw_inspector(ViewerState &st) {
                     uint32_t fi = sr.field_start + k;
                     if (fi >= st.idx.field_count) break;
                     const FieldRow &fr = st.idx.fields[fi];
-                    if (valid_layout && fr.offset > cursor) {
+                    bool is_const_f = (fr.size_bytes == 0 && strstr(fr.type_spelling, "[const]") != nullptr);
+                    bool is_stat_f  = (fr.size_bytes == 0 && strstr(fr.type_spelling, "[static]") != nullptr);
+                    if (valid_layout && !is_const_f && !is_stat_f && fr.offset > cursor) {
                         ImGui::TableNextRow();
                         ImGui::TableSetColumnIndex(0);
                         ImGui::TextColored(ImVec4(0.95f, 0.65f, 0.35f, 1.0f), "[padding]");
@@ -760,11 +829,19 @@ void viewer_draw_inspector(ViewerState &st) {
                     ImGui::TableNextRow();
                     ImGui::TableSetColumnIndex(0);
                     bool sel = (st.note_field_idx == fi);
+                    if (is_const_f || is_stat_f) ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.76f, 0.74f, 0.62f, 0.90f));
                     if (ImGui::Selectable(fr.name, sel, ImGuiSelectableFlags_SpanAllColumns))
                         st.note_field_idx = sel ? INDEX_INVALID_IDX : fi;
-                    ImGui::TableSetColumnIndex(1); ImGui::TextUnformatted(fr.type_spelling);
+                    if (is_const_f || is_stat_f) ImGui::PopStyleColor();
+                    ImGui::TableSetColumnIndex(1);
+                    if (is_const_f || is_stat_f) ImGui::TextDisabled("%s", fr.type_spelling);
+                    else ImGui::TextUnformatted(fr.type_spelling);
                     ImGui::TableSetColumnIndex(2);
-                    if (valid_layout) {
+                    if (is_const_f) {
+                        ImGui::TextColored(ImVec4(0.86f, 0.74f, 0.42f, 0.90f), "CONST");
+                    } else if (is_stat_f) {
+                        ImGui::TextColored(ImVec4(0.62f, 0.76f, 0.92f, 0.90f), "STATIC");
+                    } else if (valid_layout) {
                         if (fr.is_bitfield) ImGui::Text("+%u/:%ub", fr.offset, fr.bitfield_width);
                         else ImGui::Text("+%u/%uB", fr.offset, fr.size_bytes);
                         uint32_t sz = fr.is_bitfield ? ((fr.bitfield_width + 7u) / 8u) : fr.size_bytes;
@@ -832,6 +909,22 @@ void viewer_draw_inspector(ViewerState &st) {
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.68f, 0.86f, 0.78f, 1.0f));
                 ImGui::TextWrapped("%s", fdoc.c_str());
                 ImGui::PopStyleColor();
+                const auto &refs = st.nodes[st.selected_node].doc_refs;
+                if (!refs.empty()) {
+                    bool any_link = false;
+                    for (size_t ri = 0; ri < refs.size(); ri++) {
+                        int target_ni = viewer_find_symbol_node(st, refs[ri].c_str());
+                        if (target_ni < 0) continue;
+                        if (any_link) ImGui::SameLine();
+                        else { ImGui::TextDisabled("See:"); ImGui::SameLine(); }
+                        any_link = true;
+                        ImGui::PushID(46000 + (int)ri);
+                        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.24f, 0.34f, 1.0f));
+                        if (ImGui::SmallButton(refs[ri].c_str())) viewer_select_node(st, target_ni, true);
+                        ImGui::PopStyleColor();
+                        ImGui::PopID();
+                    }
+                }
             }
             draw_flow_links(st, st.selected_node);
             ImGui::Spacing();
@@ -927,34 +1020,32 @@ void viewer_draw_inspector(ViewerState &st) {
             }
         }
     } else {
-        int unused_cnt = 0;
-        for (const auto &n : st.nodes) if (n.is_unused) unused_cnt++;
         ImGui::TextDisabled("Codebase Overview  (Right-click any node/edge to annotate)");
         ImGui::Text("%u files  |  %u structs  |  %u funcs (%d unused)",
-                    st.idx.file_count, st.idx.struct_count, st.idx.function_count, unused_cnt);
+                    st.idx.file_count, st.idx.struct_count, st.idx.function_count, st.cached_unused_count);
         ImGui::Spacing();
 
-        ImGui::TextDisabled("Entry Points:");
-        for (size_t i = 0; i < st.nodes.size(); i++) {
-            if (st.nodes[i].role == NodeRole::EntryPoint) {
-                ImGui::PushID((int)i + 30000);
+        const auto &ep_nodes = st.cached_entry_points;
+        if (!ep_nodes.empty()) {
+            ImGui::TextDisabled("Entry Points (%zu):", ep_nodes.size());
+            size_t ep_lim = std::min<size_t>(ep_nodes.size(), 10);
+            for (size_t k = 0; k < ep_lim; k++) {
+                int ni = ep_nodes[k];
+                ImGui::PushID(ni + 30000);
                 char lbl[128];
-                snprintf(lbl, sizeof(lbl), "%s (%s, %dL)", viewer_node_name(st, (int)i),
-                         viewer_node_file_base(st, (int)i), st.nodes[i].loc);
-                if (ImGui::SmallButton(lbl)) viewer_select_node(st, (int)i, true);
+                snprintf(lbl, sizeof(lbl), "%s (%s, %dL)", viewer_node_name(st, ni),
+                         viewer_node_file_base(st, ni), st.nodes[ni].loc);
+                if (ImGui::SmallButton(lbl)) viewer_select_node(st, ni, true);
                 ImGui::PopID();
             }
+            if (ep_nodes.size() > ep_lim)
+                ImGui::TextDisabled("... +%zu more (use Ctrl+K)", ep_nodes.size() - ep_lim);
+            ImGui::Spacing();
         }
-        ImGui::Spacing();
 
-        std::vector<int> s_nodes;
-        for (size_t i = 0; i < st.nodes.size(); i++)
-            if (st.nodes[i].is_struct) s_nodes.push_back((int)i);
+        const auto &s_nodes = st.cached_top_structs;
         if (!s_nodes.empty()) {
             ImGui::TextDisabled("Key Structs (by size):");
-            std::sort(s_nodes.begin(), s_nodes.end(), [&](int a, int b) {
-                return st.idx.structs[st.nodes[a].row_idx].size_bytes > st.idx.structs[st.nodes[b].row_idx].size_bytes;
-            });
             ImGui::BeginChild("##top_structs", ImVec2(0, 220), true);
             for (size_t k = 0; k < std::min<size_t>(s_nodes.size(), 12); k++) {
                 int ni = s_nodes[k];

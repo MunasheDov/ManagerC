@@ -1,4 +1,6 @@
 #include "viewer_state.h"
+#include "mc_prof.h"
+#include "sdf_renderer.h"
 #include "imgui.h"
 #include "imgui_impl_sdl2.h"
 #include "imgui_impl_opengl3.h"
@@ -70,9 +72,17 @@ static std::string shell_quote(const std::string &s) {
 
 static bool skip_scan_dir(const fs::path &root_dir, const std::string &name) {
     if (name == ".git" || name == "build" || name == "bin" ||
-        name == "third_party" || name == "node_modules") return true;
+        name == "third_party" || name == "node_modules" ||
+        name == "Library" || name == "Temp" || name == "Obj" ||
+        name == "Logs" || name == "UserSettings" || name == "steamworks-sdk") return true;
     std::error_code ec;
     if (name == "samples" && fs::is_directory(root_dir / "src", ec)) return true;
+    /* In Unity projects (has Assets/), skip vendored Asset Store / plugin folders by default */
+    if (fs::is_directory(root_dir / "Assets", ec)) {
+        if (name == "_Packages" || name == "Plugins" || name == "unity-ui-extensions" ||
+            name == "IngameDebugConsole" || name == "ShaderControl" || name == "Packages")
+            return true;
+    }
     return false;
 }
 
@@ -92,7 +102,7 @@ static bool is_index_fresh(const fs::path &dir, const fs::path &marshal_path) {
             if (ext == ".c" || ext == ".cpp" || ext == ".cc" || ext == ".cxx" ||
                 ext == ".h" || ext == ".hpp" ||
                 ext == ".asm" || ext == ".inc" || ext == ".s" || ext == ".S" ||
-                ext == ".uasm" || ext == ".py") {
+                ext == ".uasm" || ext == ".py" || ext == ".cs") {
                 auto ft = it->last_write_time(ec);
                 if (!ec && ft > idx_time) return false;
             }
@@ -129,7 +139,7 @@ static bool build_introspect_cmd(const char *argv0, const std::string &dir_str,
             std::string ext = it->path().extension().string();
             if (ext == ".c" || ext == ".cpp" || ext == ".cc" || ext == ".cxx" ||
                 ext == ".asm" || ext == ".inc" || ext == ".s" || ext == ".S" ||
-                ext == ".uasm" || ext == ".py") {
+                ext == ".uasm" || ext == ".py" || ext == ".cs") {
                 src_files.push_back(it->path().string());
             } else if (ext == ".h" || ext == ".hpp") {
                 h_files.push_back(it->path().string());
@@ -324,6 +334,7 @@ static bool load_index_into_state(ViewerState &st, const std::string &index_path
         return false;
     }
 
+    viewer_stop_prewarm();
     core_free(&st.idx);
     st.idx = next_idx;
     st.index_path = index_path;
@@ -336,6 +347,8 @@ static bool load_index_into_state(ViewerState &st, const std::string &index_path
     st.selected_sid.clear();
     st.recent_sids.clear();
     st.breadcrumbs.clear();
+    st.nav_history.clear();
+    st.nav_pos = -1;
     st.pinned_nodes.clear();
     st.orphaned_pins = 0;
     st.highlight_path.clear();
@@ -358,6 +371,7 @@ static bool load_index_into_state(ViewerState &st, const std::string &index_path
     }
     update_window_title(window, st);
     if (record_recent && !recent_entry.empty()) viewer_add_recent(st, recent_entry);
+    viewer_start_prewarm(st);
     return true;
 }
 
@@ -414,6 +428,84 @@ static bool open_project_or_index(ViewerState &st, const char *argv0, const std:
                                  window, canvas_w, canvas_h, record_recent, out_err);
 }
 
+static void draw_profiler_hud(const ViewerState &st, float canvas_w) {
+    McProfiler &p = McProfiler::get();
+    if (!p.show_hud) return;
+
+    ImGuiViewport *vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + std::max(16.0f, canvas_w - 390.0f), vp->Pos.y + 58.0f),
+                            ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(380.0f, 0.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowBgAlpha(0.90f);
+    if (!ImGui::Begin("Profiler (F3)###mc_prof_hud", &p.show_hud,
+                      ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
+        ImGui::End();
+        return;
+    }
+
+    double fps = (p.ema_frame_ms > 0.001) ? (1000.0 / p.ema_frame_ms) : 0.0;
+    ImVec4 fps_col = (p.ema_frame_ms <= 8.0) ? ImVec4(0.42f, 0.88f, 0.56f, 1.0f)
+                   : (p.ema_frame_ms <= 16.6) ? ImVec4(0.95f, 0.78f, 0.35f, 1.0f)
+                                              : ImVec4(0.96f, 0.38f, 0.38f, 1.0f);
+    ImGui::TextColored(fps_col, "CPU: %.2f ms  (EMA %.2f ms | %.0f FPS)",
+                       p.last_frame_ms, p.ema_frame_ms, fps);
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Reset Peaks")) p.reset_peaks();
+
+    ImGui::TextDisabled("Max: %.2f ms  |  %zu nodes, %zu containers, %zu edges",
+                        p.max_frame_ms, st.nodes.size(), st.containers.size(), st.agg_edges.size());
+    if (st.use_sdf_rects && sdf_renderer_available()) {
+        ImGui::TextColored(ImVec4(0.50f, 0.85f, 1.0f, 1.0f), "Renderer: GPU SDF (%d rects / %d batches)",
+                           sdf_last_frame_rects(), sdf_last_frame_batches());
+    } else {
+        ImGui::TextDisabled("Renderer: ImGui LOD");
+    }
+
+    /* Ordered ring buffer for sparkline */
+    float ordered[McProfiler::HIST_LEN];
+    for (int i = 0; i < McProfiler::HIST_LEN; i++) {
+        ordered[i] = p.frame_hist[(p.hist_pos + i) % McProfiler::HIST_LEN];
+    }
+    ImGui::PlotLines("##prof_plot", ordered, McProfiler::HIST_LEN, 0,
+                     "CPU ms / frame (0..33ms)", 0.0f, 33.3f, ImVec2(360.0f, 48.0f));
+
+    if (ImGui::BeginTable("##prof_zones", 5,
+                          ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg |
+                          ImGuiTableFlags_SizingFixedFit)) {
+        ImGui::TableSetupColumn("Zone",  ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("Last",  ImGuiTableColumnFlags_WidthFixed, 54.0f);
+        ImGui::TableSetupColumn("EMA",   ImGuiTableColumnFlags_WidthFixed, 54.0f);
+        ImGui::TableSetupColumn("Max",   ImGuiTableColumnFlags_WidthFixed, 54.0f);
+        ImGui::TableSetupColumn("Calls", ImGuiTableColumnFlags_WidthFixed, 40.0f);
+        ImGui::TableHeadersRow();
+
+        int order[McProfiler::MAX_ZONES];
+        for (int i = 0; i < p.n_zones; i++) order[i] = i;
+        std::sort(order, order + p.n_zones, [&](int a, int b) {
+            return p.zones[a].ema_ms > p.zones[b].ema_ms;
+        });
+        for (int k = 0; k < p.n_zones; k++) {
+            const McProfZone &z = p.zones[order[k]];
+            if (z.last_calls == 0 && z.ema_ms < 0.01 && z.max_ms < 0.05) continue;
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::TextUnformatted(z.name);
+            ImGui::TableSetColumnIndex(1);
+            ImGui::Text("%.2f", z.last_ms);
+            ImGui::TableSetColumnIndex(2);
+            if (z.ema_ms >= 5.0) ImGui::TextColored(ImVec4(0.96f, 0.42f, 0.42f, 1.0f), "%.2f", z.ema_ms);
+            else if (z.ema_ms >= 1.5) ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.35f, 1.0f), "%.2f", z.ema_ms);
+            else ImGui::Text("%.2f", z.ema_ms);
+            ImGui::TableSetColumnIndex(3);
+            ImGui::TextDisabled("%.2f", z.max_ms);
+            ImGui::TableSetColumnIndex(4);
+            ImGui::TextDisabled("%d", z.last_calls);
+        }
+        ImGui::EndTable();
+    }
+    ImGui::End();
+}
+
 int main(int argc, char **argv) {
     const char *path = nullptr;
     const char *script_path = nullptr;
@@ -464,6 +556,7 @@ int main(int argc, char **argv) {
             return 1;
         }
         int rc = run_headless_check(st);
+        viewer_stop_prewarm();
         core_free(&st.idx);
         return rc;
     }
@@ -476,11 +569,11 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    const char *glsl_version = "#version 130";
+    const char *glsl_version = "#version 330 core";
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, 0);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
-    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
 
     SDL_Window *window = SDL_CreateWindow(
@@ -535,6 +628,7 @@ int main(int argc, char **argv) {
 
     ImGui_ImplSDL2_InitForOpenGL(window, gl_ctx);
     ImGui_ImplOpenGL3_Init(glsl_version);
+    sdf_renderer_init();
     update_window_title(window, st);
     if (!loaded_initial) {
         viewer_request_open_dialog(st);
@@ -545,15 +639,30 @@ int main(int argc, char **argv) {
     double last_watch_poll = 0.0;
     bool watch_paused_on_err = false;
     while (running) {
+        McProfiler::get().begin_frame();
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
             ImGui_ImplSDL2_ProcessEvent(&ev);
             if (ev.type == SDL_QUIT) running = false;
+            if (ev.type == SDL_MOUSEBUTTONDOWN) {
+                if (ev.button.button == SDL_BUTTON_X1) {
+                    viewer_nav_back(st);
+                } else if (ev.button.button == SDL_BUTTON_X2) {
+                    viewer_nav_forward(st);
+                }
+            }
             if (ev.type == SDL_KEYDOWN) {
                 SDL_Keycode k = ev.key.keysym.sym;
                 bool ctrl = (ev.key.keysym.mod & KMOD_CTRL) != 0;
                 bool shift = (ev.key.keysym.mod & KMOD_SHIFT) != 0;
-                if ((k == SDLK_k && ctrl) || (k == SDLK_p && ctrl && shift)) {
+                bool alt = (ev.key.keysym.mod & KMOD_ALT) != 0;
+                if (k == SDLK_LEFT && alt) {
+                    viewer_nav_back(st);
+                } else if (k == SDLK_RIGHT && alt) {
+                    viewer_nav_forward(st);
+                } else if (k == SDLK_F3) {
+                    McProfiler::get().show_hud = !McProfiler::get().show_hud;
+                } else if ((k == SDLK_k && ctrl) || (k == SDLK_p && ctrl && shift)) {
                     viewer_request_command_palette(st);
                 } else if (k == SDLK_o && ctrl) {
                     viewer_request_open_dialog(st);
@@ -571,26 +680,41 @@ int main(int argc, char **argv) {
                             running = false;
                         }
                     } else if (k == SDLK_1) {
+                        viewer_nav_record_before_move(st);
                         st.view_mode = ViewMode::FileTU;
                         viewer_build_layout(st);
                         int w, h; SDL_GetWindowSize(window, &w, &h);
                         viewer_fit_view(st, (float)w - 440.0f, (float)h - 60.0f);
+                        viewer_nav_record_after_move(st);
                     } else if (k == SDLK_2) {
+                        viewer_nav_record_before_move(st);
                         st.view_mode = ViewMode::StructPrimacy;
                         viewer_build_layout(st);
                         int w, h; SDL_GetWindowSize(window, &w, &h);
                         viewer_fit_view(st, (float)w - 440.0f, (float)h - 60.0f);
+                        viewer_nav_record_after_move(st);
                     } else if (k == SDLK_3) {
+                        viewer_nav_record_before_move(st);
+                        st.view_mode = ViewMode::Classes;
+                        viewer_build_layout(st);
+                        int w, h; SDL_GetWindowSize(window, &w, &h);
+                        viewer_fit_view(st, (float)w - 440.0f, (float)h - 60.0f);
+                        viewer_nav_record_after_move(st);
+                    } else if (k == SDLK_4) {
+                        viewer_nav_record_before_move(st);
                         st.view_mode = ViewMode::Codepath;
                         viewer_build_layout(st);
                         int w, h; SDL_GetWindowSize(window, &w, &h);
                         viewer_fit_view(st, (float)w - 440.0f, (float)h - 60.0f);
+                        viewer_nav_record_after_move(st);
                     } else if (k == SDLK_e) st.show_all_edges = !st.show_all_edges;
                     else if (k == SDLK_SLASH) st.focus_search = true;
                     else if (k == SDLK_f) {
+                        viewer_nav_record_before_move(st);
                         int w, h;
                         SDL_GetWindowSize(window, &w, &h);
                         viewer_fit_view(st, (float)w - 380.0f, (float)h - 60.0f);
+                        viewer_nav_record_after_move(st);
                     } else if (k == SDLK_c && ctrl) {
                         viewer_rebuild_prompt(st);
                         if (!st.packed_prompt.empty()) {
@@ -606,6 +730,7 @@ int main(int argc, char **argv) {
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplSDL2_NewFrame();
         ImGui::NewFrame();
+        sdf_begin_frame(io.DisplaySize.x, io.DisplaySize.y);
 
         ImGuiViewport *vp = ImGui::GetMainViewport();
         ImGui::SetNextWindowPos(vp->Pos);
@@ -664,6 +789,8 @@ int main(int argc, char **argv) {
 
         ImGui::End();
         ImGui::PopStyleVar(2);
+
+        draw_profiler_hud(st, canvas_w);
 
         /* Check if background indexer finished and hot-swap cleanly */
         if (st.bg_indexing && bg_indexer.finished.load()) {
@@ -731,11 +858,15 @@ int main(int argc, char **argv) {
             }
         }
 
-        ImGui::Render();
-        glViewport(0, 0, (int)io.DisplaySize.x, (int)io.DisplaySize.y);
-        glClearColor(0.07f, 0.08f, 0.10f, 1.0f);
-        glClear(GL_COLOR_BUFFER_BIT);
-        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+        {
+            MC_PROF_SCOPE("imgui_render_gl");
+            ImGui::Render();
+            glViewport(0, 0, (int)io.DisplaySize.x, (int)io.DisplaySize.y);
+            glClearColor(0.07f, 0.08f, 0.10f, 1.0f);
+            glClear(GL_COLOR_BUFFER_BIT);
+            ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+        }
+        McProfiler::get().end_frame();
 
         /* Execute one script step per frame after rendering (so screenshots capture the rendered frame) */
         if (script.active) {
@@ -758,10 +889,14 @@ int main(int argc, char **argv) {
                 } else if (cmd == "mode") {
                     std::string m; iss >> m;
                     if (m == "struct") st.view_mode = ViewMode::StructPrimacy;
+                    else if (m == "classes" || m == "class") st.view_mode = ViewMode::Classes;
                     else if (m == "codepath") st.view_mode = ViewMode::Codepath;
                     else st.view_mode = ViewMode::FileTU;
+                    McProfiler::get().begin_frame();
                     viewer_build_layout(st);
                     viewer_fit_view(st, canvas_w, canvas_h);
+                    McProfiler::get().end_frame();
+                    McProfiler::get().dump(stdout, ("switch_to_" + m).c_str());
                 } else if (cmd == "target") {
                     std::string tname; iss >> tname;
                     st.active_target = -1;
@@ -871,6 +1006,15 @@ int main(int argc, char **argv) {
                     snprintf(st.open_dialog_buf, sizeof(st.open_dialog_buf), "%s", txt.c_str());
                     st.open_dialog_dropdown = true;
                     st.open_dialog_refocus = true;
+                } else if (cmd == "dump_prof") {
+                    std::string tag; iss >> tag;
+                    McProfiler::get().dump(stdout, tag.empty() ? "script" : tag.c_str());
+                } else if (cmd == "prof_hud") {
+                    int v = 1; iss >> v;
+                    McProfiler::get().show_hud = (v != 0);
+                } else if (cmd == "sdf") {
+                    int v = 1; iss >> v;
+                    st.use_sdf_rects = (v != 0);
                 } else if (cmd == "quit") {
                     running = false;
                 }
@@ -882,6 +1026,8 @@ int main(int argc, char **argv) {
         SDL_GL_SwapWindow(window);
     }
 
+    viewer_stop_prewarm();
+    sdf_renderer_shutdown();
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplSDL2_Shutdown();
     ImGui::DestroyContext();
