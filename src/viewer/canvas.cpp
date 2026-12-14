@@ -189,7 +189,7 @@ static void draw_note_pill(ImDrawList *dl, ImFont *font, float font_sz, ImVec2 t
 
 static void draw_curved_edge(ImDrawList *dl, ImVec2 p0, ImVec2 p1, ImU32 col, float thick, bool dashed,
                              const char *label, bool show_arrow, const char *note_pill = nullptr,
-                             ImFont *pill_font = nullptr, float progress = 1.0f) {
+                             ImFont *pill_font = nullptr, float progress = 1.0f, bool severed = false) {
     float dx = p1.x - p0.x, dy = p1.y - p0.y;
     float dist = std::hypot(dx, dy);
     if (dist < 2.0f || progress <= 0.01f) return;
@@ -233,7 +233,14 @@ static void draw_curved_edge(ImDrawList *dl, ImVec2 p0, ImVec2 p1, ImU32 col, fl
 
     if (progress < 0.96f && progress > 0.04f) {
         /* Subtle glowing tip while sprouting into or retracting out of existence */
-        dl->AddCircleFilled(dp1, std::max(2.2f, thick * 1.35f), col);
+        dl->AddCircleFilled(dp1, std::max(2.6f, thick * 1.6f), col);
+    }
+    if (severed && progress > 0.35f) {
+        /* Crisp 'X' sever mark at midpoint for removed connections */
+        float xr = std::max(4.5f, thick * 2.2f);
+        dl->AddCircleFilled(mid, xr + 2.5f, IM_COL32(20, 14, 16, 225));
+        dl->AddLine(ImVec2(mid.x - xr, mid.y - xr), ImVec2(mid.x + xr, mid.y + xr), col, std::max(2.0f, thick));
+        dl->AddLine(ImVec2(mid.x - xr, mid.y + xr), ImVec2(mid.x + xr, mid.y - xr), col, std::max(2.0f, thick));
     }
 
     bool has_note = (note_pill && note_pill[0] && progress > 0.65f);
@@ -974,6 +981,11 @@ void viewer_draw_canvas(ViewerState &st) {
                 st.timeline.file_flash[fi] = 0.0f;
             }
         }
+        if (st.timeline.edge_anim_t < 1.0f) {
+            float dt_speed = (st.timeline.playing && st.timeline.play_speed >= 4.0f) ? 3.6f : 2.1f;
+            st.timeline.edge_anim_t = std::min(1.0f, st.timeline.edge_anim_t + io.DeltaTime * dt_speed);
+            st.timeline.animating = true;
+        }
         /* Advance & prune floating markers */
         for (size_t fi = 0; fi < st.timeline.floaters.size(); ) {
             st.timeline.floaters[fi].age += io.DeltaTime;
@@ -1386,12 +1398,14 @@ void viewer_draw_canvas(ViewerState &st) {
                                  incident ? elbl : nullptr, incident, nullptr, sf, edge_prog);
             }
         }
+        const float tl_ea_smooth = st.timeline.edge_anim_t * st.timeline.edge_anim_t * (3.0f - 2.0f * st.timeline.edge_anim_t);
         if (st.show_file_edges && !st.file_agg_edges.empty() &&
             (diff_macro_edges ||
              ((st.view_mode == ViewMode::Buoyancy) ? (edge_hov_c >= 0)
                                                    : (st.cluster_edges.empty() || edge_hov_c >= 0)))) {
             int idle_drawn = 0;
-            for (const auto &fe : st.file_agg_edges) {
+            for (size_t fei = 0; fei < st.file_agg_edges.size(); fei++) {
+                const auto &fe = st.file_agg_edges[fei];
                 const auto &ca = st.containers[fe.from_container];
                 const auto &cb = st.containers[fe.to_container];
                 bool in_a = viewer_container_in_active_target(st, ca);
@@ -1401,27 +1415,30 @@ void viewer_draw_canvas(ViewerState &st) {
                 uint32_t fa = container_file_idx(ca), fb = container_file_idx(cb);
                 float edge_prog = 1.0f;
                 bool edge_dim = false;
-                bool diff_touched_a = false, diff_touched_b = false;
+                uint8_t fed = 0;
                 if (tl_active) {
                     float a_al = (fa < st.timeline.file_alpha.size()) ? st.timeline.file_alpha[fa] : 1.0f;
                     float b_al = (fb < st.timeline.file_alpha.size()) ? st.timeline.file_alpha[fb] : 1.0f;
                     edge_prog = std::min(a_al, b_al);
                     if (edge_prog < 0.02f) continue;
-                    diff_touched_a = (fa < st.timeline.file_touched.size() && st.timeline.file_touched[fa] != 0);
-                    diff_touched_b = (fb < st.timeline.file_touched.size() && st.timeline.file_touched[fb] != 0);
-                    if ((st.timeline.dim_unaffected || st.color_lens == ColorLens::DiffStatus) &&
-                        !diff_touched_a && !diff_touched_b) edge_dim = true;
+                    if (st.timeline.node_deltas_ready && fei < st.timeline.file_edge_deltas.size())
+                        fed = st.timeline.file_edge_deltas[fei];
+                    bool ta = (fa < st.timeline.file_touched.size() && st.timeline.file_touched[fa] != 0);
+                    bool tb = (fb < st.timeline.file_touched.size() && st.timeline.file_touched[fb] != 0);
+                    if ((st.timeline.dim_unaffected || st.color_lens == ColorLens::DiffStatus) && !ta && !tb)
+                        edge_dim = true;
                 } else if (diff_macro_edges) {
-                    diff_touched_a = (fa < st.file_changed.size() && st.file_changed[fa] != 0);
-                    diff_touched_b = (fb < st.file_changed.size() && st.file_changed[fb] != 0);
-                    if (!diff_touched_a && !diff_touched_b) edge_dim = true;
+                    bool ta = (fa < st.file_changed.size() && st.file_changed[fa] != 0);
+                    bool tb = (fb < st.file_changed.size() && st.file_changed[fb] != 0);
+                    if (ta || tb) fed = 3;
+                    else edge_dim = true;
                 }
 
                 bool incident = (edge_hov_c >= 0) &&
                                 (fe.from_container == edge_hov_c || fe.to_container == edge_hov_c);
                 if (edge_hov_c >= 0 && !incident) continue;
-                /* In Diff lens, show ONLY connections touching affected files (clean, low-noise blast radius) */
-                if (diff_macro_edges && edge_hov_c < 0 && !diff_touched_a && !diff_touched_b) continue;
+                /* In Diff lens during timeline, show ONLY connections that actually changed (added/removed/modified)! */
+                if (diff_macro_edges && edge_hov_c < 0 && fed == 0) continue;
                 /* In StructPrimacy / Classes macro view, cap idle dataflow to top 80 heaviest edges (O(1) per frame!) */
                 if (!diff_macro_edges && (st.view_mode == ViewMode::StructPrimacy || st.view_mode == ViewMode::Classes) && edge_hov_c < 0) {
                     if (fe.total_weight < 4 || idle_drawn >= 80) break;
@@ -1446,28 +1463,46 @@ void viewer_draw_canvas(ViewerState &st) {
                     (p0.y < origin.y && p1.y < origin.y) || (p0.y > clip_max.y && p1.y > clip_max.y))
                     continue;
 
-                bool diff_active = diff_macro_edges && (diff_touched_a || diff_touched_b);
-                bool diff_both   = diff_macro_edges && (diff_touched_a && diff_touched_b);
-                int idle_alpha = diff_active ? (diff_both ? 225 : 175)
+                bool diff_active = diff_macro_edges && (fed != 0);
+                int idle_alpha = diff_active ? 228
                                : ((st.view_mode == ViewMode::StructPrimacy || st.view_mode == ViewMode::Classes) ? 42 : 96);
                 int alpha = (!in_a || !in_b) ? 24 : (incident ? 235 : idle_alpha);
                 if (edge_dim && !incident) alpha = std::min(alpha, 24);
-                alpha = (int)(alpha * edge_prog);
+
+                float draw_prog = edge_prog;
+                bool draw_dashed = fe.is_backedge;
+                bool draw_severed = false;
                 ImU32 col;
-                if (fe.is_backedge) {
-                    col = IM_COL32(245, 165, 65, alpha);
-                } else if (fe.mutate_count > 0 && fe.mutate_count * 2 >= fe.call_count) {
-                    col = IM_COL32(235, 98, 92, alpha);
-                } else if (fe.read_count > fe.call_count) {
-                    col = IM_COL32(95, 175, 245, alpha);
+                if (diff_active && tl_active) {
+                    if (fed == 1) { /* Added connection: emerald green sprouting 0->1 */
+                        draw_prog = edge_prog * tl_ea_smooth;
+                        col = IM_COL32(46, 232, 132, (int)(alpha * std::max(0.25f, draw_prog)));
+                    } else if (fed == 2) { /* Removed connection: dashed crimson retracting + X */
+                        draw_prog = edge_prog * (1.0f - 0.18f * tl_ea_smooth);
+                        draw_dashed = true;
+                        draw_severed = true;
+                        col = IM_COL32(242, 72, 82, (int)(alpha * edge_prog));
+                    } else { /* Modified connection: warm amber pulsing 0.2->1 */
+                        draw_prog = edge_prog * (0.20f + 0.80f * tl_ea_smooth);
+                        col = IM_COL32(246, 196, 68, (int)(alpha * edge_prog));
+                    }
                 } else {
-                    col = IM_COL32(115, 205, 145, alpha);
+                    alpha = (int)(alpha * edge_prog);
+                    if (fe.is_backedge) {
+                        col = IM_COL32(245, 165, 65, alpha);
+                    } else if (fe.mutate_count > 0 && fe.mutate_count * 2 >= fe.call_count) {
+                        col = IM_COL32(235, 98, 92, alpha);
+                    } else if (fe.read_count > fe.call_count) {
+                        col = IM_COL32(95, 175, 245, alpha);
+                    } else {
+                        col = IM_COL32(115, 205, 145, alpha);
+                    }
                 }
-                float thick = (incident || diff_both)
-                            ? std::min(3.8f, 1.8f + std::log2f(1.0f + (float)fe.total_weight) * 0.45f)
-                            : (diff_active ? std::min(3.0f, 1.4f + std::log2f(1.0f + (float)fe.total_weight) * 0.35f)
-                                           : std::min(2.8f, 1.1f + std::log2f(1.0f + (float)fe.total_weight) * 0.30f));
-                draw_curved_edge(dl, p0, p1, col, thick, fe.is_backedge, nullptr, incident || diff_active, nullptr, nullptr, edge_prog);
+                float thick = (incident || diff_active)
+                            ? std::min(3.8f, 1.9f + std::log2f(1.0f + (float)fe.total_weight) * 0.45f)
+                            : std::min(2.8f, 1.1f + std::log2f(1.0f + (float)fe.total_weight) * 0.30f);
+                draw_curved_edge(dl, p0, p1, col, thick, draw_dashed, nullptr, incident || diff_active,
+                                 nullptr, nullptr, draw_prog, draw_severed);
             }
         }
 
@@ -2309,16 +2344,19 @@ void viewer_draw_canvas(ViewerState &st) {
     }
 
     const bool diff_detail_edges = (st.color_lens == ColorLens::DiffStatus) && (tl_active || st.changed_node_count > 0);
-    auto node_diff_touched = [&](int ni) -> bool {
-        if (ni < 0 || ni >= (int)st.nodes.size()) return false;
+    const float detail_ea_smooth = st.timeline.edge_anim_t * st.timeline.edge_anim_t * (3.0f - 2.0f * st.timeline.edge_anim_t);
+    auto edge_diff_status = [&](size_t ei) -> uint8_t {
         if (tl_active) {
-            if (st.timeline.node_deltas_ready)
-                return (size_t)ni < st.timeline.node_deltas.size() && st.timeline.node_deltas[ni].status != 0;
-            const GraphNode &n = st.nodes[ni];
-            uint32_t fi = n.is_struct ? st.idx.structs[n.row_idx].file_idx : st.idx.funcs[n.row_idx].file_idx;
-            return fi < st.timeline.file_touched.size() && st.timeline.file_touched[fi] != 0;
+            return (st.timeline.node_deltas_ready && ei < st.timeline.edge_deltas.size())
+                 ? st.timeline.edge_deltas[ei] : 0;
         }
-        return (size_t)ni < st.node_changed.size() && st.node_changed[ni] != 0;
+        if (diff_detail_edges && ei < st.agg_edges.size()) {
+            const AggEdge &ae = st.agg_edges[ei];
+            bool ta = (size_t)ae.from_node < st.node_changed.size() && st.node_changed[ae.from_node] != 0;
+            bool tb = (size_t)ae.to_node < st.node_changed.size() && st.node_changed[ae.to_node] != 0;
+            return (ta || tb) ? 3 : 0;
+        }
+        return 0;
     };
 
     int hit_incident_edge = -1, hit_any_edge = -1;
@@ -2337,7 +2375,7 @@ void viewer_draw_canvas(ViewerState &st) {
             }
             bool incident = (st.focused_node >= 0) &&
                             (ae.from_node == st.focused_node || ae.to_node == st.focused_node);
-            bool diff_act = diff_detail_edges && (node_diff_touched(ae.from_node) || node_diff_touched(ae.to_node));
+            bool diff_act = diff_detail_edges && (edge_diff_status(i) != 0);
             bool visible = incident || diff_act || st.show_all_edges || is_codepath ||
                            edge_notes.count((int)ae.first_edge_idx) > 0 ||
                            ((int)ae.first_edge_idx == st.selected_edge);
@@ -2366,9 +2404,7 @@ void viewer_draw_canvas(ViewerState &st) {
         const AggEdge &ae = st.agg_edges[i];
         if (node_hidden(ae.from_node) || node_hidden(ae.to_node)) return;
         float edge_prog = 1.0f;
-        bool tl_edge_dim = false;
-        bool ta = node_diff_touched(ae.from_node);
-        bool tb = node_diff_touched(ae.to_node);
+        uint8_t ed = edge_diff_status(i);
         if (tl_active) {
             const GraphNode &na = st.nodes[ae.from_node], &nb = st.nodes[ae.to_node];
             uint32_t fa = na.is_struct ? st.idx.structs[na.row_idx].file_idx : st.idx.funcs[na.row_idx].file_idx;
@@ -2377,19 +2413,17 @@ void viewer_draw_canvas(ViewerState &st) {
             float b_al = (fb < st.timeline.file_alpha.size()) ? st.timeline.file_alpha[fb] : 1.0f;
             edge_prog = std::min(a_al, b_al);
             if (edge_prog < 0.02f) return;
-            if ((st.timeline.dim_unaffected || st.color_lens == ColorLens::DiffStatus) && !ta && !tb)
-                tl_edge_dim = true;
         }
         bool incident = (st.focused_node >= 0) &&
                         (ae.from_node == st.focused_node || ae.to_node == st.focused_node);
-        bool diff_act = diff_detail_edges && (ta || tb);
-        bool diff_both = diff_detail_edges && (ta && tb);
+        bool diff_act = diff_detail_edges && (ed != 0);
         bool is_sel = ((int)ae.first_edge_idx == st.selected_edge);
         auto en_it = edge_notes.find((int)ae.first_edge_idx);
         bool has_note = (en_it != edge_notes.end() && en_it->second.count > 0);
         bool top_layer = incident || diff_act || is_sel || has_note;
         if (top_layer != want_incident) return;
 
+        /* In Diff lens, show ONLY changed connections (added/removed/modified), zero untouched clutter */
         if (diff_detail_edges && !top_layer) return;
         if (!top_layer && !st.show_all_edges && !is_codepath) return;
 
@@ -2402,19 +2436,49 @@ void viewer_draw_canvas(ViewerState &st) {
         bool is_hov_e = ((int)i == hov_agg_edge);
         bool is_wall = (i < st.edge_wall_crossing.size() && st.edge_wall_crossing[i] != 0) &&
                        (st.color_lens == ColorLens::DiffStatus || st.filter_changed_only);
-        bool dim = tl_edge_dim || ((st.focused_node >= 0) ? (!incident && !diff_act && !is_sel && !has_note && !is_wall) : (!diff_act && !st.show_all_edges && !is_codepath && !has_note && !is_wall));
-        ImU32 col = is_wall ? IM_COL32(92, 236, 148, 235)
-                  : (ae.is_backedge ? IM_COL32(235, 165, 68, dim ? 55 : 210) : edge_color_u32(ae.kind, is_sel || is_hov_e || diff_both, dim));
-        if (edge_prog < 0.995f) {
-            int orig_a = (int)((col >> IM_COL32_A_SHIFT) & 0xFF);
-            col = (col & ~(0xFFu << IM_COL32_A_SHIFT)) | ((ImU32)((int)(orig_a * edge_prog)) << IM_COL32_A_SHIFT);
-        }
-        float thick = (is_sel || is_hov_e) ? 3.2f : (is_wall ? 2.4f : ((incident || diff_both) ? 2.2f : (diff_act ? 1.8f : (has_note ? 2.4f : (is_codepath ? 1.5f : 1.1f)))));
+        bool dim = (st.focused_node >= 0) ? (!incident && !diff_act && !is_sel && !has_note && !is_wall)
+                                          : (!diff_act && !st.show_all_edges && !is_codepath && !has_note && !is_wall);
+
+        float draw_prog = edge_prog;
         bool dashed = (ae.kind == EDGE_CALLBACK || ae.kind == EDGE_INDIRECT || ae.is_backedge);
-        const char *lbl = (is_sel || is_hov_e) ? ae.label : nullptr;
+        bool severed = false;
+        ImU32 col;
+        if (diff_act && tl_active) {
+            if (ed == 1) { /* Added connection: emerald green sprouting 0->1 */
+                draw_prog = edge_prog * detail_ea_smooth;
+                col = IM_COL32(46, 232, 132, (int)(242 * std::max(0.25f, draw_prog)));
+            } else if (ed == 2) { /* Removed connection: crimson dashed retracting + X */
+                draw_prog = edge_prog * (1.0f - 0.18f * detail_ea_smooth);
+                dashed = true;
+                severed = true;
+                col = IM_COL32(242, 72, 82, (int)(242 * edge_prog));
+            } else { /* Modified connection: warm amber pulsing 0.2->1 */
+                draw_prog = edge_prog * (0.20f + 0.80f * detail_ea_smooth);
+                col = IM_COL32(246, 196, 68, (int)(235 * edge_prog));
+            }
+        } else {
+            col = is_wall ? IM_COL32(92, 236, 148, 235)
+                : (ae.is_backedge ? IM_COL32(235, 165, 68, dim ? 55 : 210) : edge_color_u32(ae.kind, is_sel || is_hov_e, dim));
+            if (edge_prog < 0.995f) {
+                int orig_a = (int)((col >> IM_COL32_A_SHIFT) & 0xFF);
+                col = (col & ~(0xFFu << IM_COL32_A_SHIFT)) | ((ImU32)((int)(orig_a * edge_prog)) << IM_COL32_A_SHIFT);
+            }
+        }
+        float thick = (is_sel || is_hov_e) ? 3.2f : (diff_act ? 2.4f : (is_wall ? 2.4f : (incident ? 2.2f : (has_note ? 2.4f : (is_codepath ? 1.5f : 1.1f)))));
+        char lbl_buf[80];
+        const char *lbl = nullptr;
+        if (is_sel || is_hov_e) {
+            if (diff_act && tl_active) {
+                const char *pfx = (ed == 1) ? "[+ADDED] " : (ed == 2 ? "[-REMOVED] " : "[~MOD] ");
+                snprintf(lbl_buf, sizeof(lbl_buf), "%s%s", pfx, ae.label);
+                lbl = lbl_buf;
+            } else {
+                lbl = ae.label;
+            }
+        }
         std::string epill = has_note ? format_note_pill(en_it->second.first_note, en_it->second.count) : "";
         draw_curved_edge(dl, p0, p1, col, thick, dashed, lbl, incident || diff_act || is_sel || is_hov_e || has_note,
-                         has_note ? epill.c_str() : nullptr, sub_font, edge_prog);
+                         has_note ? epill.c_str() : nullptr, sub_font, draw_prog, severed);
     };
 
     struct HoveredFieldInfo {

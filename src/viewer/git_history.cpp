@@ -231,6 +231,7 @@ struct TlDiffState {
     int done_cursor = -1;
     int done_anchor = -1;
     std::vector<std::pair<uint32_t, TimelineNodeDelta>> done_deltas;
+    std::vector<std::pair<uint32_t, uint8_t>> done_edges; /* (agg_edge_idx, 1=added, 2=removed, 3=modified) */
 };
 static TlDiffState g_tldiff;
 
@@ -240,17 +241,81 @@ void viewer_stop_timeline_node_diff() {
     g_tldiff.completed.store(false);
 }
 
-static bool ctx_contains_ident(const std::string &ctx, const std::string &name) {
-    if (name.size() < 2 || ctx.empty()) return false;
+static bool ctx_contains_ident_slice(const char *buf, size_t len, const std::string &name) {
+    size_t nlen = name.size();
+    if (nlen < 2 || len < nlen) return false;
     auto is_id = [](unsigned char c) { return std::isalnum(c) || c == '_'; };
-    size_t pos = 0;
-    while ((pos = ctx.find(name, pos)) != std::string::npos) {
-        bool left_ok  = (pos == 0 || !is_id((unsigned char)ctx[pos - 1]));
-        bool right_ok = (pos + name.size() >= ctx.size() || !is_id((unsigned char)ctx[pos + name.size()]));
-        if (left_ok && right_ok) return true;
-        pos += name.size();
+    const char *p = buf;
+    const char *end = buf + len - nlen + 1;
+    while (p < end) {
+        const char *hit = (const char *)memchr(p, name[0], (size_t)(end - p));
+        if (!hit) return false;
+        if (memcmp(hit, name.data(), nlen) == 0) {
+            bool left_ok  = (hit == buf || !is_id((unsigned char)hit[-1]));
+            bool right_ok = (hit + nlen >= buf + len || !is_id((unsigned char)hit[nlen]));
+            if (left_ok && right_ok) return true;
+        }
+        p = hit + 1;
     }
     return false;
+}
+
+static bool ctx_contains_ident(const std::string &ctx, const std::string &name) {
+    return ctx_contains_ident_slice(ctx.data(), ctx.size(), name);
+}
+
+static void rollup_file_edge_deltas(ViewerState &st) {
+    auto &tl = st.timeline;
+    tl.file_edge_deltas.assign(st.file_agg_edges.size(), 0);
+    if (st.file_agg_edges.empty()) return;
+
+    auto container_fid = [&](const ContainerBox &c) -> uint32_t {
+        if (!c.is_struct_container) return c.id;
+        return (c.id < st.idx.struct_count) ? st.idx.structs[c.id].file_idx : INDEX_INVALID_IDX;
+    };
+
+    /* Map (from_file_idx, to_file_idx) -> combined edge status from agg_edges */
+    std::unordered_map<uint64_t, uint8_t> pair_status;
+    auto merge_st = [&](uint64_t key, uint8_t s) {
+        if (s == 0) return;
+        auto it = pair_status.find(key);
+        if (it == pair_status.end()) pair_status[key] = s;
+        else if (it->second != s) it->second = 3; /* mixed add+remove -> modified */
+    };
+
+    for (size_t ei = 0; ei < st.agg_edges.size() && ei < tl.edge_deltas.size(); ei++) {
+        uint8_t es = tl.edge_deltas[ei];
+        if (es == 0) continue;
+        const AggEdge &ae = st.agg_edges[ei];
+        if (ae.from_node < 0 || ae.to_node < 0 ||
+            (size_t)ae.from_node >= st.nodes.size() || (size_t)ae.to_node >= st.nodes.size()) continue;
+        const GraphNode &na = st.nodes[ae.from_node], &nb = st.nodes[ae.to_node];
+        uint32_t fa = na.is_struct ? st.idx.structs[na.row_idx].file_idx : st.idx.funcs[na.row_idx].file_idx;
+        uint32_t fb = nb.is_struct ? st.idx.structs[nb.row_idx].file_idx : st.idx.funcs[nb.row_idx].file_idx;
+        if (fa == fb) continue;
+        uint64_t key = ((uint64_t)fa << 32) | (uint64_t)fb;
+        merge_st(key, es);
+    }
+
+    for (size_t fei = 0; fei < st.file_agg_edges.size(); fei++) {
+        const auto &fe = st.file_agg_edges[fei];
+        if (fe.from_container < 0 || fe.to_container < 0 ||
+            (size_t)fe.from_container >= st.containers.size() ||
+            (size_t)fe.to_container >= st.containers.size()) continue;
+        uint32_t fa = container_fid(st.containers[fe.from_container]);
+        uint32_t fb = container_fid(st.containers[fe.to_container]);
+        uint64_t key = ((uint64_t)fa << 32) | (uint64_t)fb;
+        auto it = pair_status.find(key);
+        if (it != pair_status.end()) {
+            tl.file_edge_deltas[fei] = it->second;
+            continue;
+        }
+        /* Also mark edges touching newly Added ('A') or Deleted ('D') files */
+        char sa = (fa < tl.file_deltas.size()) ? tl.file_deltas[fa].status : 0;
+        char sb = (fb < tl.file_deltas.size()) ? tl.file_deltas[fb].status : 0;
+        if (sa == 'A' || sb == 'A') tl.file_edge_deltas[fei] = 1;
+        else if (sa == 'D' || sb == 'D') tl.file_edge_deltas[fei] = 2;
+    }
 }
 
 void viewer_request_timeline_node_diff(ViewerState &st) {
@@ -272,9 +337,10 @@ void viewer_request_timeline_node_diff(ViewerState &st) {
     uint64_t my_gen = g_tldiff.gen.fetch_add(1) + 1;
     g_tldiff.completed.store(false);
 
-    /* Partial/blobless clone: avoid network blob fetch; mark nodes in touched files from file_deltas */
+    /* Partial/blobless clone: avoid network blob fetch; mark nodes & edges in touched files from file_deltas */
     if (gh.is_partial_clone) {
         tl.node_deltas.assign(st.nodes.size(), {});
+        tl.edge_deltas.assign(st.agg_edges.size(), 0);
         for (size_t ni = 0; ni < st.nodes.size(); ni++) {
             const GraphNode &n = st.nodes[ni];
             uint32_t fi = n.is_struct ? st.idx.structs[n.row_idx].file_idx : st.idx.funcs[n.row_idx].file_idx;
@@ -285,6 +351,19 @@ void viewer_request_timeline_node_diff(ViewerState &st) {
                 tl.node_deltas[ni] = nd;
             }
         }
+        for (size_t ei = 0; ei < st.agg_edges.size(); ei++) {
+            const AggEdge &ae = st.agg_edges[ei];
+            const GraphNode &na = st.nodes[ae.from_node], &nb = st.nodes[ae.to_node];
+            uint32_t fa = na.is_struct ? st.idx.structs[na.row_idx].file_idx : st.idx.funcs[na.row_idx].file_idx;
+            uint32_t fb = nb.is_struct ? st.idx.structs[nb.row_idx].file_idx : st.idx.funcs[nb.row_idx].file_idx;
+            char sa = (fa < tl.file_deltas.size()) ? tl.file_deltas[fa].status : 0;
+            char sb = (fb < tl.file_deltas.size()) ? tl.file_deltas[fb].status : 0;
+            if (sa == 'A' || sb == 'A') tl.edge_deltas[ei] = 1;
+            else if (sa == 'D' || sb == 'D') tl.edge_deltas[ei] = 2;
+        }
+        rollup_file_edge_deltas(st);
+        tl.edge_anim_t = 0.0f;
+        tl.animating = true;
         tl.node_deltas_ready = true;
         tl.node_deltas_loading = false;
         return;
@@ -299,12 +378,17 @@ void viewer_request_timeline_node_diff(ViewerState &st) {
     std::string prefix = git_root;
     if (!prefix.empty() && prefix.back() != '/') prefix.push_back('/');
 
+    struct EdgeSnap {
+        uint32_t agg_edge_idx;
+        std::string match_ident;
+    };
     struct NodeSnap {
         uint32_t node_idx;
         uint32_t start_line;
         uint32_t end_line;
         int      loc;
         std::string name;
+        std::vector<EdgeSnap> out_edges;
     };
     struct FileSnap {
         uint32_t file_idx;
@@ -372,6 +456,35 @@ void viewer_request_timeline_node_diff(ViewerState &st) {
         size_t sep = ns.name.find_last_of(":.");
         if (sep != std::string::npos && sep + 1 < ns.name.size())
             ns.name = ns.name.substr(sep + 1);
+        /* Snapshot outgoing edges so we can detect added/removed/modified connections in +/- diff lines */
+        if (ni < st.node_adj_edges.size()) {
+            for (int ei : st.node_adj_edges[ni]) {
+                if (ei < 0 || (size_t)ei >= st.agg_edges.size()) continue;
+                const AggEdge &ae = st.agg_edges[ei];
+                if (ae.from_node != (int)ni || ae.to_node < 0 || (size_t)ae.to_node >= st.nodes.size()) continue;
+                std::string ident;
+                if ((ae.kind == EDGE_READ || ae.kind == EDGE_MUTATE) && ae.label[0]) {
+                    const char *lp = ae.label;
+                    while (*lp && !(std::isalnum((unsigned char)*lp) || *lp == '_')) lp++;
+                    const char *le = lp;
+                    while (*le && (std::isalnum((unsigned char)*le) || *le == '_')) le++;
+                    if (le > lp) ident.assign(lp, (size_t)(le - lp));
+                }
+                if (ident.size() < 2) {
+                    const GraphNode &tn = st.nodes[ae.to_node];
+                    const char *tnm = tn.is_struct ? st.idx.structs[tn.row_idx].name : st.idx.funcs[tn.row_idx].name;
+                    if (tnm) {
+                        ident = tnm;
+                        size_t tsep = ident.find_last_of(":.");
+                        if (tsep != std::string::npos && tsep + 1 < ident.size())
+                            ident = ident.substr(tsep + 1);
+                    }
+                }
+                if (ident.size() >= 2) {
+                    ns.out_edges.push_back({ (uint32_t)ei, std::move(ident) });
+                }
+            }
+        }
         touched_files[it->second].nodes.push_back(std::move(ns));
     }
 
@@ -386,16 +499,21 @@ void viewer_request_timeline_node_diff(ViewerState &st) {
         MC_PROF_SCOPE("timeline_node_diff");
 
         std::unordered_map<uint32_t, TimelineNodeDelta> accum;
+        std::unordered_map<uint32_t, int> edge_plus;
+        std::unordered_map<uint32_t, int> edge_minus;
+        std::unordered_map<uint32_t, uint8_t> edge_forced;
 
         /* Pre-mark whole-file additions/deletions */
         for (const auto &kv : touched_files) {
             if (kv.second.file_status == 'A' || kv.second.file_status == 'D') {
                 uint8_t st_code = (kv.second.file_status == 'A') ? 2 : 3;
+                uint8_t est_code = (kv.second.file_status == 'A') ? 1 : 2;
                 for (const auto &ns : kv.second.nodes) {
                     auto &d = accum[ns.node_idx];
                     d.status = st_code;
                     if (st_code == 2) d.added = ns.loc;
                     else d.deleted = ns.loc;
+                    for (const auto &es : ns.out_edges) edge_forced[es.agg_edge_idx] = est_code;
                 }
             }
         }
@@ -432,6 +550,7 @@ void viewer_request_timeline_node_diff(ViewerState &st) {
         if (os_proc_run(argv.data(), &opts, &res)) {
             if (g_tldiff.gen.load() == my_gen && res.out && res.len > 0) {
                 FileSnap *cur_fs = nullptr;
+                std::vector<const NodeSnap *> cur_hunk_nodes;
                 const char *buf = res.out;
                 size_t len = res.len;
                 size_t pos = 0;
@@ -448,10 +567,13 @@ void viewer_request_timeline_node_diff(ViewerState &st) {
                         std::string rel(ln + 6, n - 6);
                         auto it = touched_files.find(rel);
                         cur_fs = (it != touched_files.end()) ? &it->second : nullptr;
+                        cur_hunk_nodes.clear();
                     } else if (n >= 13 && memcmp(ln, "+++ /dev/null", 13) == 0) {
                         cur_fs = nullptr;
+                        cur_hunk_nodes.clear();
                     } else if (cur_fs && cur_fs->file_status != 'A' && cur_fs->file_status != 'D' &&
                                n > 3 && memcmp(ln, "@@ ", 3) == 0) {
+                        cur_hunk_nodes.clear();
                         /* Parse @@ -os,oc +ns,nc @@ <context> */
                         const char *end_at = strstr(ln + 3, " @@");
                         if (end_at && end_at >= ln + n) end_at = nullptr;
@@ -487,6 +609,7 @@ void viewer_request_timeline_node_diff(ViewerState &st) {
                             if (nd_s.start_line == 0) continue;
                             if (ns_ln <= nd_s.end_line && ne_ln >= nd_s.start_line) {
                                 any_matched = true;
+                                cur_hunk_nodes.push_back(&nd_s);
                                 auto &d = accum[nd_s.node_idx];
                                 d.added += (int)nc;
                                 d.deleted += (int)oc;
@@ -497,11 +620,24 @@ void viewer_request_timeline_node_diff(ViewerState &st) {
                         if (!any_matched && !ctx.empty()) {
                             for (const auto &nd_s : cur_fs->nodes) {
                                 if (ctx_contains_ident(ctx, nd_s.name)) {
+                                    cur_hunk_nodes.push_back(&nd_s);
                                     auto &d = accum[nd_s.node_idx];
                                     d.added += (int)nc;
                                     d.deleted += (int)oc;
                                     if (d.status == 0) d.status = 1;
                                     break;
+                                }
+                            }
+                        }
+                    } else if (!cur_hunk_nodes.empty() && n > 1 && (ln[0] == '+' || ln[0] == '-')) {
+                        if (n >= 3 && ((ln[0] == '+' && ln[1] == '+' && ln[2] == '+') ||
+                                       (ln[0] == '-' && ln[1] == '-' && ln[2] == '-'))) continue;
+                        bool is_add = (ln[0] == '+');
+                        for (const NodeSnap *nd_p : cur_hunk_nodes) {
+                            for (const auto &es : nd_p->out_edges) {
+                                if (ctx_contains_ident_slice(ln + 1, n - 1, es.match_ident)) {
+                                    if (is_add) edge_plus[es.agg_edge_idx]++;
+                                    else        edge_minus[es.agg_edge_idx]++;
                                 }
                             }
                         }
@@ -529,12 +665,27 @@ void viewer_request_timeline_node_diff(ViewerState &st) {
         sparse.reserve(accum.size());
         for (const auto &kv : accum) sparse.push_back(kv);
 
+        /* Classify changed connections: 1=added (+ only), 2=removed (- only), 3=modified (both +/-) */
+        for (const auto &kv : edge_plus) {
+            if (edge_forced.count(kv.first)) continue;
+            auto itm = edge_minus.find(kv.first);
+            edge_forced[kv.first] = (itm != edge_minus.end() && itm->second > 0) ? 3 : 1;
+        }
+        for (const auto &kv : edge_minus) {
+            if (edge_forced.count(kv.first)) continue;
+            edge_forced[kv.first] = 2;
+        }
+        std::vector<std::pair<uint32_t, uint8_t>> sparse_edges;
+        sparse_edges.reserve(edge_forced.size());
+        for (const auto &kv : edge_forced) sparse_edges.push_back(kv);
+
         std::lock_guard<std::mutex> lk(g_tldiff.mu);
         if (g_tldiff.gen.load() == my_gen) {
             g_tldiff.done_gen = my_gen;
             g_tldiff.done_cursor = cur;
             g_tldiff.done_anchor = anc;
             g_tldiff.done_deltas = std::move(sparse);
+            g_tldiff.done_edges = std::move(sparse_edges);
             g_tldiff.completed.store(true);
         }
     }).detach();
@@ -1034,6 +1185,14 @@ void viewer_poll_git_history(ViewerState &st) {
                     if (kv.first < st.timeline.node_deltas.size())
                         st.timeline.node_deltas[kv.first] = kv.second;
                 }
+                st.timeline.edge_deltas.assign(st.agg_edges.size(), 0);
+                for (const auto &kv : g_tldiff.done_edges) {
+                    if (kv.first < st.timeline.edge_deltas.size())
+                        st.timeline.edge_deltas[kv.first] = kv.second;
+                }
+                rollup_file_edge_deltas(st);
+                st.timeline.edge_anim_t = 0.0f;
+                st.timeline.animating = true;
                 st.timeline.node_deltas_ready = true;
                 st.timeline.node_deltas_loading = false;
             }
