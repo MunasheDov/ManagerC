@@ -606,6 +606,9 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
     ImGui::SameLine();
     ImGui::Checkbox("Edges", &st.show_all_edges);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show all node-level edges (E)");
+    ImGui::SameLine();
+    ImGui::Checkbox("Hover Edges", &st.show_hover_edges);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Highlight connections when hovering cards/clusters (uncheck for big codebases)");
 
     /* Diff Scope selector + Changed toggle */
     if (st.git_history.is_git_repo || st.changed_file_count > 0 || st.changed_node_count > 0) {

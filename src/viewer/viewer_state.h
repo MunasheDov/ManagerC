@@ -63,6 +63,7 @@ struct TimelineState {
     float play_accum = 0.0f;
     bool  show_floaters = true;      /* RPG-style floating +/- line markers */
     bool  show_floater_author = true;/* include author name in floating markers */
+    bool  scrubbing = false;         /* true while dragging the timeline track (blocks canvas pan!) */
     bool  animating = false;         /* true while alpha/flash/floaters are active */
     std::vector<float> file_alpha;   /* smooth [0..1] visibility per file_idx */
     std::vector<float> file_flash;   /* smooth [0..1] touch highlight per file_idx */
@@ -310,6 +311,7 @@ struct ViewerState {
     int selected_edge = -1;
     std::string selected_sid;               /* remembers selection across view switches */
     bool show_all_edges = false;
+    bool show_hover_edges = true;           /* highlight connections on hover (disable for big codebases) */
     bool show_cross_file_edges = true;
     bool hide_static = false;
     bool hide_unused = false;

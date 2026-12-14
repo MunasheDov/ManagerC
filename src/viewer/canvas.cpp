@@ -262,10 +262,23 @@ void viewer_draw_canvas(ViewerState &st) {
     st.last_canvas_h = avail.y;
 
     ImGui::InvisibleButton("##canvas", avail, ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonMiddle | ImGuiButtonFlags_MouseButtonRight);
-    bool hovered = ImGui::IsItemHovered();
+    bool raw_hovered = ImGui::IsItemHovered();
     ImGuiIO &io = ImGui::GetIO();
+    ImVec2 clip_max(origin.x + avail.x, origin.y + avail.y);
 
-    /* Smooth cursor-anchored zoom (wide range 1.5% .. 300% for mega-repos) */
+    bool tl_active = st.timeline.open && st.git_history.ready && !st.git_history.commits.empty();
+    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left)) st.timeline.scrubbing = false;
+    float tl_bx0 = origin.x + 12.0f, tl_bx1 = clip_max.x - 12.0f;
+    float tl_by1 = clip_max.y - 10.0f, tl_by0 = tl_by1 - 70.0f;
+    bool over_tl_bar = tl_active && (tl_bx1 - tl_bx0 >= 280.0f) &&
+                       io.MousePos.x >= tl_bx0 && io.MousePos.x <= tl_bx1 &&
+                       io.MousePos.y >= tl_by0 && io.MousePos.y <= tl_by1;
+    if (over_tl_bar && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
+        if (io.MousePos.y >= tl_by0 + 23.0f) st.timeline.scrubbing = true;
+    }
+    bool hovered = raw_hovered && !over_tl_bar && !st.timeline.scrubbing;
+
+    /* Smooth cursor-anchored zoom (wide range 0.2% .. 300% for mega-repos) */
     if (hovered && io.MouseWheel != 0.0f) {
         float factor = std::pow(1.16f, io.MouseWheel);
         st.cam.target_zoom = std::max(0.002f, std::min(3.0f, st.cam.target_zoom * factor));
@@ -294,7 +307,6 @@ void viewer_draw_canvas(ViewerState &st) {
     }
 
     ImDrawList *dl = ImGui::GetWindowDrawList();
-    ImVec2 clip_max(origin.x + avail.x, origin.y + avail.y);
     dl->PushClipRect(origin, clip_max, true);
     dl->AddRectFilled(origin, clip_max, IM_COL32(16, 18, 24, 255));
     const bool use_sdf = st.use_sdf_rects && sdf_renderer_available();
@@ -612,8 +624,6 @@ void viewer_draw_canvas(ViewerState &st) {
         }
         ImGui::EndTooltip();
     };
-
-    bool tl_active = st.timeline.open && st.git_history.ready && !st.git_history.commits.empty();
 
     auto container_file_idx = [&](const ContainerBox &c) -> uint32_t {
         if (!c.is_struct_container && c.id < st.idx.file_count) return c.id;
@@ -950,7 +960,7 @@ void viewer_draw_canvas(ViewerState &st) {
         if (draw_pill_btn(rx, ctrl_y, "Author", st.timeline.show_floater_author, IM_COL32(46, 98, 158, 240))) {
             st.timeline.show_floater_author = !st.timeline.show_floater_author;
         }
-        if (draw_pill_btn(rx, ctrl_y, "+/-", st.timeline.show_floaters, IM_COL32(36, 134, 82, 240))) {
+        if (draw_pill_btn(rx, ctrl_y, "+/- Markers", st.timeline.show_floaters, IM_COL32(36, 134, 82, 240))) {
             st.timeline.show_floaters = !st.timeline.show_floaters;
             if (!st.timeline.show_floaters) st.timeline.floaters.clear();
         }
@@ -964,10 +974,18 @@ void viewer_draw_canvas(ViewerState &st) {
             }
         }
         rx -= 4.0f;
+        if (draw_pill_btn(rx, ctrl_y, ">", false, IM_COL32(52, 118, 185, 240))) {
+            st.timeline.playing = false;
+            st.timeline.cursor = std::max(0, st.timeline.cursor - 1);
+        }
         if (draw_pill_btn(rx, ctrl_y, st.timeline.playing ? "Pause" : "Play", st.timeline.playing, IM_COL32(52, 118, 185, 240))) {
             if (st.timeline.cursor == 0 && !st.timeline.playing)
                 st.timeline.cursor = nc - 1;
             st.timeline.playing = !st.timeline.playing;
+        }
+        if (draw_pill_btn(rx, ctrl_y, "<", false, IM_COL32(52, 118, 185, 240))) {
+            st.timeline.playing = false;
+            st.timeline.cursor = std::min(nc - 1, st.timeline.cursor + 1);
         }
 
         float hdr_max_w = std::max(80.0f, (rx - 10.0f) - (bx0 + 10.0f));
@@ -997,9 +1015,10 @@ void viewer_draw_canvas(ViewerState &st) {
 
         bool in_track = io.MousePos.x >= tx0 && io.MousePos.x <= tx1 &&
                         io.MousePos.y >= ty0 - 4.0f && io.MousePos.y <= ty1 + 4.0f;
-        if (in_track) {
+        if (in_track || st.timeline.scrubbing) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
-            if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
+            if (ImGui::IsMouseDown(ImGuiMouseButton_Left) && (in_track || st.timeline.scrubbing)) {
+                st.timeline.scrubbing = true;
                 float u = std::max(0.0f, std::min(0.9999f, (io.MousePos.x - tx0) / std::max(1.0f, tw)));
                 int k = (int)(u * nc);
                 st.timeline.cursor = std::max(0, std::min(nc - 1, nc - 1 - k));
@@ -1020,12 +1039,15 @@ void viewer_draw_canvas(ViewerState &st) {
         ImFont *sf = pick_font(st, macro_sub_sz);
         int hit_see_macro = -1;
 
-        /* First pass: determine hovered container so bundled edges & hulls highlight cleanly */
+        /* First pass: determine hovered container (skipping hidden/filtered/timeline-unborn cards!) */
         int hit_container = -1;
         for (size_t ci = 0; ci < st.containers.size(); ci++) {
             const auto &c = st.containers[ci];
             bool in_tgt = viewer_container_in_active_target(st, c);
             if (!in_tgt && st.hide_out_of_target) continue;
+            if (!viewer_container_passes_filter(st, c) && st.filters.hide_filtered) continue;
+            uint32_t cfid = container_file_idx(c);
+            if (tl_active && cfid < st.timeline.file_alpha.size() && st.timeline.file_alpha[cfid] < 0.05f) continue;
             ImVec2 p0 = w2s(st, origin, c.x0, c.y0);
             ImVec2 p1 = w2s(st, origin, c.x1, c.y1);
             if (hovered && io.MousePos.x >= p0.x && io.MousePos.x <= p1.x &&
@@ -1116,7 +1138,9 @@ void viewer_draw_canvas(ViewerState &st) {
         }
 
         /* 0c. Bundled Subsystem->Subsystem Highways (Architecture) & Struct->Struct Dataflow Edges */
-        if (st.show_file_edges && !st.cluster_edges.empty() && hit_container < 0) {
+        int edge_hov_c = st.show_hover_edges ? hit_container : -1;
+        int edge_hov_h = st.show_hover_edges ? active_hull : -1;
+        if (st.show_file_edges && !st.cluster_edges.empty() && edge_hov_c < 0) {
             MC_PROF_SCOPE("canvas_macro_edges");
             int idle_ce = 0;
             for (const auto &ce : st.cluster_edges) {
@@ -1124,9 +1148,9 @@ void viewer_draw_canvas(ViewerState &st) {
                     ce.from_hull >= (int)st.cluster_hulls.size() || ce.to_hull >= (int)st.cluster_hulls.size()) continue;
                 const auto &ha = st.cluster_hulls[ce.from_hull];
                 const auto &hb = st.cluster_hulls[ce.to_hull];
-                bool incident = (active_hull >= 0) && (ce.from_hull == active_hull || ce.to_hull == active_hull);
-                if (active_hull >= 0 && !incident) continue;
-                if (active_hull < 0 && idle_ce >= 20) break;
+                bool incident = (edge_hov_h >= 0) && (ce.from_hull == edge_hov_h || ce.to_hull == edge_hov_h);
+                if (edge_hov_h >= 0 && !incident) continue;
+                if (edge_hov_h < 0 && idle_ce >= 20) break;
 
                 ImVec2 a0 = w2s(st, origin, ha.x0, ha.y0), a1 = w2s(st, origin, ha.x1, ha.y1);
                 ImVec2 b0 = w2s(st, origin, hb.x0, hb.y0), b1 = w2s(st, origin, hb.x1, hb.y1);
@@ -1143,7 +1167,7 @@ void viewer_draw_canvas(ViewerState &st) {
                 }
                 if ((p0.x < origin.x && p1.x < origin.x) || (p0.x > clip_max.x && p1.x > clip_max.x) ||
                     (p0.y < origin.y && p1.y < origin.y) || (p0.y > clip_max.y && p1.y > clip_max.y)) continue;
-                if (active_hull < 0) idle_ce++;
+                if (edge_hov_h < 0) idle_ce++;
 
                 int alpha = incident ? 235 : 76;
                 ImU32 col = ce.is_backedge ? IM_COL32(245, 165, 65, alpha)
@@ -1161,8 +1185,8 @@ void viewer_draw_canvas(ViewerState &st) {
             }
         }
         if (st.show_file_edges && !st.file_agg_edges.empty() &&
-            ((st.view_mode == ViewMode::Buoyancy) ? (hit_container >= 0)
-                                                  : (st.cluster_edges.empty() || hit_container >= 0))) {
+            ((st.view_mode == ViewMode::Buoyancy) ? (edge_hov_c >= 0)
+                                                  : (st.cluster_edges.empty() || edge_hov_c >= 0))) {
             int idle_drawn = 0;
             for (const auto &fe : st.file_agg_edges) {
                 const auto &ca = st.containers[fe.from_container];
@@ -1170,12 +1194,18 @@ void viewer_draw_canvas(ViewerState &st) {
                 bool in_a = viewer_container_in_active_target(st, ca);
                 bool in_b = viewer_container_in_active_target(st, cb);
                 if ((!in_a || !in_b) && st.hide_out_of_target) continue;
+                if (st.filters.hide_filtered && (!viewer_container_passes_filter(st, ca) || !viewer_container_passes_filter(st, cb))) continue;
+                if (tl_active) {
+                    uint32_t fa = container_file_idx(ca), fb = container_file_idx(cb);
+                    if ((fa < st.timeline.file_alpha.size() && st.timeline.file_alpha[fa] < 0.05f) ||
+                        (fb < st.timeline.file_alpha.size() && st.timeline.file_alpha[fb] < 0.05f)) continue;
+                }
 
-                bool incident = (hit_container >= 0) &&
-                                (fe.from_container == hit_container || fe.to_container == hit_container);
-                if (hit_container >= 0 && !incident) continue;
+                bool incident = (edge_hov_c >= 0) &&
+                                (fe.from_container == edge_hov_c || fe.to_container == edge_hov_c);
+                if (edge_hov_c >= 0 && !incident) continue;
                 /* In StructPrimacy / Classes macro view, cap idle dataflow to top 80 heaviest edges (O(1) per frame!) */
-                if ((st.view_mode == ViewMode::StructPrimacy || st.view_mode == ViewMode::Classes) && hit_container < 0) {
+                if ((st.view_mode == ViewMode::StructPrimacy || st.view_mode == ViewMode::Classes) && edge_hov_c < 0) {
                     if (fe.total_weight < 4 || idle_drawn >= 80) break;
                     idle_drawn++;
                 }
@@ -1969,6 +1999,12 @@ void viewer_draw_canvas(ViewerState &st) {
         if (st.hide_out_of_target && !viewer_node_in_active_target(st, ni)) return true;
         if (st.hide_static && st.nodes[ni].role == NodeRole::StaticFunc) return true;
         if (st.hide_unused && st.nodes[ni].is_unused) return true;
+        if (st.filters.hide_filtered && !viewer_node_passes_filter(st, ni)) return true;
+        if (tl_active) {
+            const GraphNode &n = st.nodes[ni];
+            uint32_t nfid = n.is_struct ? st.idx.structs[n.row_idx].file_idx : st.idx.funcs[n.row_idx].file_idx;
+            if (nfid < st.timeline.file_alpha.size() && st.timeline.file_alpha[nfid] < 0.05f) return true;
+        }
         return false;
     };
 

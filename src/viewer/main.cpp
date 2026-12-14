@@ -972,10 +972,12 @@ int main(int argc, char **argv) {
                         if (st.timeline.cursor == 0 && !st.timeline.playing)
                             st.timeline.cursor = (int)st.git_history.commits.size() - 1;
                         st.timeline.playing = !st.timeline.playing;
-                    } else if (k == SDLK_LEFTBRACKET && st.timeline.open && !st.git_history.commits.empty()) {
+                    } else if ((k == SDLK_LEFTBRACKET || k == SDLK_COMMA || (k == SDLK_LEFT && !alt)) &&
+                               st.timeline.open && !st.git_history.commits.empty()) {
                         st.timeline.playing = false;
                         st.timeline.cursor = std::min((int)st.git_history.commits.size() - 1, st.timeline.cursor + 1);
-                    } else if (k == SDLK_RIGHTBRACKET && st.timeline.open && !st.git_history.commits.empty()) {
+                    } else if ((k == SDLK_RIGHTBRACKET || k == SDLK_PERIOD || (k == SDLK_RIGHT && !alt)) &&
+                               st.timeline.open && !st.git_history.commits.empty()) {
                         st.timeline.playing = false;
                         st.timeline.cursor = std::max(0, st.timeline.cursor - 1);
                     }
