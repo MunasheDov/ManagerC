@@ -36,6 +36,7 @@
 #include <clang-c/Index.h>
 #include "core.h"
 #include "frontend.h"
+#include "mc_diag.h"
 
 /* ------------------------------------------------------------------ */
 /* Small utilities                                                     */
@@ -2514,12 +2515,15 @@ static int ir_find_field_cb(void *ctx, const char *field_name, uint32_t *out_str
 }
 
 int main(int argc, char **argv) {
+    mc_diag_install("introspect");
     const char *cc_path = NULL;
     const char *out_path = NULL;
     const char *src_root = NULL;
+    const char *files_from = NULL;
     double cluster_gamma = 0; /* 0 = auto (sweep below) */
     int do_cluster = 1;
     char **file_list = NULL; uint32_t nfiles_list = 0;
+    char **owned_file_list = NULL;
     const char *extra_inc[64]; uint32_t nextra_inc = 0;
 
     const char *pos[16]; int npos = 0;
@@ -2531,6 +2535,9 @@ int main(int argc, char **argv) {
             while (j < argc && strncmp(argv[j], "--", 2) != 0) j++;
             nfiles_list = (uint32_t)(j - (i + 1));
             i = j - 1;
+        } else if (!strcmp(argv[i], "--files-from")) {
+            if (i + 1 >= argc) { usage(argv[0]); return 2; }
+            files_from = argv[++i];
         } else if (!strcmp(argv[i], "--out")) {
             if (i + 1 >= argc) { usage(argv[0]); return 2; }
             out_path = argv[++i];
@@ -2551,6 +2558,31 @@ int main(int argc, char **argv) {
         } else {
             if (npos < 16) pos[npos++] = argv[i];
         }
+    }
+    if (files_from) {
+        McMappedFile mf;
+        if (!mc_mmap_open(files_from, &mf)) {
+            fprintf(stderr, "introspect: failed to open --files-from %s\n", files_from);
+            return 1;
+        }
+        uint32_t cap = 256;
+        owned_file_list = xmalloc(cap * sizeof(char *));
+        const char *cur = mf.data, *end = mf.data + mf.size;
+        const char *lp = NULL; uint32_t llen = 0;
+        while (mc_next_line(&cur, end, &lp, &llen)) {
+            while (llen > 0 && (lp[llen - 1] == '\r' || lp[llen - 1] == '\n' || lp[llen - 1] == ' ')) llen--;
+            if (llen == 0) continue;
+            if (nfiles_list >= cap) {
+                cap *= 2;
+                owned_file_list = xrealloc(owned_file_list, cap * sizeof(char *));
+            }
+            char *s = xmalloc(llen + 1);
+            memcpy(s, lp, llen);
+            s[llen] = '\0';
+            owned_file_list[nfiles_list++] = s;
+        }
+        mc_mmap_close(&mf);
+        file_list = owned_file_list;
     }
     if (!out_path && npos >= 2) out_path = pos[1];
     if (!cc_path && npos >= 1 && !file_list) cc_path = pos[0];
@@ -2887,5 +2919,9 @@ int main(int argc, char **argv) {
     printf("introspect: %s: %u files, %u structs (%u fields), %u functions, %u edges, %u source rows, %u clusters (%d TUs)\n",
            out_path, idx.file_count, idx.struct_count, idx.field_count,
            idx.function_count, idx.edge_count, idx.source_count, idx.cluster_count, parsed);
+    if (owned_file_list) {
+        for (uint32_t i = 0; i < nfiles_list; i++) free(owned_file_list[i]);
+        free(owned_file_list);
+    }
     return 0;
 }

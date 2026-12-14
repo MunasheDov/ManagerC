@@ -83,3 +83,10 @@
     introspect:  2.79 s   peak_rss=412.6 MB
     viewer:      0.98 s   peak_rss=334.9 MB  (+0.2 MB vs Phase 3)
   Verdict: PASS — zero timing regression across all 4 phases; total viewer RSS delta +8.2 MB on ManagerC and +0.2 MB on Ramshackle (well under +50 MB threshold).
+
+[2026-12-14] Refactor Milestone 1: Foundation (mc_base.h, Spall profiler, mc_diag, os_proc, --files-from, -fno-rtti)
+  ManagerC viewer --headless-check (468 nodes, 1,313 agg edges):
+    load+layout: 0.06 s   peak_rss=69.2 MB   (-0.04 s vs Phase 4, +2.9 MB incl. Spall 256 KB thread buffer)
+  Ramshackle viewer --headless-check (27,390 nodes, 121,493 agg edges):
+    load+layout: 0.89 s   peak_rss=335.3 MB  (-0.09 s vs Phase 4, +0.4 MB)
+  Verdict: PASS — faster headless load+layout on both ManagerC (0.06 s) and Ramshackle (0.89 s) with negligible RSS delta; always-on Spall tracing + crash/force-close stacktraces + os_proc + --files-from verified.

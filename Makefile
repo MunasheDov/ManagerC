@@ -13,7 +13,8 @@
 CC      ?= clang
 CXX     ?= clang++
 CFLAGS  ?= -O2 -g -Wall -Wextra -Wno-unused-parameter
-CXXFLAGS ?= -O2 -g -std=c++17 -Wall -Wextra -Wno-unused-parameter
+CXXFLAGS ?= -O2 -g -std=c++17 -fno-rtti -fno-threadsafe-statics -Wall -Wextra -Wno-unused-parameter
+LDFLAGS ?= -rdynamic
 INC     := -Iinclude -Ithird_party/marshal -Ithird_party -Ithird_party/stb
 IMGUI_INC := -Ithird_party/imgui -Ithird_party/imgui/backends
 SDL_CFLAGS := $(shell pkg-config --cflags sdl2 2>/dev/null)
@@ -42,7 +43,7 @@ MARSHAL_SRCS := $(filter-out %_demo.c %_main.c %_micro.c, $(MARSHAL_SRCS))
 
 BUILD  := build
 BIN    := bin
-CORE_OBJ := $(BUILD)/core.o
+CORE_OBJ := $(BUILD)/core.o $(BUILD)/mc_prof.o $(BUILD)/mc_diag.o $(BUILD)/os_proc.o
 MARS_OBJ := $(patsubst third_party/marshal/%.c,$(BUILD)/marshal/%.o,$(MARSHAL_SRCS))
 LIBMARS := $(BUILD)/libmarshal.a
 
@@ -56,8 +57,8 @@ IMGUI_OBJ  := $(patsubst third_party/imgui/%.cpp,$(BUILD)/imgui/%.o,$(IMGUI_SRCS
 VIEWER_SRCS := src/viewer/main.cpp src/viewer/graph_layout.cpp src/viewer/canvas.cpp src/viewer/panels.cpp src/viewer/pins.cpp src/viewer/targets.cpp src/viewer/file_dialog.cpp src/viewer/command_palette.cpp src/viewer/git_diff.cpp src/viewer/git_history.cpp src/viewer/sdf_renderer.cpp
 VIEWER_OBJ  := $(patsubst src/viewer/%.cpp,$(BUILD)/viewer/%.o,$(VIEWER_SRCS))
 
-.PHONY: all clean test distclean
-all: $(BIN)/introspect $(BIN)/viewer $(BIN)/mc_dump $(BIN)/diff_contracts
+.PHONY: all clean test distclean prof debug
+all: $(BIN)/introspect $(BIN)/viewer $(BIN)/mc_dump $(BIN)/diff_contracts $(BIN)/mc_prof_dump
 
 $(BUILD)/marshal/%.o: third_party/marshal/%.c
 	@mkdir -p $(BUILD)/marshal
@@ -67,7 +68,19 @@ $(LIBMARS): $(MARS_OBJ)
 	@mkdir -p $(BUILD)
 	ar rcs $@ $^
 
-$(CORE_OBJ): src/core.c include/core.h include/schema.h third_party/marshal/marshal.h
+$(BUILD)/core.o: src/core.c include/core.h include/schema.h third_party/marshal/marshal.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(INC) -c $< -o $@
+
+$(BUILD)/mc_prof.o: src/mc_prof.c include/mc_prof.h third_party/spall.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(INC) -c $< -o $@
+
+$(BUILD)/mc_diag.o: src/mc_diag.c include/mc_diag.h include/mc_prof.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(INC) -c $< -o $@
+
+$(BUILD)/os_proc.o: src/os_proc.c include/os_proc.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(INC) -c $< -o $@
 
@@ -80,19 +93,19 @@ $(BUILD)/frontends/%.o: src/frontends/%.c include/frontend.h include/schema.h
 
 $(BIN)/introspect: src/introspect.c $(FRONTEND_OBJ) $(CORE_OBJ) $(LIBMARS)
 	@mkdir -p $(BIN)
-	$(CC) $(CFLAGS) $(INC) $(LIBCLANG_INC) -o $@ src/introspect.c $(FRONTEND_OBJ) $(CORE_OBJ) $(LIBMARS) $(LIBCLANG) -lm -lpthread -ldl
+	$(CC) $(CFLAGS) $(LDFLAGS) $(INC) $(LIBCLANG_INC) -o $@ src/introspect.c $(FRONTEND_OBJ) $(CORE_OBJ) $(LIBMARS) $(LIBCLANG) -lm -lpthread -ldl
 
 $(BUILD)/imgui/%.o: third_party/imgui/%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -w $(IMGUI_INC) $(SDL_CFLAGS) -c $< -o $@
 
-$(BUILD)/viewer/%.o: src/viewer/%.cpp src/viewer/viewer_state.h src/viewer/git_history.h include/core.h include/schema.h
+$(BUILD)/viewer/%.o: src/viewer/%.cpp src/viewer/viewer_state.h src/viewer/git_history.h include/core.h include/schema.h include/mc_prof.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(INC) $(IMGUI_INC) $(SDL_CFLAGS) -c $< -o $@
 
 $(BIN)/viewer: $(VIEWER_OBJ) $(IMGUI_OBJ) $(CORE_OBJ) $(LIBMARS)
 	@mkdir -p $(BIN)
-	$(CXX) $(CXXFLAGS) -o $@ $(VIEWER_OBJ) $(IMGUI_OBJ) $(CORE_OBJ) $(LIBMARS) $(SDL_LIBS) $(GL_LIBS) -lm -lpthread -ldl
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $(VIEWER_OBJ) $(IMGUI_OBJ) $(CORE_OBJ) $(LIBMARS) $(SDL_LIBS) $(GL_LIBS) -lm -lpthread -ldl
 
 $(BIN)/mc_dump: src/mc_dump.c $(CORE_OBJ) $(LIBMARS)
 	@mkdir -p $(BIN)
@@ -101,6 +114,10 @@ $(BIN)/mc_dump: src/mc_dump.c $(CORE_OBJ) $(LIBMARS)
 $(BIN)/diff_contracts: src/diff_contracts.c $(CORE_OBJ) $(LIBMARS)
 	@mkdir -p $(BIN)
 	$(CC) $(CFLAGS) $(INC) -o $@ src/diff_contracts.c $(CORE_OBJ) $(LIBMARS) -lm -lpthread -ldl
+
+$(BIN)/mc_prof_dump: src/mc_prof_dump.c third_party/spall.h
+	@mkdir -p $(BIN)
+	$(CC) $(CFLAGS) $(INC) -o $@ src/mc_prof_dump.c
 
 test: all
 	@mkdir -p $(BUILD)/test
@@ -114,3 +131,12 @@ clean:
 
 distclean: clean
 	rm -f codebase_index.marshal
+
+prof:
+	python3 scripts/view_prof.py
+
+debug:
+	$(MAKE) clean
+	$(MAKE) CFLAGS="-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fsanitize-trap=undefined -Wall -Wextra -Wno-unused-parameter" \
+	        CXXFLAGS="-O1 -g -std=c++17 -fno-rtti -fno-threadsafe-statics -fno-omit-frame-pointer -fsanitize=address,undefined -fsanitize-trap=undefined -Wall -Wextra -Wno-unused-parameter" \
+	        LDFLAGS="-rdynamic -fsanitize=address,undefined" all

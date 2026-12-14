@@ -2,11 +2,37 @@
 #define MANAGERC_PROF_H
 
 /*
- * Lightweight zero-dependency RAII frame & layout profiler for ManagerC.
- * - ~25ns per scope (std::chrono::steady_clock)
- * - Per-frame breakdown + rolling 60-frame average / max / call count
- * - Toggleable ImGui HUD overlay (F3) and stdout/file dump for headless benchmarking.
+ * Always-on Spall binary profiler + lightweight F3 HUD for ManagerC.
+ *
+ * - C & C++ API: mc_prof_init / mc_prof_shutdown / mc_prof_thread_name /
+ *   mc_prof_begin / mc_prof_begin_args / mc_prof_end / mc_prof_flush.
+ * - Streams append-only .spall traces to ~/.local/state/managerc/last_run.spall
+ *   (openable directly in Spall web/desktop flamegraph viewers or bin/mc_prof_dump).
+ * - In C++, MC_PROF_SCOPE(name) records both a Spall Begin/End pair (all threads,
+ *   zero-lock per-thread buffer) and updates the F3 HUD (main thread only).
  */
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+int         mc_prof_init(const char *path); /* NULL -> ~/.local/state/managerc/last_run.spall */
+void        mc_prof_shutdown(void);
+void        mc_prof_thread_name(const char *name);
+void        mc_prof_begin(const char *name);
+void        mc_prof_begin_args(const char *name, const char *args);
+void        mc_prof_end(void);
+void        mc_prof_flush(void);
+void        mc_prof_emergency_flush(void);
+const char *mc_prof_current_zone(void);
+const char *mc_prof_path(void);
+int         mc_prof_is_main_thread(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#ifdef __cplusplus
 
 #include <chrono>
 #include <cstdio>
@@ -65,6 +91,7 @@ struct McProfiler {
 
     void begin_frame() {
         frame_t0 = std::chrono::steady_clock::now();
+        mc_prof_begin("Frame");
         for (int i = 0; i < n_zones; i++) {
             zones[i].accum_ms = 0.0;
             zones[i].cur_calls = 0;
@@ -72,6 +99,7 @@ struct McProfiler {
     }
 
     void end_frame() {
+        mc_prof_end();
         auto t1 = std::chrono::steady_clock::now();
         double fms = std::chrono::duration<double, std::milli>(t1 - frame_t0).count();
         last_frame_ms = fms;
@@ -117,17 +145,31 @@ struct McProfiler {
 
 struct McProfScope {
     const char *name;
+    bool        is_main;
     std::chrono::steady_clock::time_point t0;
-    explicit McProfScope(const char *n) : name(n), t0(std::chrono::steady_clock::now()) {}
+    explicit McProfScope(const char *n) : name(n), is_main(mc_prof_is_main_thread() != 0) {
+        mc_prof_begin(n);
+        if (is_main) t0 = std::chrono::steady_clock::now();
+    }
+    McProfScope(const char *n, const char *args) : name(n), is_main(mc_prof_is_main_thread() != 0) {
+        mc_prof_begin_args(n, args);
+        if (is_main) t0 = std::chrono::steady_clock::now();
+    }
     ~McProfScope() {
-        auto t1 = std::chrono::steady_clock::now();
-        double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-        McProfiler::get().record(name, ms);
+        mc_prof_end();
+        if (is_main) {
+            auto t1 = std::chrono::steady_clock::now();
+            double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            McProfiler::get().record(name, ms);
+        }
     }
 };
 
 #define MC_PROF_CAT2(a, b) a##b
 #define MC_PROF_CAT(a, b)  MC_PROF_CAT2(a, b)
 #define MC_PROF_SCOPE(name) McProfScope MC_PROF_CAT(_mc_prof_, __LINE__)(name)
+#define MC_PROF_SCOPE_ARGS(name, args) McProfScope MC_PROF_CAT(_mc_prof_, __LINE__)(name, args)
+
+#endif /* __cplusplus */
 
 #endif /* MANAGERC_PROF_H */

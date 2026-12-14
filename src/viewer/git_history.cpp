@@ -141,6 +141,7 @@ struct BlameWorker {
 static BlameWorker g_blame;
 
 static void blame_worker_loop() {
+    mc_prof_thread_name("GitBlame");
     for (;;) {
         BlameReq req;
         {
@@ -159,6 +160,7 @@ static void blame_worker_loop() {
         if (!rpre.empty() && rpre.back() != '/') rpre.push_back('/');
         if (req.abs_path.size() > rpre.size() && req.abs_path.compare(0, rpre.size(), rpre) == 0) {
             std::string rel = req.abs_path.substr(rpre.size());
+            MC_PROF_SCOPE_ARGS("git_blame_file", rel.c_str());
             std::string cmd = "GIT_TERMINAL_PROMPT=0 git -C " + sh_quote(req.git_root) +
                               " blame --porcelain -- " + sh_quote(rel) + " 2>/dev/null";
             FILE *fp = popen(cmd.c_str(), "r");
@@ -398,6 +400,8 @@ void viewer_start_git_history(ViewerState &st, int max_commits) {
     float tau_days = st.git_history.tau_days;
 
     g_hist_job.worker = std::thread([proj, file_paths, file_loc, file_in_deg, max_commits, tau_days, my_gen]() {
+        mc_prof_thread_name("GitHistory");
+        MC_PROF_SCOPE("git_history_total");
         auto t0 = std::chrono::steady_clock::now();
         GitHistoryState res;
         res.max_commits = max_commits;
@@ -407,16 +411,19 @@ void viewer_start_git_history(ViewerState &st, int max_commits) {
         res.file_blame.resize(file_paths.size());
 
         /* 1. Find git repo top-level */
-        std::string top_cmd = "git -C " + sh_quote(proj) + " rev-parse --show-toplevel 2>/dev/null";
-        FILE *fp = popen(top_cmd.c_str(), "r");
-        if (fp) {
-            char buf[1024];
-            if (fgets(buf, sizeof(buf), fp)) {
-                size_t l = strlen(buf);
-                while (l > 0 && (buf[l - 1] == '\n' || buf[l - 1] == '\r')) buf[--l] = '\0';
-                res.git_root = buf;
+        {
+            MC_PROF_SCOPE("git_hist_rev_parse");
+            std::string top_cmd = "git -C " + sh_quote(proj) + " rev-parse --show-toplevel 2>/dev/null";
+            FILE *fp = popen(top_cmd.c_str(), "r");
+            if (fp) {
+                char buf[1024];
+                if (fgets(buf, sizeof(buf), fp)) {
+                    size_t l = strlen(buf);
+                    while (l > 0 && (buf[l - 1] == '\n' || buf[l - 1] == '\r')) buf[--l] = '\0';
+                    res.git_root = buf;
+                }
+                pclose(fp);
             }
-            pclose(fp);
         }
         if (res.git_root.empty()) {
             res.is_git_repo = false;
@@ -448,6 +455,7 @@ void viewer_start_git_history(ViewerState &st, int max_commits) {
            whereas --name-status reads commit trees only (100% local & instant!). */
         bool is_promisor = false;
         {
+            MC_PROF_SCOPE("git_hist_check_partial");
             std::string pcmd = "GIT_TERMINAL_PROMPT=0 git -C " + sh_quote(res.git_root) +
                                " config --get extensions.partialclone 2>/dev/null";
             FILE *pfp = popen(pcmd.c_str(), "r");
@@ -460,12 +468,14 @@ void viewer_start_git_history(ViewerState &st, int max_commits) {
         res.is_partial_clone = is_promisor;
 
         /* 2. Single-shot git log (--numstat on full clones, --name-status on partial clones) */
-        char log_cmd[2048];
-        snprintf(log_cmd, sizeof(log_cmd),
-                 "GIT_TERMINAL_PROMPT=0 git -C %s log -n %d %s --date=unix --format=\"COMMIT%%x09%%H%%x09%%at%%x09%%an%%x09%%ae%%x09%%s\" 2>/dev/null",
-                 sh_quote(res.git_root).c_str(), max_commits,
-                 is_promisor ? "--name-status" : "--numstat");
-        FILE *lfp = popen(log_cmd, "r");
+        {
+            MC_PROF_SCOPE_ARGS("git_hist_git_log", is_promisor ? "name-status" : "numstat");
+            char log_cmd[2048];
+            snprintf(log_cmd, sizeof(log_cmd),
+                     "GIT_TERMINAL_PROMPT=0 git -C %s log -n %d %s --date=unix --format=\"COMMIT%%x09%%H%%x09%%at%%x09%%an%%x09%%ae%%x09%%s\" 2>/dev/null",
+                     sh_quote(res.git_root).c_str(), max_commits,
+                     is_promisor ? "--name-status" : "--numstat");
+            FILE *lfp = popen(log_cmd, "r");
         std::unordered_map<std::string, int> author_map;
         if (lfp) {
             char line[4096];
@@ -552,9 +562,13 @@ void viewer_start_git_history(ViewerState &st, int max_commits) {
             }
             pclose(lfp);
         }
+        }
 
         if (res.commits.size() <= 1) res.shallow_clone = true;
-        recompute_metrics_impl(res, file_loc, file_in_deg);
+        {
+            MC_PROF_SCOPE("git_hist_compute_metrics");
+            recompute_metrics_impl(res, file_loc, file_in_deg);
+        }
         res.ready = true;
         res.last_load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 

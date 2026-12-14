@@ -8,6 +8,7 @@
  *     struct/function bloat, cross-boundary wall crossings, and thrashing files.
  */
 #include "viewer_state.h"
+#include "mc_prof.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -71,7 +72,9 @@ void viewer_refresh_git_diff(ViewerState &st) {
     };
     static GitDiffCache s_cache;
     static std::mutex s_cache_mu;
+    mc_prof_begin("git_diff_lock_wait");
     std::lock_guard<std::mutex> lk(s_cache_mu);
+    mc_prof_end();
 
     bool cache_stale = !s_cache.valid || s_cache.dir != dir || s_cache.gen_ts != st.idx.generated_at ||
                        s_cache.scope != st.diff_scope || s_cache.ref_a != st.diff_ref_a || s_cache.ref_b != st.diff_ref_b;
@@ -87,16 +90,21 @@ void viewer_refresh_git_diff(ViewerState &st) {
         s_cache.deleted_files.clear();
         s_cache.valid = true;
 
-        std::string top_cmd = "GIT_TERMINAL_PROMPT=0 git -C " + sh_quote(dir) + " rev-parse --show-toplevel 2>/dev/null";
-        FILE *fp = popen(top_cmd.c_str(), "r");
-        if (!fp) return;
-        char lbuf[1024] = {};
-        if (fgets(lbuf, sizeof(lbuf), fp)) {
-            size_t len = strlen(lbuf);
-            while (len > 0 && (lbuf[len - 1] == '\n' || lbuf[len - 1] == '\r')) lbuf[--len] = '\0';
-            s_cache.git_root = lbuf;
+        {
+            MC_PROF_SCOPE("git_diff_rev_parse");
+            std::string top_cmd = "GIT_TERMINAL_PROMPT=0 git -C " + sh_quote(dir) + " rev-parse --show-toplevel 2>/dev/null";
+            FILE *fp = popen(top_cmd.c_str(), "r");
+            if (!fp) return;
+            char lbuf[1024] = {};
+            if (fgets(lbuf, sizeof(lbuf), fp)) {
+                size_t len = strlen(lbuf);
+                while (len > 0 && (lbuf[len - 1] == '\n' || lbuf[len - 1] == '\r')) lbuf[--len] = '\0';
+                s_cache.git_root = lbuf;
+            }
+            if (pclose(fp) != 0 || s_cache.git_root.empty()) { s_cache.git_root.clear(); return; }
         }
-        if (pclose(fp) != 0 || s_cache.git_root.empty()) { s_cache.git_root.clear(); return; }
+        FILE *fp = nullptr;
+        char lbuf[1024] = {};
 
         std::error_code ec;
         fs::path root_p = fs::weakly_canonical(fs::path(s_cache.git_root), ec);
@@ -126,63 +134,70 @@ void viewer_refresh_git_diff(ViewerState &st) {
         }
 
         /* 1. Get exact Added / Modified / Deleted file statuses */
-        std::string ns_cmd = "GIT_TERMINAL_PROMPT=0 git -C " + sh_quote(s_cache.git_root) +
-                             " diff --name-status " + range_args + " -- 2>/dev/null";
-        fp = popen(ns_cmd.c_str(), "r");
-        if (fp) {
-            while (fgets(lbuf, sizeof(lbuf), fp)) {
-                size_t len = strlen(lbuf);
-                while (len > 0 && (lbuf[len - 1] == '\n' || lbuf[len - 1] == '\r')) lbuf[--len] = '\0';
-                const char *t1 = strchr(lbuf, '\t');
-                if (!t1) continue;
-                char kind = lbuf[0];
-                const char *t2 = strchr(t1 + 1, '\t');
-                std::string rel = t2 ? std::string(t2 + 1) : std::string(t1 + 1);
-                if (kind == 'A') s_cache.file_status[rel] = (uint8_t)DiffKind::Added;
-                else if (kind == 'D') s_cache.deleted_files.push_back(rel);
-                else s_cache.file_status[rel] = (uint8_t)DiffKind::Modified;
+        {
+            MC_PROF_SCOPE("git_diff_name_status");
+            std::string ns_cmd = "GIT_TERMINAL_PROMPT=0 git -C " + sh_quote(s_cache.git_root) +
+                                 " diff --name-status " + range_args + " -- 2>/dev/null";
+            fp = popen(ns_cmd.c_str(), "r");
+            if (fp) {
+                while (fgets(lbuf, sizeof(lbuf), fp)) {
+                    size_t len = strlen(lbuf);
+                    while (len > 0 && (lbuf[len - 1] == '\n' || lbuf[len - 1] == '\r')) lbuf[--len] = '\0';
+                    const char *t1 = strchr(lbuf, '\t');
+                    if (!t1) continue;
+                    char kind = lbuf[0];
+                    const char *t2 = strchr(t1 + 1, '\t');
+                    std::string rel = t2 ? std::string(t2 + 1) : std::string(t1 + 1);
+                    if (kind == 'A') s_cache.file_status[rel] = (uint8_t)DiffKind::Added;
+                    else if (kind == 'D') s_cache.deleted_files.push_back(rel);
+                    else s_cache.file_status[rel] = (uint8_t)DiffKind::Modified;
+                }
+                pclose(fp);
             }
-            pclose(fp);
         }
 
         /* 2. Parse unified=0 hunks (skip on partial clones for historical scopes to avoid network blob fetches) */
         bool skip_hunks = st.git_history.is_partial_clone && (st.diff_scope != DiffScope::WorkingTree);
-        std::string diff_cmd = "GIT_TERMINAL_PROMPT=0 git -C " + sh_quote(s_cache.git_root) +
-                               " diff --unified=0 " + range_args + " -- 2>/dev/null";
-        fp = skip_hunks ? nullptr : popen(diff_cmd.c_str(), "r");
-        if (fp) {
-            std::string cur_file;
-            while (fgets(lbuf, sizeof(lbuf), fp)) {
-                if (strncmp(lbuf, "+++ b/", 6) == 0) {
-                    cur_file = lbuf + 6;
-                    while (!cur_file.empty() && (cur_file.back() == '\n' || cur_file.back() == '\r'))
-                        cur_file.pop_back();
-                } else if (strncmp(lbuf, "+++ /dev/null", 13) == 0) {
-                    cur_file.clear();
-                } else if (strncmp(lbuf, "@@ ", 3) == 0 && !cur_file.empty()) {
-                    int del_cnt = 1;
-                    const char *minus = strchr(lbuf + 3, '-');
-                    if (minus) {
-                        unsigned int os = 0, oc = 1;
-                        if (sscanf(minus + 1, "%u,%u", &os, &oc) == 2) del_cnt = (int)oc;
-                    }
-                    const char *plus = strchr(lbuf + 3, '+');
-                    if (plus) {
-                        unsigned int ns = 0, nc = 1;
-                        if (sscanf(plus + 1, "%u,%u", &ns, &nc) == 2) {
-                            uint32_t ne = (nc == 0) ? ns : (ns + nc - 1);
-                            s_cache.changed_hunks[cur_file].push_back({ns, ne, del_cnt});
-                        } else if (sscanf(plus + 1, "%u", &ns) == 1) {
-                            s_cache.changed_hunks[cur_file].push_back({ns, ns, del_cnt});
+        {
+            MC_PROF_SCOPE("git_diff_hunks");
+            std::string diff_cmd = "GIT_TERMINAL_PROMPT=0 git -C " + sh_quote(s_cache.git_root) +
+                                   " diff --unified=0 " + range_args + " -- 2>/dev/null";
+            fp = skip_hunks ? nullptr : popen(diff_cmd.c_str(), "r");
+            if (fp) {
+                std::string cur_file;
+                while (fgets(lbuf, sizeof(lbuf), fp)) {
+                    if (strncmp(lbuf, "+++ b/", 6) == 0) {
+                        cur_file = lbuf + 6;
+                        while (!cur_file.empty() && (cur_file.back() == '\n' || cur_file.back() == '\r'))
+                            cur_file.pop_back();
+                    } else if (strncmp(lbuf, "+++ /dev/null", 13) == 0) {
+                        cur_file.clear();
+                    } else if (strncmp(lbuf, "@@ ", 3) == 0 && !cur_file.empty()) {
+                        int del_cnt = 1;
+                        const char *minus = strchr(lbuf + 3, '-');
+                        if (minus) {
+                            unsigned int os = 0, oc = 1;
+                            if (sscanf(minus + 1, "%u,%u", &os, &oc) == 2) del_cnt = (int)oc;
+                        }
+                        const char *plus = strchr(lbuf + 3, '+');
+                        if (plus) {
+                            unsigned int ns = 0, nc = 1;
+                            if (sscanf(plus + 1, "%u,%u", &ns, &nc) == 2) {
+                                uint32_t ne = (nc == 0) ? ns : (ns + nc - 1);
+                                s_cache.changed_hunks[cur_file].push_back({ns, ne, del_cnt});
+                            } else if (sscanf(plus + 1, "%u", &ns) == 1) {
+                                s_cache.changed_hunks[cur_file].push_back({ns, ns, del_cnt});
+                            }
                         }
                     }
                 }
+                pclose(fp);
             }
-            pclose(fp);
         }
 
         /* 3. WorkingTree mode: also include untracked source files */
         if (st.diff_scope == DiffScope::WorkingTree) {
+            MC_PROF_SCOPE("git_diff_status_untracked");
             std::string st_cmd = "GIT_TERMINAL_PROMPT=0 git -C " + sh_quote(s_cache.git_root) +
                                  " status --porcelain 2>/dev/null";
             fp = popen(st_cmd.c_str(), "r");
@@ -202,6 +217,8 @@ void viewer_refresh_git_diff(ViewerState &st) {
     if (s_cache.git_root.empty()) return;
     st.watchdog.deleted_files = s_cache.deleted_files;
     if (s_cache.changed_hunks.empty() && s_cache.file_status.empty() && s_cache.deleted_files.empty()) return;
+
+    MC_PROF_SCOPE("git_diff_apply_nodes");
 
     std::error_code ec;
     const std::string &git_root = s_cache.git_root;

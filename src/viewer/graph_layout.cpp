@@ -900,9 +900,12 @@ static bool restore_layout_snapshot(ViewerState &st, const LayoutSnapshot &sn) {
 }
 
 void viewer_build_layout(ViewerState &st) {
-    MC_PROF_SCOPE("layout_build_total");
+    static const char *kModeNames[] = { "Codepath", "FileTU", "StructPrimacy", "Classes", "Activity" };
     int vm_slot = (int)st.view_mode;
+    const char *mname = (vm_slot >= 0 && vm_slot <= 4) ? kModeNames[vm_slot] : "Unknown";
+    MC_PROF_SCOPE_ARGS("layout_build_total", mname);
     if (vm_slot >= 1 && vm_slot <= 4) {
+        MC_PROF_SCOPE("layout_cache_lookup");
         std::lock_guard<std::mutex> lk(s_layout_cache_mu);
         if (restore_layout_snapshot(st, s_layout_cache[vm_slot])) {
             return;
@@ -3009,6 +3012,8 @@ void viewer_start_prewarm(const ViewerState &st) {
     ViewMode cur_mode = st.view_mode;
 
     s_prewarm_thread = std::thread([idx_copy, index_path, project_dir, file_includes, cur_mode]() {
+        mc_prof_thread_name("Prewarm");
+        MC_PROF_SCOPE("prewarm_total");
         const ViewMode order[3] = { ViewMode::StructPrimacy, ViewMode::Classes, ViewMode::FileTU };
         for (ViewMode vm : order) {
             if (s_prewarm_cancel.load()) break;

@@ -1,5 +1,6 @@
 #include "viewer_state.h"
 #include "mc_prof.h"
+#include "mc_diag.h"
 #include "sdf_renderer.h"
 #include "imgui.h"
 #include "imgui_impl_sdl2.h"
@@ -262,13 +263,24 @@ struct BgIndexer {
 
         worker = std::thread([this, argv0_s, dir_str = dir.string(), tmp_p, final_p,
                               vm, dscope, buoyancy_heat, gh_copy, run_introspect]() {
+            mc_prof_thread_name("BgIndexer");
+            MC_PROF_SCOPE_ARGS("bg_indexer_total", dir_str.c_str());
             std::error_code f_ec;
-            bool has_cached = fs::exists(final_p, f_ec) && fs::file_size(final_p, f_ec) >= 64;
-            bool do_introspect = run_introspect || !has_cached || !is_index_fresh(fs::path(dir_str), fs::path(final_p));
+            bool do_introspect = false;
+            {
+                MC_PROF_SCOPE("bg_indexer_check_fresh");
+                bool has_cached = fs::exists(final_p, f_ec) && fs::file_size(final_p, f_ec) >= 64;
+                do_introspect = run_introspect || !has_cached || !is_index_fresh(fs::path(dir_str), fs::path(final_p));
+            }
             if (do_introspect) {
                 std::string cmd;
                 int total_tus = 0;
-                if (!build_introspect_cmd(argv0_s.c_str(), dir_str, tmp_p, cmd, total_tus)) {
+                bool built_cmd = false;
+                {
+                    MC_PROF_SCOPE("bg_indexer_build_cmd");
+                    built_cmd = build_introspect_cmd(argv0_s.c_str(), dir_str, tmp_p, cmd, total_tus);
+                }
+                if (!built_cmd) {
                     std::lock_guard<std::mutex> lk(mu);
                     err = "No supported source files found in " + dir_str;
                     ok.store(false);
@@ -281,25 +293,29 @@ struct BgIndexer {
                     std::lock_guard<std::mutex> lk(mu);
                     stage = "Indexing";
                 }
-                std::string full_cmd = cmd + " 2>/dev/null";
-                FILE *fp = popen(full_cmd.c_str(), "r");
-                if (!fp) {
-                    std::lock_guard<std::mutex> lk(mu);
-                    err = "Failed to spawn introspect";
-                    ok.store(false);
-                    running.store(false);
-                    finished.store(true);
-                    return;
-                }
-                char line[512];
-                while (fgets(line, sizeof(line), fp)) {
-                    int d = 0, t = 0;
-                    if (sscanf(line, "introspect: progress %d/%d", &d, &t) == 2) {
-                        done.store(d);
-                        total.store(t);
+                int rc = -1;
+                {
+                    MC_PROF_SCOPE("bg_indexer_run_introspect");
+                    std::string full_cmd = cmd + " 2>/dev/null";
+                    FILE *fp = popen(full_cmd.c_str(), "r");
+                    if (!fp) {
+                        std::lock_guard<std::mutex> lk(mu);
+                        err = "Failed to spawn introspect";
+                        ok.store(false);
+                        running.store(false);
+                        finished.store(true);
+                        return;
                     }
+                    char line[512];
+                    while (fgets(line, sizeof(line), fp)) {
+                        int d = 0, t = 0;
+                        if (sscanf(line, "introspect: progress %d/%d", &d, &t) == 2) {
+                            done.store(d);
+                            total.store(t);
+                        }
+                    }
+                    rc = pclose(fp);
                 }
-                int rc = pclose(fp);
                 if (rc != 0) {
                     std::error_code rm_ec;
                     fs::remove(tmp_p, rm_ec);
@@ -311,7 +327,10 @@ struct BgIndexer {
                     return;
                 }
                 std::error_code rn_ec;
-                fs::rename(tmp_p, final_p, rn_ec);
+                {
+                    MC_PROF_SCOPE("bg_indexer_rename");
+                    fs::rename(tmp_p, final_p, rn_ec);
+                }
                 if (rn_ec) {
                     std::lock_guard<std::mutex> lk(mu);
                     err = "Failed to install index: " + rn_ec.message();
@@ -328,7 +347,12 @@ struct BgIndexer {
             }
             auto stg = std::make_unique<ViewerState>();
             char lerr[256] = {};
-            if (!core_load_index(final_p.c_str(), &stg->idx, lerr, sizeof(lerr))) {
+            bool loaded_ok = false;
+            {
+                MC_PROF_SCOPE("bg_indexer_load_marshal");
+                loaded_ok = core_load_index(final_p.c_str(), &stg->idx, lerr, sizeof(lerr));
+            }
+            if (!loaded_ok) {
                 std::lock_guard<std::mutex> lk(mu);
                 err = std::string("Failed to load index: ") + lerr;
                 ok.store(false);
@@ -342,8 +366,14 @@ struct BgIndexer {
             stg->diff_scope = dscope;
             stg->buoyancy_by_heat = buoyancy_heat;
             stg->git_history = gh_copy;
-            viewer_build_layout(*stg);
-            viewer_load_pins(*stg, viewer_pins_path(*stg));
+            {
+                MC_PROF_SCOPE("bg_indexer_layout");
+                viewer_build_layout(*stg);
+            }
+            {
+                MC_PROF_SCOPE("bg_indexer_load_pins");
+                viewer_load_pins(*stg, viewer_pins_path(*stg));
+            }
 
             {
                 std::lock_guard<std::mutex> lk(mu);
@@ -387,6 +417,8 @@ struct BgIndexer {
         gh_copy.file_stats = st.git_history.file_stats;
 
         worker = std::thread([this, idx_copy, idx_path, proj_dir, incs, vm, dscope, bheat, gh_copy]() {
+            mc_prof_thread_name("BgLayout");
+            MC_PROF_SCOPE("bg_layout_total");
             auto stg = std::make_unique<ViewerState>();
             stg->idx = idx_copy;
             stg->index_path = idx_path;
@@ -425,6 +457,8 @@ struct BgWatcher {
         join_if_needed();
         checking.store(true);
         worker = std::thread([this, dir, marshal_path]() {
+            mc_prof_thread_name("BgWatcher");
+            MC_PROF_SCOPE("bg_watcher_check_fresh");
             if (!is_index_fresh(fs::path(dir), fs::path(marshal_path))) {
                 dirty.store(true);
             }
@@ -664,13 +698,18 @@ int main(int argc, char **argv) {
     const char *path = nullptr;
     const char *script_path = nullptr;
     const char *diff_path = nullptr;
+    const char *prof_out = nullptr;
     bool headless_check = false;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--headless-check")) headless_check = true;
         else if (!strcmp(argv[i], "--script") && i + 1 < argc) script_path = argv[++i];
         else if (!strcmp(argv[i], "--diff") && i + 1 < argc) diff_path = argv[++i];
+        else if (!strcmp(argv[i], "--prof-out") && i + 1 < argc) prof_out = argv[++i];
         else if (argv[i][0] != '-') path = argv[i];
     }
+
+    mc_prof_init(prof_out);
+    mc_diag_install("managerc_viewer");
 
     ScriptPlayer script;
     if (script_path && !script.load(script_path)) {
@@ -714,6 +753,7 @@ int main(int argc, char **argv) {
         viewer_stop_prewarm();
         viewer_stop_git_history();
         core_free(&st.idx);
+        mc_prof_shutdown();
         return rc;
     }
 
@@ -1269,7 +1309,7 @@ int main(int argc, char **argv) {
             }
         }
 
-        SDL_GL_SwapWindow(window);
+        { MC_PROF_SCOPE("sdl_gl_swap"); SDL_GL_SwapWindow(window); }
     }
 
     viewer_stop_prewarm();
@@ -1282,5 +1322,6 @@ int main(int argc, char **argv) {
     SDL_DestroyWindow(window);
     SDL_Quit();
     core_free(&st.idx);
+    mc_prof_shutdown();
     return 0;
 }
