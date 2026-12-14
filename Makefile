@@ -13,7 +13,7 @@
 CC      ?= clang
 CXX     ?= clang++
 CFLAGS  ?= -O2 -g -Wall -Wextra -Wno-unused-parameter
-CXXFLAGS ?= -O2 -g -std=c++17 -fno-rtti -fno-threadsafe-statics -Wall -Wextra -Wno-unused-parameter
+CXXFLAGS ?= -O2 -g -std=c++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics -Wall -Wextra -Wno-unused-parameter
 LDFLAGS ?= -rdynamic
 INC     := -Iinclude -Ithird_party/marshal -Ithird_party -Ithird_party/stb
 IMGUI_INC := -Ithird_party/imgui -Ithird_party/imgui/backends
@@ -138,5 +138,5 @@ prof:
 debug:
 	$(MAKE) clean
 	$(MAKE) CFLAGS="-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fsanitize-trap=undefined -Wall -Wextra -Wno-unused-parameter" \
-	        CXXFLAGS="-O1 -g -std=c++17 -fno-rtti -fno-threadsafe-statics -fno-omit-frame-pointer -fsanitize=address,undefined -fsanitize-trap=undefined -Wall -Wextra -Wno-unused-parameter" \
+	        CXXFLAGS="-O1 -g -std=c++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-omit-frame-pointer -fsanitize=address,undefined -fsanitize-trap=undefined -Wall -Wextra -Wno-unused-parameter" \
 	        LDFLAGS="-rdynamic -fsanitize=address,undefined" all

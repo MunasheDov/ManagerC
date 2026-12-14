@@ -13,7 +13,6 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
-#include <functional>
 #include <string>
 #include <vector>
 
@@ -182,16 +181,179 @@ enum PalSection : int {
     PSECT_SYMBOL = 3
 };
 
+enum PalAction : uint8_t {
+    PACT_NONE = 0,
+    PACT_VIEW_MODE,         /* arg = (int)ViewMode */
+    PACT_LENS,              /* arg = (int)ColorLens */
+    PACT_TOGGLE_FOSSILS,
+    PACT_TOGGLE_HIDE_FILT,
+    PACT_CLEAR_FILTERS,
+    PACT_DIFF_SCOPE,        /* arg = (int)DiffScope */
+    PACT_TOGGLE_TIMELINE,
+    PACT_TOGGLE_BLAME,
+    PACT_OPEN_DIALOG,
+    PACT_REINDEX,
+    PACT_FIT_VIEW,
+    PACT_TOGGLE_PROF_HUD,
+    PACT_TOGGLE_SDF,
+    PACT_PACK_COPY,
+    PACT_CLEAR_ALL_NOTES,
+    PACT_EXPLAIN_NODE,      /* arg = node idx */
+    PACT_WHY_NODE,          /* arg = node idx */
+    PACT_CUSTOM_NOTE_NODE,  /* arg = node idx */
+    PACT_CLEAR_NODE_NOTES,  /* arg = node idx */
+    PACT_TRACE_CODEPATH,    /* arg = node idx */
+    PACT_TOGGLE_PIN,        /* arg = node idx */
+    PACT_EXPLAIN_EDGE,      /* arg = edge idx */
+    PACT_CUSTOM_NOTE_EDGE,  /* arg = edge idx */
+    PACT_TOGGLE_FILE_EDGES,
+    PACT_TOGGLE_HIDE_UNUSED,
+    PACT_TOGGLE_HIDE_STATIC,
+    PACT_TOGGLE_ALL_EDGES,
+    PACT_TOGGLE_CHANGED_ONLY,
+    PACT_REFRESH_GIT_DIFF,
+    PACT_TOGGLE_AUTO_COPY,
+    PACT_TOGGLE_AUTO_WATCH,
+    PACT_CP_DEPTH_DELTA,    /* arg = +1 or -1 */
+    PACT_CP_TOGGLE_STATIC,
+    PACT_SAVE_PINS,
+    PACT_CLEAR_SEL,
+    PACT_SET_TARGET,        /* arg = target idx (-1 = all) */
+    PACT_OPEN_RECENT,       /* arg = recent_paths idx */
+    PACT_SELECT_NODE,       /* arg = node idx */
+    PACT_ZOOM_CONTAINER,    /* arg = container idx */
+};
+
+static void execute_pal_action(ViewerState &st, PalAction act, int arg, float canvas_w, float canvas_h) {
+    switch (act) {
+        case PACT_VIEW_MODE: {
+            viewer_nav_record_before_move(st);
+            st.view_mode = (ViewMode)arg;
+            if (st.view_mode == ViewMode::Buoyancy && st.color_lens == ColorLens::Role &&
+                st.git_history.ready && st.git_history.is_git_repo) {
+                st.color_lens = st.buoyancy_by_heat ? ColorLens::ActivityHeat : ColorLens::AgeSediment;
+            }
+            viewer_build_layout(st);
+            viewer_fit_view(st, canvas_w, canvas_h);
+            viewer_nav_record_after_move(st);
+            break;
+        }
+        case PACT_LENS: st.color_lens = (ColorLens)arg; break;
+        case PACT_TOGGLE_FOSSILS: st.filters.fossils_only = !st.filters.fossils_only; break;
+        case PACT_TOGGLE_HIDE_FILT: st.filters.hide_filtered = !st.filters.hide_filtered; break;
+        case PACT_CLEAR_FILTERS: st.filters.clear(); st.filter_changed_only = false; st.active_lang = 0; break;
+        case PACT_DIFF_SCOPE:
+            st.diff_scope = (DiffScope)arg;
+            if (st.diff_scope != DiffScope::WorkingTree) st.color_lens = ColorLens::DiffStatus;
+            viewer_refresh_git_diff(st);
+            break;
+        case PACT_TOGGLE_TIMELINE: st.timeline.open = !st.timeline.open; break;
+        case PACT_TOGGLE_BLAME: st.show_blame_gutter = !st.show_blame_gutter; break;
+        case PACT_OPEN_DIALOG: viewer_request_open_dialog(st); break;
+        case PACT_REINDEX: st.reindex_requested = true; break;
+        case PACT_FIT_VIEW:
+            viewer_nav_record_before_move(st);
+            viewer_fit_view(st, canvas_w, canvas_h);
+            viewer_nav_record_after_move(st);
+            break;
+        case PACT_TOGGLE_PROF_HUD: McProfiler::get().show_hud = !McProfiler::get().show_hud; break;
+        case PACT_TOGGLE_SDF: st.use_sdf_rects = !st.use_sdf_rects; break;
+        case PACT_PACK_COPY: {
+            viewer_rebuild_prompt(st);
+            if (!st.packed_prompt.empty()) {
+                int ok = (SDL_SetClipboardText(st.packed_prompt.c_str()) == 0);
+                st.status_msg = ok ? "Copied prompt to clipboard" : "Clipboard copy failed";
+                st.status_time = ImGui::GetTime();
+            }
+            break;
+        }
+        case PACT_CLEAR_ALL_NOTES: viewer_clear_all_notes(st); break;
+        case PACT_EXPLAIN_NODE:
+            if (arg >= 0 && arg < (int)st.nodes.size())
+                viewer_add_note(st, arg, -1, st.note_field_idx,
+                                st.nodes[arg].is_struct ? "Explain how this is structured and used."
+                                                        : "Explain what this function does and why.");
+            break;
+        case PACT_WHY_NODE:
+            viewer_add_note(st, arg, -1, st.note_field_idx, "Why does this exist / why is it designed this way?");
+            break;
+        case PACT_CUSTOM_NOTE_NODE: viewer_open_note_popup(st, arg, -1, st.note_field_idx); break;
+        case PACT_CLEAR_NODE_NOTES: viewer_clear_node_notes(st, arg); break;
+        case PACT_TRACE_CODEPATH:
+            if (arg >= 0 && arg < (int)st.nodes.size()) {
+                st.codepath_root_fn = st.nodes[arg].row_idx;
+                st.view_mode = ViewMode::Codepath;
+                viewer_build_layout(st);
+                viewer_fit_view(st, canvas_w, canvas_h);
+            }
+            break;
+        case PACT_TOGGLE_PIN: viewer_toggle_pin(st, arg); break;
+        case PACT_EXPLAIN_EDGE: viewer_add_note(st, -1, arg, INDEX_INVALID_IDX, "Explain this interaction and why it happens here."); break;
+        case PACT_CUSTOM_NOTE_EDGE: viewer_open_note_popup(st, -1, arg, INDEX_INVALID_IDX); break;
+        case PACT_TOGGLE_FILE_EDGES: st.show_file_edges = !st.show_file_edges; break;
+        case PACT_TOGGLE_HIDE_UNUSED: st.hide_unused = !st.hide_unused; break;
+        case PACT_TOGGLE_HIDE_STATIC: st.hide_static = !st.hide_static; break;
+        case PACT_TOGGLE_ALL_EDGES: st.show_all_edges = !st.show_all_edges; break;
+        case PACT_TOGGLE_CHANGED_ONLY: st.filter_changed_only = !st.filter_changed_only; break;
+        case PACT_REFRESH_GIT_DIFF:
+            viewer_refresh_git_diff(st);
+            st.status_msg = st.git_diff_summary.empty() ? "Working tree clean" : st.git_diff_summary;
+            st.status_time = ImGui::GetTime();
+            break;
+        case PACT_TOGGLE_AUTO_COPY: st.auto_copy_prompt = !st.auto_copy_prompt; break;
+        case PACT_TOGGLE_AUTO_WATCH: st.auto_watch = !st.auto_watch; break;
+        case PACT_CP_DEPTH_DELTA: {
+            int nd = st.codepath_max_depth + arg;
+            if (nd >= 1 && nd <= 8) {
+                st.codepath_max_depth = nd;
+                if (st.view_mode == ViewMode::Codepath) { viewer_build_layout(st); viewer_fit_view(st, canvas_w, canvas_h); }
+            }
+            break;
+        }
+        case PACT_CP_TOGGLE_STATIC:
+            st.codepath_show_static = !st.codepath_show_static;
+            if (st.view_mode == ViewMode::Codepath) { viewer_build_layout(st); viewer_fit_view(st, canvas_w, canvas_h); }
+            break;
+        case PACT_SAVE_PINS: {
+            bool ok = viewer_save_pins(st, viewer_pins_path(st));
+            st.status_msg = ok ? "Saved pins.marshal" : "Failed to save pins.marshal";
+            st.status_time = ImGui::GetTime();
+            break;
+        }
+        case PACT_CLEAR_SEL: st.selected_node = -1; st.selected_edge = -1; st.focused_node = -1; st.selected_sid.clear(); break;
+        case PACT_SET_TARGET: st.active_target = arg; break;
+        case PACT_OPEN_RECENT:
+            if (arg >= 0 && arg < (int)st.recent_paths.size()) st.pending_open_path = st.recent_paths[arg];
+            break;
+        case PACT_SELECT_NODE: viewer_select_node(st, arg, true); break;
+        case PACT_ZOOM_CONTAINER: {
+            if (arg < 0 || arg >= (int)st.containers.size()) break;
+            const auto &c = st.containers[arg];
+            viewer_nav_record_before_move(st);
+            float gw = std::max(1.0f, c.x1 - c.x0), gh = std::max(1.0f, c.y1 - c.y0);
+            float z = std::max(0.42f, std::min(1.05f, std::min((canvas_w - 80.0f) / gw, (canvas_h - 80.0f) / gh)));
+            st.cam.zoom = st.cam.target_zoom = z;
+            st.cam.easing = false;
+            st.cam.pan_x = canvas_w * 0.5f - (c.x0 + c.x1) * 0.5f * z;
+            st.cam.pan_y = canvas_h * 0.5f - (c.y0 + c.y1) * 0.5f * z;
+            viewer_nav_record_after_move(st);
+            break;
+        }
+        default: break;
+    }
+}
+
 struct PalEntry {
     int section = PSECT_CMD;
-    std::string tag;       /* e.g. "CMD", "STRUCT", "FN", "FILE", "TARGET", "RECENT" */
-    std::string title;     /* primary searchable text */
-    std::string detail;    /* secondary dim info (file, size, description) */
-    std::string shortcut;  /* right-aligned keybinding hint */
+    std::string tag;
+    std::string title;
+    std::string detail;
+    std::string shortcut;
     int score = 0;
-    int recency = 0;       /* higher = more recently visited */
+    int recency = 0;
     int importance = 0;
-    std::function<void()> run;
+    PalAction action = PACT_NONE;
+    int arg = 0;
 };
 
 void viewer_request_command_palette(ViewerState &st, const char *initial_query) {
@@ -243,7 +405,7 @@ void viewer_draw_command_palette(ViewerState &st, float canvas_w, float canvas_h
     std::vector<PalEntry> all;
     all.reserve(64 + st.nodes.size() + st.containers.size());
 
-    auto add_cmd = [&](const char *title, const char *detail, const char *shortcut, int imp, std::function<void()> fn) {
+    auto add_cmd = [&](const char *title, const char *detail, const char *shortcut, int imp, PalAction act, int arg = 0) {
         PalEntry e;
         e.section = PSECT_CMD;
         e.tag = "CMD";
@@ -251,166 +413,74 @@ void viewer_draw_command_palette(ViewerState &st, float canvas_w, float canvas_h
         e.detail = detail ? detail : "";
         e.shortcut = shortcut ? shortcut : "";
         e.importance = imp;
-        e.run = std::move(fn);
+        e.action = act;
+        e.arg = arg;
         all.push_back(std::move(e));
     };
 
     /* Core Navigation & View Verbs */
-    add_cmd("View: Architecture (File / TU)", "Layered dependency graph + coupling clusters", "1", 100, [&]() {
-        viewer_nav_record_before_move(st); st.view_mode = ViewMode::FileTU; viewer_build_layout(st); viewer_fit_view(st, canvas_w, canvas_h); viewer_nav_record_after_move(st);
-    });
-    add_cmd("View: Activity (Git Recency / Churn)", "Active code floats to top, ancient untouched code sinks to bottom", "5", 92, [&]() {
-        viewer_nav_record_before_move(st);
-        st.view_mode = ViewMode::Buoyancy;
-        if (st.color_lens == ColorLens::Role && st.git_history.ready && st.git_history.is_git_repo)
-            st.color_lens = st.buoyancy_by_heat ? ColorLens::ActivityHeat : ColorLens::AgeSediment;
-        viewer_build_layout(st); viewer_fit_view(st, canvas_w, canvas_h); viewer_nav_record_after_move(st);
-    });
-    add_cmd("Lens: Role (Default Colors)", "Color cards by Entry / Public / Static / Struct role", "", 85, [&]() { st.color_lens = ColorLens::Role; });
-    add_cmd("Lens: Git Activity Heat", "Thermal heatmap of recency-weighted churn", "", 86, [&]() { st.color_lens = ColorLens::ActivityHeat; });
-    add_cmd("Lens: Age / Sediment", "Color by time since last commit (ancient blue -> recent gold)", "", 85, [&]() { st.color_lens = ColorLens::AgeSediment; });
-    add_cmd("Lens: Author (Git Blame)", "Color files by dominant git author + ownership strip", "", 84, [&]() { st.color_lens = ColorLens::BlameAuthor; });
-    add_cmd("Lens: Diff Status (+/-/~)", "Highlight modified / added / deleted files", "", 84, [&]() { st.color_lens = ColorLens::DiffStatus; });
-    add_cmd("Lens: Language", "Color cards by programming language", "", 80, [&]() { st.color_lens = ColorLens::Language; });
-    add_cmd("Filter: Toggle Fossils Only (>180d)", "Highlight ancient load-bearing files", "", 78, [&]() { st.filters.fossils_only = !st.filters.fossils_only; });
-    add_cmd("Filter: Toggle Hide vs Dim", "Hide filtered-out items instead of dimming them", "", 78, [&]() { st.filters.hide_filtered = !st.filters.hide_filtered; });
-    add_cmd("Filter: Clear All Filters", "Reset all active filters and language/diff masks", "", 82, [&]() { st.filters.clear(); st.filter_changed_only = false; st.active_lang = 0; });
-    add_cmd("Diff: Working Tree (HEAD)", "Compare working tree against HEAD", "", 83, [&]() { st.diff_scope = DiffScope::WorkingTree; viewer_refresh_git_diff(st); });
-    add_cmd("Diff: Last Commit (HEAD~1..HEAD)", "Inspect changes in the most recent commit", "", 83, [&]() { st.diff_scope = DiffScope::LastCommit; st.color_lens = ColorLens::DiffStatus; viewer_refresh_git_diff(st); });
-    add_cmd("Diff: Branch vs main/master", "Inspect all changes on current branch", "", 82, [&]() { st.diff_scope = DiffScope::BranchVsMain; st.color_lens = ColorLens::DiffStatus; viewer_refresh_git_diff(st); });
-    add_cmd("Timeline: Toggle Commit Scrubber", "Scrub through git history with anchored birth/death animation", "T", 86, [&]() { st.timeline.open = !st.timeline.open; });
-    add_cmd("Blame: Toggle Line-Level Blame Gutter", "Show author-colored git blame gutter in Inspector & zoomed bodies", "", 80, [&]() { st.show_blame_gutter = !st.show_blame_gutter; });
-    add_cmd("View: Struct Primacy (Dataflow)", "Producer -> State -> Consumer dataflow graph", "2", 99, [&]() {
-        viewer_nav_record_before_move(st); st.view_mode = ViewMode::StructPrimacy; viewer_build_layout(st); viewer_fit_view(st, canvas_w, canvas_h); viewer_nav_record_after_move(st);
-    });
-    add_cmd("View: Classes (OOP / C-OOP)", "Class cards grouping state/fields with owned methods (C#/C++/Py/C)", "3", 98, [&]() {
-        viewer_nav_record_before_move(st); st.view_mode = ViewMode::Classes; viewer_build_layout(st); viewer_fit_view(st, canvas_w, canvas_h); viewer_nav_record_after_move(st);
-    });
-    add_cmd("View: Codepath (Call Graph)", "Left-to-right execution spine with struct READ/MUTATE pills", "4", 97, [&]() {
-        viewer_nav_record_before_move(st); st.view_mode = ViewMode::Codepath; viewer_build_layout(st); viewer_fit_view(st, canvas_w, canvas_h); viewer_nav_record_after_move(st);
-    });
-    add_cmd("File: Open Project or Index...", "Prospero-style path picker & recent projects", "Ctrl+O", 97, [&]() {
-        viewer_request_open_dialog(st);
-    });
+    add_cmd("View: Architecture (File / TU)", "Layered dependency graph + coupling clusters", "1", 100, PACT_VIEW_MODE, (int)ViewMode::FileTU);
+    add_cmd("View: Activity (Git Recency / Churn)", "Active code floats to top, ancient untouched code sinks to bottom", "5", 92, PACT_VIEW_MODE, (int)ViewMode::Buoyancy);
+    add_cmd("Lens: Role (Default Colors)", "Color cards by Entry / Public / Static / Struct role", "", 85, PACT_LENS, (int)ColorLens::Role);
+    add_cmd("Lens: Git Activity Heat", "Thermal heatmap of recency-weighted churn", "", 86, PACT_LENS, (int)ColorLens::ActivityHeat);
+    add_cmd("Lens: Age / Sediment", "Color by time since last commit (ancient blue -> recent gold)", "", 85, PACT_LENS, (int)ColorLens::AgeSediment);
+    add_cmd("Lens: Author (Git Blame)", "Color files by dominant git author + ownership strip", "", 84, PACT_LENS, (int)ColorLens::BlameAuthor);
+    add_cmd("Lens: Diff Status (+/-/~)", "Highlight modified / added / deleted files", "", 84, PACT_LENS, (int)ColorLens::DiffStatus);
+    add_cmd("Lens: Language", "Color cards by programming language", "", 80, PACT_LENS, (int)ColorLens::Language);
+    add_cmd("Filter: Toggle Fossils Only (>180d)", "Highlight ancient load-bearing files", "", 78, PACT_TOGGLE_FOSSILS);
+    add_cmd("Filter: Toggle Hide vs Dim", "Hide filtered-out items instead of dimming them", "", 78, PACT_TOGGLE_HIDE_FILT);
+    add_cmd("Filter: Clear All Filters", "Reset all active filters and language/diff masks", "", 82, PACT_CLEAR_FILTERS);
+    add_cmd("Diff: Working Tree (HEAD)", "Compare working tree against HEAD", "", 83, PACT_DIFF_SCOPE, (int)DiffScope::WorkingTree);
+    add_cmd("Diff: Last Commit (HEAD~1..HEAD)", "Inspect changes in the most recent commit", "", 83, PACT_DIFF_SCOPE, (int)DiffScope::LastCommit);
+    add_cmd("Diff: Branch vs main/master", "Inspect all changes on current branch", "", 82, PACT_DIFF_SCOPE, (int)DiffScope::BranchVsMain);
+    add_cmd("Timeline: Toggle Commit Scrubber", "Scrub through git history with anchored birth/death animation", "T", 86, PACT_TOGGLE_TIMELINE);
+    add_cmd("Blame: Toggle Line-Level Blame Gutter", "Show author-colored git blame gutter in Inspector & zoomed bodies", "", 80, PACT_TOGGLE_BLAME);
+    add_cmd("View: Struct Primacy (Dataflow)", "Producer -> State -> Consumer dataflow graph", "2", 99, PACT_VIEW_MODE, (int)ViewMode::StructPrimacy);
+    add_cmd("View: Classes (OOP / C-OOP)", "Class cards grouping state/fields with owned methods (C#/C++/Py/C)", "3", 98, PACT_VIEW_MODE, (int)ViewMode::Classes);
+    add_cmd("View: Codepath (Call Graph)", "Left-to-right execution spine with struct READ/MUTATE pills", "4", 97, PACT_VIEW_MODE, (int)ViewMode::Codepath);
+    add_cmd("File: Open Project or Index...", "Prospero-style path picker & recent projects", "Ctrl+O", 97, PACT_OPEN_DIALOG);
     if (!st.project_dir.empty()) {
-        add_cmd("File: Re-index Current Project", "Force fresh parallel libclang index", "Ctrl+R", 90, [&]() {
-            st.reindex_requested = true;
-        });
+        add_cmd("File: Re-index Current Project", "Force fresh parallel libclang index", "Ctrl+R", 90, PACT_REINDEX);
     }
-    add_cmd("Camera: Fit All to View", "Frame entire graph in viewport", "F", 95, [&]() {
-        viewer_nav_record_before_move(st);
-        viewer_fit_view(st, canvas_w, canvas_h);
-        viewer_nav_record_after_move(st);
-    });
-    add_cmd("Debug: Toggle Profiler HUD", McProfiler::get().show_hud ? "Currently ON" : "Currently OFF", "F3", 65, [&]() {
-        McProfiler::get().show_hud = !McProfiler::get().show_hud;
-    });
-    add_cmd("Render: Toggle SDF Rects (GPU Instanced)", st.use_sdf_rects ? "Currently ON (SDF)" : "Currently OFF (ImGui LOD)", "", 64, [&]() {
-        st.use_sdf_rects = !st.use_sdf_rects;
-    });
+    add_cmd("Camera: Fit All to View", "Frame entire graph in viewport", "F", 95, PACT_FIT_VIEW);
+    add_cmd("Debug: Toggle Profiler HUD", McProfiler::get().show_hud ? "Currently ON" : "Currently OFF", "F3", 65, PACT_TOGGLE_PROF_HUD);
+    add_cmd("Render: Toggle SDF Rects (GPU Instanced)", st.use_sdf_rects ? "Currently ON (SDF)" : "Currently OFF (ImGui LOD)", "", 64, PACT_TOGGLE_SDF);
 
     /* Prompt & Annotation Verbs */
-    add_cmd("Prompt: Pack & Copy to Clipboard", "Compile all notes into action-oriented Markdown prompt", "Ctrl+C", 96, [&]() {
-        viewer_rebuild_prompt(st);
-        if (!st.packed_prompt.empty()) {
-            int ok = (SDL_SetClipboardText(st.packed_prompt.c_str()) == 0);
-            st.status_msg = ok ? "Copied prompt to clipboard" : "Clipboard copy failed";
-            st.status_time = ImGui::GetTime();
-        }
-    });
+    add_cmd("Prompt: Pack & Copy to Clipboard", "Compile all notes into action-oriented Markdown prompt", "Ctrl+C", 96, PACT_PACK_COPY);
     if (!st.annotations.empty()) {
-        add_cmd("Prompt: Clear All Notes", "Remove every queued annotation", "", 88, [&]() {
-            viewer_clear_all_notes(st);
-        });
+        add_cmd("Prompt: Clear All Notes", "Remove every queued annotation", "", 88, PACT_CLEAR_ALL_NOTES);
     }
     if (st.selected_node >= 0 && st.selected_node < (int)st.nodes.size()) {
         int sn = st.selected_node;
-        add_cmd("Prompt: Explain Selected", viewer_node_name(st, sn), "", 92, [&, sn]() {
-            viewer_add_note(st, sn, -1, st.note_field_idx,
-                            st.nodes[sn].is_struct ? "Explain how this is structured and used."
-                                                   : "Explain what this function does and why.");
-        });
-        add_cmd("Prompt: Ask Why on Selected", viewer_node_name(st, sn), "", 91, [&, sn]() {
-            viewer_add_note(st, sn, -1, st.note_field_idx, "Why does this exist / why is it designed this way?");
-        });
-        add_cmd("Prompt: Add Custom Note to Selected...", viewer_node_name(st, sn), "", 90, [&, sn]() {
-            viewer_open_note_popup(st, sn, -1, st.note_field_idx);
-        });
-        add_cmd("Prompt: Clear Notes on Selected (+ Edges)", viewer_node_name(st, sn), "", 85, [&, sn]() {
-            viewer_clear_node_notes(st, sn);
-        });
+        add_cmd("Prompt: Explain Selected", viewer_node_name(st, sn), "", 92, PACT_EXPLAIN_NODE, sn);
+        add_cmd("Prompt: Ask Why on Selected", viewer_node_name(st, sn), "", 91, PACT_WHY_NODE, sn);
+        add_cmd("Prompt: Add Custom Note to Selected...", viewer_node_name(st, sn), "", 90, PACT_CUSTOM_NOTE_NODE, sn);
+        add_cmd("Prompt: Clear Notes on Selected (+ Edges)", viewer_node_name(st, sn), "", 85, PACT_CLEAR_NODE_NOTES, sn);
         if (!st.nodes[sn].is_struct) {
-            add_cmd("Codepath: Trace Selected Function", viewer_node_name(st, sn), "", 89, [&, sn]() {
-                st.codepath_root_fn = st.nodes[sn].row_idx;
-                st.view_mode = ViewMode::Codepath;
-                viewer_build_layout(st);
-                viewer_fit_view(st, canvas_w, canvas_h);
-            });
+            add_cmd("Codepath: Trace Selected Function", viewer_node_name(st, sn), "", 89, PACT_TRACE_CODEPATH, sn);
         }
-        add_cmd("Pins: Toggle Pin on Selected", viewer_node_name(st, sn), "", 80, [&, sn]() {
-            viewer_toggle_pin(st, sn);
-        });
+        add_cmd("Pins: Toggle Pin on Selected", viewer_node_name(st, sn), "", 80, PACT_TOGGLE_PIN, sn);
     } else if (st.selected_edge >= 0) {
         int se = st.selected_edge;
-        add_cmd("Prompt: Explain Selected Edge", "Add Explain note to selected edge", "", 92, [&, se]() {
-            viewer_add_note(st, -1, se, INDEX_INVALID_IDX, "Explain this interaction and why it happens here.");
-        });
-        add_cmd("Prompt: Add Custom Note to Selected Edge...", "Open custom note input for selected edge", "", 91, [&, se]() {
-            viewer_open_note_popup(st, -1, se, INDEX_INVALID_IDX);
-        });
+        add_cmd("Prompt: Explain Selected Edge", "Add Explain note to selected edge", "", 92, PACT_EXPLAIN_EDGE, se);
+        add_cmd("Prompt: Add Custom Note to Selected Edge...", "Open custom note input for selected edge", "", 91, PACT_CUSTOM_NOTE_EDGE, se);
     }
 
     /* Filter & Codepath Verbs */
-    add_cmd("Filter: Toggle Architectural Flow Arrows", st.show_file_edges ? "Currently ON" : "Currently OFF", "", 75, [&]() {
-        st.show_file_edges = !st.show_file_edges;
-    });
-    add_cmd("Filter: Toggle Hide Unused", st.hide_unused ? "Currently ON" : "Currently OFF", "", 74, [&]() {
-        st.hide_unused = !st.hide_unused;
-    });
-    add_cmd("Filter: Toggle Hide Static Helpers", st.hide_static ? "Currently ON" : "Currently OFF", "", 73, [&]() {
-        st.hide_static = !st.hide_static;
-    });
-    add_cmd("Filter: Toggle All Node Edges", st.show_all_edges ? "Currently ON" : "Currently OFF", "E", 72, [&]() {
-        st.show_all_edges = !st.show_all_edges;
-    });
-    add_cmd("Filter: Toggle Changed Only (Git Diff)", st.filter_changed_only ? "Currently ON" : "Highlight modified + 1-hop blast radius", "", 76, [&]() {
-        st.filter_changed_only = !st.filter_changed_only;
-    });
-    add_cmd("Git: Refresh Diff Overlay", st.git_diff_summary.empty() ? "Check working tree vs HEAD" : st.git_diff_summary.c_str(), "", 71, [&]() {
-        viewer_refresh_git_diff(st);
-        st.status_msg = st.git_diff_summary.empty() ? "Working tree clean" : st.git_diff_summary;
-        st.status_time = ImGui::GetTime();
-    });
-    add_cmd("Prompt: Toggle Auto-Copy Clipboard", st.auto_copy_prompt ? "Currently ON" : "Currently OFF", "", 69, [&]() {
-        st.auto_copy_prompt = !st.auto_copy_prompt;
-    });
-    add_cmd("File: Toggle Auto-Watch on Save", st.auto_watch ? "Currently ON (auto re-index)" : "Currently OFF", "", 68, [&]() {
-        st.auto_watch = !st.auto_watch;
-    });
-    add_cmd("Codepath: Increase Depth (+)", "Expand call graph one level deeper", "", 65, [&]() {
-        if (st.codepath_max_depth < 8) {
-            st.codepath_max_depth++;
-            if (st.view_mode == ViewMode::Codepath) { viewer_build_layout(st); viewer_fit_view(st, canvas_w, canvas_h); }
-        }
-    });
-    add_cmd("Codepath: Decrease Depth (-)", "Shrink call graph one level", "", 64, [&]() {
-        if (st.codepath_max_depth > 1) {
-            st.codepath_max_depth--;
-            if (st.view_mode == ViewMode::Codepath) { viewer_build_layout(st); viewer_fit_view(st, canvas_w, canvas_h); }
-        }
-    });
-    add_cmd("Codepath: Toggle Static Functions", st.codepath_show_static ? "Currently ON" : "Currently OFF", "", 63, [&]() {
-        st.codepath_show_static = !st.codepath_show_static;
-        if (st.view_mode == ViewMode::Codepath) { viewer_build_layout(st); viewer_fit_view(st, canvas_w, canvas_h); }
-    });
-    add_cmd("Pins: Save Pins (pins.marshal)", "Persist pinned nodes & positions", "", 62, [&]() {
-        bool ok = viewer_save_pins(st, viewer_pins_path(st));
-        st.status_msg = ok ? "Saved pins.marshal" : "Failed to save pins.marshal";
-        st.status_time = ImGui::GetTime();
-    });
-    add_cmd("Selection: Clear Selection", "Deselect current node or edge", "Esc", 60, [&]() {
-        st.selected_node = -1; st.selected_edge = -1; st.focused_node = -1; st.selected_sid.clear();
-    });
+    add_cmd("Filter: Toggle Architectural Flow Arrows", st.show_file_edges ? "Currently ON" : "Currently OFF", "", 75, PACT_TOGGLE_FILE_EDGES);
+    add_cmd("Filter: Toggle Hide Unused", st.hide_unused ? "Currently ON" : "Currently OFF", "", 74, PACT_TOGGLE_HIDE_UNUSED);
+    add_cmd("Filter: Toggle Hide Static Helpers", st.hide_static ? "Currently ON" : "Currently OFF", "", 73, PACT_TOGGLE_HIDE_STATIC);
+    add_cmd("Filter: Toggle All Node Edges", st.show_all_edges ? "Currently ON" : "Currently OFF", "E", 72, PACT_TOGGLE_ALL_EDGES);
+    add_cmd("Filter: Toggle Changed Only (Git Diff)", st.filter_changed_only ? "Currently ON" : "Highlight modified + 1-hop blast radius", "", 76, PACT_TOGGLE_CHANGED_ONLY);
+    add_cmd("Git: Refresh Diff Overlay", st.git_diff_summary.empty() ? "Check working tree vs HEAD" : st.git_diff_summary.c_str(), "", 71, PACT_REFRESH_GIT_DIFF);
+    add_cmd("Prompt: Toggle Auto-Copy Clipboard", st.auto_copy_prompt ? "Currently ON" : "Currently OFF", "", 69, PACT_TOGGLE_AUTO_COPY);
+    add_cmd("File: Toggle Auto-Watch on Save", st.auto_watch ? "Currently ON (auto re-index)" : "Currently OFF", "", 68, PACT_TOGGLE_AUTO_WATCH);
+    add_cmd("Codepath: Increase Depth (+)", "Expand call graph one level deeper", "", 65, PACT_CP_DEPTH_DELTA, +1);
+    add_cmd("Codepath: Decrease Depth (-)", "Shrink call graph one level", "", 64, PACT_CP_DEPTH_DELTA, -1);
+    add_cmd("Codepath: Toggle Static Functions", st.codepath_show_static ? "Currently ON" : "Currently OFF", "", 63, PACT_CP_TOGGLE_STATIC);
+    add_cmd("Pins: Save Pins (pins.marshal)", "Persist pinned nodes & positions", "", 62, PACT_SAVE_PINS);
+    add_cmd("Selection: Clear Selection", "Deselect current node or edge", "Esc", 60, PACT_CLEAR_SEL);
 
     /* Build Targets */
     if (!st.targets.empty()) {
@@ -420,7 +490,8 @@ void viewer_draw_command_palette(ViewerState &st, float canvas_w, float canvas_h
         e.title = "Target: All Targets";
         e.detail = "Show every file and symbol";
         e.importance = 70;
-        e.run = [&]() { st.active_target = -1; };
+        e.action = PACT_SET_TARGET;
+        e.arg = -1;
         all.push_back(std::move(e));
         for (size_t ti = 0; ti < st.targets.size(); ti++) {
             PalEntry te;
@@ -431,7 +502,8 @@ void viewer_draw_command_palette(ViewerState &st, float canvas_w, float canvas_h
             snprintf(d, sizeof(d), "%d source files", st.targets[ti].source_file_count);
             te.detail = d;
             te.importance = 68;
-            te.run = [&, ti]() { st.active_target = (int)ti; };
+            te.action = PACT_SET_TARGET;
+            te.arg = (int)ti;
             all.push_back(std::move(te));
         }
     }
@@ -447,7 +519,8 @@ void viewer_draw_command_palette(ViewerState &st, float canvas_w, float canvas_h
         re.title = "Open Recent: " + (base.empty() ? rp : base);
         re.detail = rp;
         re.importance = 65 - (int)ri;
-        re.run = [&, rp]() { st.pending_open_path = rp; };
+        re.action = PACT_OPEN_RECENT;
+        re.arg = (int)ri;
         all.push_back(std::move(re));
     }
 
@@ -478,7 +551,8 @@ void viewer_draw_command_palette(ViewerState &st, float canvas_w, float canvas_h
         }
         se.detail = d;
         se.recency = rec;
-        se.run = [&, i]() { viewer_select_node(st, (int)i, true); };
+        se.action = PACT_SELECT_NODE;
+        se.arg = (int)i;
         all.push_back(std::move(se));
     }
 
@@ -494,18 +568,8 @@ void viewer_draw_command_palette(ViewerState &st, float canvas_w, float canvas_h
             snprintf(d, sizeof(d), "%d LOC | %d fn | %d st", cb.total_loc, cb.func_count, cb.struct_count);
             fe.detail = d;
             fe.importance = 40;
-            fe.run = [&, ci]() {
-                if (ci >= st.containers.size()) return;
-                const auto &c = st.containers[ci];
-                viewer_nav_record_before_move(st);
-                float gw = std::max(1.0f, c.x1 - c.x0), gh = std::max(1.0f, c.y1 - c.y0);
-                float z = std::max(0.42f, std::min(1.05f, std::min((canvas_w - 80.0f) / gw, (canvas_h - 80.0f) / gh)));
-                st.cam.zoom = st.cam.target_zoom = z;
-                st.cam.easing = false;
-                st.cam.pan_x = canvas_w * 0.5f - (c.x0 + c.x1) * 0.5f * z;
-                st.cam.pan_y = canvas_h * 0.5f - (c.y0 + c.y1) * 0.5f * z;
-                viewer_nav_record_after_move(st);
-            };
+            fe.action = PACT_ZOOM_CONTAINER;
+            fe.arg = (int)ci;
             all.push_back(std::move(fe));
         }
     }
@@ -644,10 +708,11 @@ void viewer_draw_command_palette(ViewerState &st, float canvas_w, float canvas_h
     ImGui::TextDisabled("Up/Down pick  |  Enter run  |  Esc close");
 
     if (trigger_idx >= 0 && trigger_idx < (int)all.size()) {
-        auto fn = all[trigger_idx].run;
+        PalAction act = all[trigger_idx].action;
+        int arg = all[trigger_idx].arg;
         ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
-        if (fn) fn();
+        execute_pal_action(st, act, arg, canvas_w, canvas_h);
         return;
     }
 
