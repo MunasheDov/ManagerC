@@ -259,7 +259,7 @@ void viewer_draw_command_palette(ViewerState &st, float canvas_w, float canvas_h
     add_cmd("View: Architecture (File / TU)", "Layered dependency graph + coupling clusters", "1", 100, [&]() {
         viewer_nav_record_before_move(st); st.view_mode = ViewMode::FileTU; viewer_build_layout(st); viewer_fit_view(st, canvas_w, canvas_h); viewer_nav_record_after_move(st);
     });
-    add_cmd("View: Buoyancy / Sedimentation (Git Activity)", "Active code floats to top, ancient untouched code sinks to bottom", "5", 92, [&]() {
+    add_cmd("View: Activity (Git Recency / Churn)", "Active code floats to top, ancient untouched code sinks to bottom", "5", 92, [&]() {
         viewer_nav_record_before_move(st);
         st.view_mode = ViewMode::Buoyancy;
         if (st.color_lens == ColorLens::Role && st.git_history.ready && st.git_history.is_git_repo)

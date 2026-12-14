@@ -974,7 +974,9 @@ void viewer_draw_canvas(ViewerState &st) {
                                  incident ? elbl : nullptr, incident, nullptr, sf);
             }
         }
-        if (st.show_file_edges && !st.file_agg_edges.empty() && (st.cluster_edges.empty() || hit_container >= 0)) {
+        if (st.show_file_edges && !st.file_agg_edges.empty() &&
+            ((st.view_mode == ViewMode::Buoyancy) ? (hit_container >= 0)
+                                                  : (st.cluster_edges.empty() || hit_container >= 0))) {
             int idle_drawn = 0;
             for (const auto &fe : st.file_agg_edges) {
                 const auto &ca = st.containers[fe.from_container];
@@ -1186,9 +1188,18 @@ void viewer_draw_canvas(ViewerState &st) {
                     if (doc_ni < 0) doc_ni = c.node_indices[0];
                 }
                 const std::string *macro_doc_ptr = nullptr;
+                static int s_doc_budget_frame = -1;
+                static int s_doc_loads = 0;
+                int cur_frame = ImGui::GetFrameCount();
+                if (cur_frame != s_doc_budget_frame) { s_doc_budget_frame = cur_frame; s_doc_loads = 0; }
                 if (doc_ni >= 0 && cw >= 92.0f && ch >= 40.0f) {
-                    const std::string &d = viewer_node_doc_comment(st, doc_ni);
-                    if (!d.empty()) macro_doc_ptr = &d;
+                    if (st.nodes[doc_ni].doc_loaded) {
+                        if (!st.nodes[doc_ni].doc_comment.empty()) macro_doc_ptr = &st.nodes[doc_ni].doc_comment;
+                    } else if (s_doc_loads < 3) {
+                        s_doc_loads++;
+                        const std::string &d = viewer_node_doc_comment(st, doc_ni);
+                        if (!d.empty()) macro_doc_ptr = &d;
+                    }
                 }
                 bool has_np = (ci < container_notes.size() && container_notes[ci].count > 0);
                 bool show_doc_badge = (macro_doc_ptr != nullptr && !has_np && cw >= 96.0f);
@@ -1209,8 +1220,30 @@ void viewer_draw_canvas(ViewerState &st) {
                 }
 
                 if (show_stats && text_w > 16.0f) {
-                    char stats[96];
-                    if (c.is_struct_container) {
+                    char stats[128];
+                    uint32_t hfid = (!c.is_struct_container && c.id < st.idx.file_count) ? c.id
+                                  : (c.is_struct_container && c.id < st.idx.struct_count ? st.idx.structs[c.id].file_idx : INDEX_INVALID_IDX);
+                    const FileHistoryStats *hs = (st.git_history.ready && hfid < st.git_history.file_stats.size())
+                                               ? &st.git_history.file_stats[hfid] : nullptr;
+                    bool show_git_info = (hs && hs->commit_count > 0) &&
+                                         (st.view_mode == ViewMode::Buoyancy ||
+                                          st.color_lens == ColorLens::ActivityHeat ||
+                                          st.color_lens == ColorLens::AgeSediment ||
+                                          st.color_lens == ColorLens::BlameAuthor);
+                    if (show_git_info) {
+                        char age_s[24]; viewer_format_age(hs->age_days, age_s, sizeof(age_s));
+                        if (st.color_lens == ColorLens::BlameAuthor && hs->dominant_author >= 0 &&
+                            hs->dominant_author < (int)st.git_history.authors.size()) {
+                            int pct = hs->author_shares.empty() ? 100 : (int)(hs->author_shares[0].second * 100.0f + 0.5f);
+                            snprintf(stats, sizeof(stats), "%s (%d%%) | %dc | %s",
+                                     st.git_history.authors[hs->dominant_author].name.c_str(), pct, hs->commit_count, age_s);
+                        } else {
+                            snprintf(stats, sizeof(stats), "%s | %dc | +%d/-%d%s%s",
+                                     age_s, hs->commit_count, hs->lines_added, hs->lines_deleted,
+                                     hs->is_fossil ? " [FOSSIL]" : "",
+                                     hs->thrash_score >= 0.6f ? " [THRASH]" : "");
+                        }
+                    } else if (c.is_struct_container) {
                         char bstr[32];
                         viewer_format_bytes((uint32_t)c.total_loc, bstr, sizeof(bstr));
                         if (c.is_class_container && c.func_count > 0)
@@ -1226,7 +1259,8 @@ void viewer_draw_canvas(ViewerState &st) {
                     }
                     elide_text_exact(csf, card_sub_sz, buf, sizeof(buf), stats, text_w);
                     dl->AddText(csf, card_sub_sz, ImVec2(p0.x + pad_x, ty),
-                                in_tgt ? IM_COL32(155, 182, 214, 235) : IM_COL32(115, 125, 140, 80), buf);
+                                in_tgt ? (show_git_info ? IM_COL32(230, 212, 162, 240) : IM_COL32(155, 182, 214, 235))
+                                       : IM_COL32(115, 125, 140, 80), buf);
                     ty += card_sub_sz + 4.0f;
                 }
 
@@ -2356,7 +2390,14 @@ void viewer_draw_canvas(ViewerState &st) {
             /* LOD 2: Inline function source body right inside the function card (not on compact Codepath cards) */
             if (show_body && !is_codepath) {
                 dl->PushClipRect(ImVec2(p0.x + 2.0f, p0.y + 2.0f), ImVec2(p1.x - 2.0f, p1.y - 2.0f), true);
-                ensure_body_loaded(st, st.nodes[i]);
+                static int s_body_budget_frame = -1;
+                static int s_body_loads = 0;
+                int bf = ImGui::GetFrameCount();
+                if (bf != s_body_budget_frame) { s_body_budget_frame = bf; s_body_loads = 0; }
+                if (!st.nodes[i].body_loaded && s_body_loads < 4) {
+                    s_body_loads++;
+                    ensure_body_loaded(st, st.nodes[i]);
+                }
                 const FuncRow &bfr = st.idx.funcs[n.row_idx];
                 const FileBlameCache *bc = (st.show_blame_gutter && st.git_history.ready && st.git_history.is_git_repo &&
                                             bfr.file_idx < st.idx.file_count)

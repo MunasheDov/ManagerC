@@ -326,7 +326,7 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
             }
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem("Buoyancy", nullptr, f_buoy)) {
+        if (ImGui::BeginTabItem("Activity", nullptr, f_buoy)) {
             if (st.view_mode != ViewMode::Buoyancy && !mode_changed_ext) {
                 viewer_nav_record_before_move(st);
                 st.view_mode = ViewMode::Buoyancy;
@@ -501,7 +501,7 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
             viewer_build_layout(st);
             viewer_fit_view(st, canvas_w, canvas_h);
         }
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Toggle Buoyancy strata between Recency (age) and Churn Heat");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Toggle Activity strata between Recency (age) and Churn Heat");
     }
 
     /* Unified Color Lens selector */
@@ -647,9 +647,10 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
 
     ImGui::SameLine(); ImGui::TextDisabled("|"); ImGui::SameLine();
     if (st.git_history.ready && st.git_history.is_git_repo && !st.git_history.commits.empty()) {
-        if (st.timeline.open) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.24f, 0.50f, 0.78f, 1.0f));
+        bool tl_open = st.timeline.open;
+        if (tl_open) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.24f, 0.50f, 0.78f, 1.0f));
         if (ImGui::SmallButton("Timeline")) st.timeline.open = !st.timeline.open;
-        if (st.timeline.open) ImGui::PopStyleColor();
+        if (tl_open) ImGui::PopStyleColor();
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Toggle commit history timeline scrubber (T)");
         ImGui::SameLine();
     }

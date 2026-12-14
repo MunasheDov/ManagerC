@@ -10,10 +10,12 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <filesystem>
 #include <mutex>
 #include <string>
@@ -102,10 +104,123 @@ struct GitHistoryJob {
 static GitHistoryJob g_hist_job;
 static uint64_t g_hist_gen = 0;
 
+/* ---------- Async Background Blame Worker (zero UI-thread stalls!) ---------- */
+
+struct BlameReq {
+    uint64_t gen = 0;
+    uint32_t file_idx = 0;
+    std::string git_root;
+    std::string abs_path;
+    int64_t mtime = 0;
+};
+
+struct BlameDone {
+    uint64_t gen = 0;
+    uint32_t file_idx = 0;
+    int64_t mtime = 0;
+    struct RawLine {
+        std::string short_hash;
+        std::string author_name;
+        int64_t ts = 0;
+        std::string summary;
+    };
+    std::vector<RawLine> lines;
+};
+
+struct BlameWorker {
+    std::thread th;
+    std::mutex mu;
+    std::condition_variable cv;
+    bool running = false;
+    bool stop_flag = false;
+    std::deque<BlameReq> q;
+    std::vector<BlameDone> done;
+    std::unordered_map<uint32_t, uint64_t> queued_gen;
+};
+
+static BlameWorker g_blame;
+
+static void blame_worker_loop() {
+    for (;;) {
+        BlameReq req;
+        {
+            std::unique_lock<std::mutex> lk(g_blame.mu);
+            g_blame.cv.wait(lk, [&]() { return g_blame.stop_flag || !g_blame.q.empty(); });
+            if (g_blame.stop_flag) break;
+            req = std::move(g_blame.q.front());
+            g_blame.q.pop_front();
+        }
+        BlameDone res;
+        res.gen = req.gen;
+        res.file_idx = req.file_idx;
+        res.mtime = req.mtime;
+
+        std::string rpre = req.git_root;
+        if (!rpre.empty() && rpre.back() != '/') rpre.push_back('/');
+        if (req.abs_path.size() > rpre.size() && req.abs_path.compare(0, rpre.size(), rpre) == 0) {
+            std::string rel = req.abs_path.substr(rpre.size());
+            std::string cmd = "GIT_TERMINAL_PROMPT=0 git -C " + sh_quote(req.git_root) +
+                              " blame --porcelain -- " + sh_quote(rel) + " 2>/dev/null";
+            FILE *fp = popen(cmd.c_str(), "r");
+            if (fp) {
+                struct CInfo { std::string sh, auth, sum; int64_t ts = 0; };
+                std::unordered_map<std::string, CInfo> cinfo;
+                char line[2048];
+                std::string cur_hash;
+                int cur_ln = 0;
+                while (fgets(line, sizeof(line), fp)) {
+                    size_t len = strlen(line);
+                    while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
+                    if (len == 0) continue;
+                    if (line[0] == '\t') {
+                        if (cur_ln > 0 && !cur_hash.empty()) {
+                            if ((int)res.lines.size() < cur_ln) res.lines.resize((size_t)cur_ln);
+                            const auto &ci = cinfo[cur_hash];
+                            res.lines[cur_ln - 1] = { ci.sh, ci.auth, ci.ts, ci.sum };
+                        }
+                        cur_ln = 0;
+                        continue;
+                    }
+                    if (len >= 42 && isxdigit((unsigned char)line[0]) && line[40] == ' ') {
+                        cur_hash.assign(line, 40);
+                        int o = 0, f = 0;
+                        sscanf(line + 41, "%d %d", &o, &f);
+                        cur_ln = f;
+                        if (cinfo.find(cur_hash) == cinfo.end()) {
+                            CInfo ci; ci.sh = cur_hash.substr(0, 7);
+                            cinfo[cur_hash] = std::move(ci);
+                        }
+                    } else if (!cur_hash.empty()) {
+                        if (strncmp(line, "author ", 7) == 0) cinfo[cur_hash].auth = line + 7;
+                        else if (strncmp(line, "author-time ", 12) == 0) cinfo[cur_hash].ts = std::strtoll(line + 12, nullptr, 10);
+                        else if (strncmp(line, "summary ", 8) == 0) cinfo[cur_hash].sum = line + 8;
+                    }
+                }
+                pclose(fp);
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_blame.mu);
+            g_blame.done.push_back(std::move(res));
+        }
+    }
+}
+
 void viewer_stop_git_history() {
     if (g_hist_job.worker.joinable()) g_hist_job.worker.join();
     g_hist_job.running.store(false);
     g_hist_job.completed.store(false);
+    {
+        std::lock_guard<std::mutex> lk(g_blame.mu);
+        g_blame.stop_flag = true;
+        g_blame.q.clear();
+        g_blame.done.clear();
+        g_blame.queued_gen.clear();
+    }
+    g_blame.cv.notify_all();
+    if (g_blame.th.joinable()) g_blame.th.join();
+    g_blame.running = false;
+    g_blame.stop_flag = false;
 }
 
 static void recompute_metrics_impl(GitHistoryState &gh,
@@ -441,19 +556,61 @@ void viewer_start_git_history(ViewerState &st, int max_commits) {
 }
 
 void viewer_poll_git_history(ViewerState &st) {
-    if (!g_hist_job.completed.load()) return;
-    std::lock_guard<std::mutex> lk(g_hist_job.mu);
-    if (!g_hist_job.completed.load()) return;
-    st.git_history = std::move(g_hist_job.result);
-    st.git_history.loading = false;
-    g_hist_job.completed.store(false);
-    if (st.view_mode == ViewMode::Buoyancy) {
-        viewer_build_layout(st);
-        viewer_fit_view(st, st.last_canvas_w, st.last_canvas_h);
+    if (g_hist_job.completed.load()) {
+        std::lock_guard<std::mutex> lk(g_hist_job.mu);
+        if (g_hist_job.completed.load()) {
+            st.git_history = std::move(g_hist_job.result);
+            st.git_history.loading = false;
+            g_hist_job.completed.store(false);
+            if (st.view_mode == ViewMode::Buoyancy) {
+                viewer_build_layout(st);
+                viewer_fit_view(st, st.last_canvas_w, st.last_canvas_h);
+            }
+        }
+    }
+
+    /* Drain any completed async git blame results on main thread */
+    std::vector<BlameDone> batch;
+    {
+        std::lock_guard<std::mutex> lk(g_blame.mu);
+        if (!g_blame.done.empty()) batch.swap(g_blame.done);
+    }
+    if (!batch.empty() && st.git_history.ready) {
+        std::unordered_map<std::string, int> name_to_aidx;
+        for (size_t i = 0; i < st.git_history.authors.size(); i++)
+            name_to_aidx[st.git_history.authors[i].name] = (int)i;
+        for (auto &bd : batch) {
+            if (bd.gen != g_hist_gen || bd.file_idx >= st.idx.file_count) continue;
+            if (st.git_history.file_blame.size() < st.idx.file_count)
+                st.git_history.file_blame.resize(st.idx.file_count);
+            FileBlameCache &cache = st.git_history.file_blame[bd.file_idx];
+            cache.loaded = true;
+            cache.file_mtime = bd.mtime;
+            cache.lines.resize(bd.lines.size());
+            for (size_t li = 0; li < bd.lines.size(); li++) {
+                const auto &rl = bd.lines[li];
+                int aidx = -1;
+                if (!rl.author_name.empty()) {
+                    auto it = name_to_aidx.find(rl.author_name);
+                    if (it != name_to_aidx.end()) {
+                        aidx = it->second;
+                    } else {
+                        aidx = (int)st.git_history.authors.size();
+                        GitAuthor ga;
+                        ga.name = rl.author_name;
+                        ga.is_agent = is_agent_author(rl.author_name, "");
+                        ga.color_rgba = make_author_color(aidx, ga.is_agent);
+                        st.git_history.authors.push_back(std::move(ga));
+                        name_to_aidx[rl.author_name] = aidx;
+                    }
+                }
+                cache.lines[li] = { rl.short_hash, aidx, rl.ts, rl.summary };
+            }
+        }
     }
 }
 
-/* ---------- Lazy per-file git blame --porcelain (used in Phase 4) ---------- */
+/* ---------- Non-blocking async per-file git blame --porcelain ---------- */
 
 const FileBlameCache *viewer_get_file_blame(ViewerState &st, uint32_t file_idx) {
     if (!st.git_history.is_git_repo || !st.git_history.ready) return nullptr;
@@ -462,90 +619,24 @@ const FileBlameCache *viewer_get_file_blame(ViewerState &st, uint32_t file_idx) 
         st.git_history.file_blame.resize(st.idx.file_count);
 
     FileBlameCache &cache = st.git_history.file_blame[file_idx];
+    if (cache.loaded) return &cache;
+
+    /* Enqueue onto background blame thread (zero UI-thread blocking!) */
+    std::lock_guard<std::mutex> lk(g_blame.mu);
+    auto qit = g_blame.queued_gen.find(file_idx);
+    if (qit != g_blame.queued_gen.end() && qit->second == g_hist_gen) return nullptr;
+    g_blame.queued_gen[file_idx] = g_hist_gen;
+
     struct stat sb;
     int64_t mtime = (stat(st.idx.files[file_idx].path, &sb) == 0) ? (int64_t)sb.st_mtime : 0;
-    if (cache.loaded && cache.file_mtime == mtime) return &cache;
-
-    cache.loaded = true;
-    cache.file_mtime = mtime;
-    cache.lines.clear();
-
-    std::string ap = st.idx.files[file_idx].path;
-    std::string rpre = st.git_history.git_root;
-    if (!rpre.empty() && rpre.back() != '/') rpre.push_back('/');
-    if (ap.size() <= rpre.size() || ap.compare(0, rpre.size(), rpre) != 0) return &cache;
-    std::string rel = ap.substr(rpre.size());
-
-    std::string cmd = "GIT_TERMINAL_PROMPT=0 git -C " + sh_quote(st.git_history.git_root) +
-                      " blame --porcelain -- " + sh_quote(rel) + " 2>/dev/null";
-    FILE *fp = popen(cmd.c_str(), "r");
-    if (!fp) return &cache;
-
-    struct CommitInfo { std::string short_hash; int author_idx = -1; int64_t ts = 0; std::string summary; };
-    std::unordered_map<std::string, CommitInfo> cinfo;
-    std::unordered_map<std::string, int> name_to_aidx;
-    for (size_t i = 0; i < st.git_history.authors.size(); i++)
-        name_to_aidx[st.git_history.authors[i].name] = (int)i;
-
-    char line[2048];
-    std::string cur_hash;
-    int cur_final_ln = 0;
-    while (fgets(line, sizeof(line), fp)) {
-        size_t len = strlen(line);
-        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
-        if (len == 0) continue;
-
-        if (line[0] == '\t') {
-            /* Source content line concludes this blame entry */
-            if (cur_final_ln > 0 && !cur_hash.empty()) {
-                if ((int)cache.lines.size() < cur_final_ln)
-                    cache.lines.resize((size_t)cur_final_ln);
-                const auto &ci = cinfo[cur_hash];
-                BlameLineInfo &bi = cache.lines[cur_final_ln - 1];
-                bi.short_hash = ci.short_hash;
-                bi.author_idx = ci.author_idx;
-                bi.timestamp  = ci.ts;
-                bi.summary    = ci.summary;
-            }
-            cur_final_ln = 0;
-            continue;
-        }
-        /* Header line: "<40-hex-sha> <orig_ln> <final_ln> [<num_lines>]" */
-        if (len >= 42 && isxdigit((unsigned char)line[0]) && line[40] == ' ') {
-            cur_hash.assign(line, 40);
-            int orig_ln = 0, fin_ln = 0;
-            sscanf(line + 41, "%d %d", &orig_ln, &fin_ln);
-            cur_final_ln = fin_ln;
-            if (cinfo.find(cur_hash) == cinfo.end()) {
-                CommitInfo ci;
-                ci.short_hash = cur_hash.substr(0, 7);
-                cinfo[cur_hash] = std::move(ci);
-            }
-        } else if (!cur_hash.empty()) {
-            if (strncmp(line, "author ", 7) == 0) {
-                std::string aname = line + 7;
-                auto it = name_to_aidx.find(aname);
-                if (it != name_to_aidx.end()) {
-                    cinfo[cur_hash].author_idx = it->second;
-                } else {
-                    int aidx = (int)st.git_history.authors.size();
-                    GitAuthor ga;
-                    ga.name = aname;
-                    ga.is_agent = is_agent_author(aname, "");
-                    ga.color_rgba = make_author_color(aidx, ga.is_agent);
-                    st.git_history.authors.push_back(std::move(ga));
-                    name_to_aidx[aname] = aidx;
-                    cinfo[cur_hash].author_idx = aidx;
-                }
-            } else if (strncmp(line, "author-time ", 12) == 0) {
-                cinfo[cur_hash].ts = std::strtoll(line + 12, nullptr, 10);
-            } else if (strncmp(line, "summary ", 8) == 0) {
-                cinfo[cur_hash].summary = line + 8;
-            }
-        }
+    if (!g_blame.running) {
+        g_blame.stop_flag = false;
+        g_blame.running = true;
+        g_blame.th = std::thread(blame_worker_loop);
     }
-    pclose(fp);
-    return &cache;
+    g_blame.q.push_back({ g_hist_gen, file_idx, st.git_history.git_root, st.idx.files[file_idx].path, mtime });
+    g_blame.cv.notify_one();
+    return nullptr;
 }
 
 /* ---------- Perceptual Color Ramps & Formatting ---------- */
