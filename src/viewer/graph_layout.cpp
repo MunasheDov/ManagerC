@@ -36,7 +36,9 @@ static std::string rel_path_of(const std::string &root, const char *path) {
 }
 
 static NodeRole classify_func_role(const FuncRow &fr) {
-    if (!strcmp(fr.name, "main")) return NodeRole::EntryPoint;
+    if (!strcmp(fr.name, "main") || !strcmp(fr.name, "_start") ||
+        !strcmp(fr.name, "entry") || !strcmp(fr.name, "efi_main"))
+        return NodeRole::EntryPoint;
     if (!fr.is_static) return NodeRole::PublicFunc;
     return NodeRole::StaticFunc;
 }
@@ -55,6 +57,154 @@ const char *viewer_node_file_base(const ViewerState &st, int node_idx) {
     const char *p = st.idx.files[fidx].path;
     const char *s = strrchr(p, '/');
     return s ? s + 1 : p;
+}
+
+static bool has_ext_ci(const char *path, const char *ext) {
+    if (!path || !ext) return false;
+    size_t lp = strlen(path), le = strlen(ext);
+    if (lp < le) return false;
+    const char *p = path + lp - le;
+    for (size_t i = 0; i < le; i++) {
+        if (tolower((unsigned char)p[i]) != tolower((unsigned char)ext[i])) return false;
+    }
+    return true;
+}
+
+LangKind viewer_file_lang(const char *path) {
+    if (!path || !path[0]) return LangKind::Unknown;
+    if (has_ext_ci(path, ".asm") || has_ext_ci(path, ".inc") ||
+        has_ext_ci(path, ".s")   || has_ext_ci(path, ".uasm")) return LangKind::Asm;
+    if (has_ext_ci(path, ".py")) return LangKind::Python;
+    if (has_ext_ci(path, ".cpp") || has_ext_ci(path, ".cc") ||
+        has_ext_ci(path, ".cxx") || has_ext_ci(path, ".hpp") || has_ext_ci(path, ".hh")) return LangKind::Cpp;
+    if (has_ext_ci(path, ".c") || has_ext_ci(path, ".h")) return LangKind::C;
+    return LangKind::Unknown;
+}
+
+const char *viewer_lang_name(LangKind lk) {
+    switch (lk) {
+        case LangKind::C:      return "C";
+        case LangKind::Cpp:    return "C++";
+        case LangKind::Asm:    return "ASM";
+        case LangKind::Python: return "PY";
+        default:               return "";
+    }
+}
+
+LangKind viewer_node_lang(const ViewerState &st, int node_idx) {
+    if (node_idx < 0 || node_idx >= (int)st.nodes.size()) return LangKind::Unknown;
+    const GraphNode &n = st.nodes[node_idx];
+    uint32_t fidx = n.is_struct ? st.idx.structs[n.row_idx].file_idx : st.idx.funcs[n.row_idx].file_idx;
+    if (fidx >= st.idx.file_count) return LangKind::Unknown;
+    return viewer_file_lang(st.idx.files[fidx].path);
+}
+
+LangKind viewer_container_lang(const ViewerState &st, const ContainerBox &c) {
+    if (c.is_struct_container) {
+        if (c.id < st.idx.struct_count) {
+            uint32_t fi = st.idx.structs[c.id].file_idx;
+            if (fi < st.idx.file_count) return viewer_file_lang(st.idx.files[fi].path);
+        }
+        return LangKind::Unknown;
+    }
+    if (c.id < st.idx.file_count) return viewer_file_lang(st.idx.files[c.id].path);
+    return LangKind::Unknown;
+}
+
+const std::string &viewer_node_doc_comment(ViewerState &st, int node_idx) {
+    static const std::string k_empty;
+    if (node_idx < 0 || node_idx >= (int)st.nodes.size()) return k_empty;
+    GraphNode &n = st.nodes[node_idx];
+    if (n.doc_loaded) return n.doc_comment;
+    n.doc_loaded = true;
+
+    uint32_t fidx = n.is_struct ? st.idx.structs[n.row_idx].file_idx : st.idx.funcs[n.row_idx].file_idx;
+    uint32_t decl_ln = n.is_struct ? st.idx.structs[n.row_idx].line : st.idx.funcs[n.row_idx].line;
+    if (fidx >= st.idx.file_count || decl_ln <= 1) return n.doc_comment;
+
+    FILE *f = fopen(st.idx.files[fidx].path, "r");
+    if (!f) return n.doc_comment;
+
+    uint32_t win_start = (decl_ln > 25) ? (decl_ln - 25) : 1;
+    std::vector<std::string> lines;
+    char lbuf[1024];
+    uint32_t ln = 0;
+    while (fgets(lbuf, sizeof(lbuf), f)) {
+        ln++;
+        if (ln >= decl_ln) break;
+        if (ln >= win_start) {
+            size_t len = strlen(lbuf);
+            while (len > 0 && (lbuf[len - 1] == '\n' || lbuf[len - 1] == '\r')) lbuf[--len] = '\0';
+            lines.emplace_back(lbuf);
+        }
+    }
+    fclose(f);
+    if (lines.empty()) return n.doc_comment;
+
+    auto trim = [](const std::string &s) -> std::string {
+        size_t a = s.find_first_not_of(" \t");
+        if (a == std::string::npos) return "";
+        size_t b = s.find_last_not_of(" \t");
+        return s.substr(a, b - a + 1);
+    };
+
+    /* Walk upward from line immediately above decl_ln over contiguous // or block comment */
+    int i = (int)lines.size() - 1;
+    std::string last = trim(lines[i]);
+    std::vector<std::string> raw;
+    if (last.rfind("//", 0) == 0) {
+        while (i >= 0) {
+            std::string t = trim(lines[i]);
+            if (t.rfind("//", 0) != 0) break;
+            raw.push_back(t);
+            i--;
+        }
+    } else if (!last.empty() && (last[0] == ';' || last[0] == '#')) {
+        char ch = last[0];
+        while (i >= 0) {
+            std::string t = trim(lines[i]);
+            if (t.empty() || t[0] != ch) break;
+            raw.push_back(t);
+            i--;
+        }
+    } else if (last.size() >= 2 && last.substr(last.size() - 2) == "*/") {
+        while (i >= 0) {
+            std::string t = trim(lines[i]);
+            raw.push_back(t);
+            if (t.find("/*") != std::string::npos) break;
+            i--;
+        }
+        if (i < 0) raw.clear();
+    }
+    if (raw.empty()) return n.doc_comment;
+    std::reverse(raw.begin(), raw.end());
+
+    std::string out;
+    for (std::string l : raw) {
+        if (l.rfind("///", 0) == 0) l = l.substr(3);
+        else if (l.rfind("//!", 0) == 0) l = l.substr(3);
+        else if (l.rfind("//", 0) == 0) l = l.substr(2);
+        else if (!l.empty() && (l[0] == ';' || l[0] == '#')) {
+            while (!l.empty() && (l[0] == ';' || l[0] == '#')) l = l.substr(1);
+        } else {
+            if (l.rfind("/**", 0) == 0) l = l.substr(3);
+            else if (l.rfind("/*", 0) == 0) l = l.substr(2);
+            if (l.size() >= 2 && l.substr(l.size() - 2) == "*/") l = l.substr(0, l.size() - 2);
+            l = trim(l);
+            if (!l.empty() && l[0] == '*') l = l.substr(1);
+        }
+        l = trim(l);
+        if (l.empty()) continue;
+        /* Ignore pure separator lines like "----" or "====" */
+        bool all_sep = true;
+        for (char c : l) if (c != '-' && c != '=' && c != '*' && c != '_') { all_sep = false; break; }
+        if (all_sep) continue;
+        if (!out.empty()) out += "\n";
+        out += l;
+        if (out.size() > 360) { out = out.substr(0, 357) + "..."; break; }
+    }
+    n.doc_comment = out;
+    return n.doc_comment;
 }
 
 bool viewer_is_pinned(const ViewerState &st, int node_idx) {
@@ -81,6 +231,12 @@ void viewer_select_node(ViewerState &st, int node_idx, bool pan_to) {
     st.note_field_idx = INDEX_INVALID_IDX;
     const GraphNode &n = st.nodes[node_idx];
     st.selected_sid = n.is_struct ? st.idx.structs[n.row_idx].sid : st.idx.funcs[n.row_idx].sid;
+    if (!st.selected_sid.empty()) {
+        st.recent_sids.erase(std::remove(st.recent_sids.begin(), st.recent_sids.end(), st.selected_sid),
+                             st.recent_sids.end());
+        st.recent_sids.insert(st.recent_sids.begin(), st.selected_sid);
+        if (st.recent_sids.size() > 32) st.recent_sids.resize(32);
+    }
     if (st.breadcrumbs.empty() || st.breadcrumbs.back() != node_idx) {
         st.breadcrumbs.push_back(node_idx);
         if (st.breadcrumbs.size() > 14) st.breadcrumbs.erase(st.breadcrumbs.begin());
@@ -134,7 +290,7 @@ static std::vector<std::string> scan_file_includes(const char *path) {
         nlines++;
         char *p = line;
         while (*p == ' ' || *p == '\t') p++;
-        if (strncmp(p, "#include", 8) == 0) {
+        if (strncmp(p, "#include", 8) == 0 || strncmp(p, "%include", 8) == 0 || strncmp(p, ".include", 8) == 0) {
             p += 8;
             while (*p == ' ' || *p == '\t') p++;
             if (*p == '"' || *p == '<') {
@@ -212,12 +368,12 @@ static uint32_t count_struct_display_rows(const CodebaseIndex &idx, uint32_t si)
 static void compute_struct_dims(const CodebaseIndex &idx, uint32_t si, uint32_t max_struct_bytes,
                                 float &out_w, float &out_h, int &out_cols, int &out_rows) {
     uint32_t rows = count_struct_display_rows(idx, si);
-    int cols = (rows <= 16) ? 1 : (rows <= 44) ? 2 : 3;
+    int cols = (rows <= 16) ? 1 : (rows <= 44) ? 2 : (rows <= 120) ? 3 : 4;
     int rows_per_col = (rows == 0) ? 0 : (int)((rows + (uint32_t)cols - 1) / (uint32_t)cols);
     out_cols = cols;
     out_rows = (int)rows;
-    out_w = (cols == 1) ? 276.0f : (cols == 2) ? 536.0f : 790.0f;
-    float by_fields = 78.0f + (float)rows_per_col * 18.0f;
+    out_w = (cols == 1) ? 276.0f : (cols == 2) ? 536.0f : (cols == 3) ? 790.0f : 1040.0f;
+    float by_fields = std::min(1400.0f, 78.0f + (float)rows_per_col * 18.0f);
     float ratio = (float)idx.structs[si].size_bytes / (float)std::max(1u, max_struct_bytes);
     float by_bytes = 60.0f + std::sqrt(ratio) * 120.0f;
     out_h = std::max(by_bytes, by_fields);
@@ -227,10 +383,19 @@ void viewer_build_layout(ViewerState &st) {
     const CodebaseIndex &idx = st.idx;
     st.nodes.clear();
     st.containers.clear();
+    st.file_agg_edges.clear();
+    st.cluster_hulls.clear();
+    st.cluster_edges.clear();
+    st.tier_bands.clear();
     st.agg_edges.clear();
     st.node_adj_edges.clear();
     st.struct_to_node.assign(idx.struct_count, -1);
     st.func_to_node.assign(idx.function_count, -1);
+    for (int l = 0; l < 5; l++) st.lang_counts[l] = 0;
+    for (uint32_t fi = 0; fi < idx.file_count; fi++) {
+        LangKind lk = viewer_file_lang(idx.files[fi].path);
+        st.lang_counts[(int)lk]++;
+    }
 
     /* Cache #include lists once per index load */
     if (st.file_includes.size() != idx.file_count) {
@@ -279,6 +444,11 @@ void viewer_build_layout(ViewerState &st) {
         }
     }
 
+    auto fn_card_h = [&](int loc) -> float {
+        float ratio = (float)loc / (float)std::max(1, st.max_fn_loc);
+        return 36.0f + std::pow(ratio, 0.85f) * 204.0f;
+    };
+
     auto make_fn_node = [&](uint32_t fi, uint32_t group_id, float w) -> GraphNode {
         GraphNode n;
         n.is_struct = false;
@@ -287,196 +457,631 @@ void viewer_build_layout(ViewerState &st) {
         n.group_id = group_id;
         n.loc = fn_loc[fi];
         float ratio = (float)n.loc / (float)std::max(1, st.max_fn_loc);
-        n.rel_loc = std::sqrt(ratio);
+        n.rel_loc = std::pow(ratio, 0.85f);
         n.callsite_count = fn_calls[fi];
         /* Only static functions can be reliably flagged unused (public functions may be exported API) */
         n.is_unused = (n.role == NodeRole::StaticFunc && n.callsite_count == 0 && !fn_indirect[fi]);
         n.param_struct_idx = fn_struct[fi];
         n.mutates_primary = fn_mutates_struct[fi];
         n.w = w;
-        /* Proportional height by LOC (sqrt scale: 30px .. 140px) */
-        n.h = 30.0f + n.rel_loc * 110.0f;
+        /* Proportional height by LOC (steep near-linear scale: 36px .. 240px, always fits label) */
+        n.h = fn_card_h(n.loc);
         return n;
     };
 
     const float STRUCT_W = 276.0f;
     const float FN_W = 240.0f;
-    const float GAP_X = 18.0f;
-    const float GAP_Y = 12.0f;
-    const float PAD = 28.0f;
+    const float GAP_X = 16.0f;
+    const float GAP_Y = 10.0f;
+    const float PAD = 22.0f;
+
+    /* Semantic sort key for functions inside a struct/file group:
+       Entry -> Public Mutators -> Public Readers -> Static Helpers, then LOC desc. */
+    auto fn_sort_key = [&](uint32_t fi) -> int {
+        NodeRole r = classify_func_role(idx.funcs[fi]);
+        if (r == NodeRole::EntryPoint) return 0;
+        if (r == NodeRole::PublicFunc) return fn_mutates_struct[fi] ? 1 : 2;
+        return fn_mutates_struct[fi] ? 3 : 4;
+    };
+
+    /* Aspect-balanced multi-column masonry packer for any function list (eliminates
+       degenerate vertical towers when a god-struct has 30-150+ associated functions). */
+    auto pack_fn_grid = [&](std::vector<uint32_t> &fv, uint32_t group_id, float min_w,
+                            int max_cols, std::vector<GraphNode> &out_fns,
+                            float &out_w, float &out_h) {
+        out_fns.clear();
+        out_w = 0.0f;
+        out_h = 0.0f;
+        if (fv.empty()) return;
+
+        std::sort(fv.begin(), fv.end(), [&](uint32_t a, uint32_t b) {
+            int ka = fn_sort_key(a), kb = fn_sort_key(b);
+            if (ka != kb) return ka < kb;
+            return fn_loc[a] > fn_loc[b];
+        });
+
+        float total_h = 0.0f;
+        std::vector<GraphNode> tmp;
+        tmp.reserve(fv.size());
+        for (uint32_t fi : fv) {
+            GraphNode gn = make_fn_node(fi, group_id, FN_W);
+            total_h += gn.h + GAP_Y;
+            tmp.push_back(std::move(gn));
+        }
+
+        /* Target ~1.5:1 landscape aspect ratio for the function grid */
+        int min_cols = std::max(1, (int)std::floor((min_w + GAP_X) / (FN_W + GAP_X)));
+        int ideal_cols = (int)std::ceil(std::sqrt((double)total_h * 1.50 / (double)(FN_W + GAP_X)));
+        int fcols = std::max(min_cols, std::min(max_cols, ideal_cols));
+        fcols = std::max(1, std::min(fcols, (int)fv.size()));
+
+        std::vector<float> col_y(fcols, 0.0f);
+        for (GraphNode &gn : tmp) {
+            int c = (int)(std::min_element(col_y.begin(), col_y.end()) - col_y.begin());
+            gn.x = c * (FN_W + GAP_X) + FN_W * 0.5f;
+            gn.y = col_y[c] + gn.h * 0.5f;
+            col_y[c] += gn.h + GAP_Y;
+            out_fns.push_back(std::move(gn));
+        }
+        out_w = fcols * FN_W + (fcols - 1) * GAP_X;
+        out_h = *std::max_element(col_y.begin(), col_y.end()) - GAP_Y;
+    };
 
     std::string common_root = compute_common_root(idx);
 
     /* ================================================================== */
-    /* VIEW MODE A: FILE / TU VIEW (Nested: File -> #includes -> Structs+Funcs) */
+    /* VIEW MODE A: LAYERED ARCHITECTURE + COUPLING CLUSTERS (File / TU)  */
     /* ================================================================== */
     if (st.view_mode == ViewMode::FileTU) {
-        std::vector<uint32_t> headers, tus;
-        for (uint32_t f = 0; f < idx.file_count; f++) {
-            if (idx.files[f].is_header) headers.push_back(f);
-            else tus.push_back(f);
+        struct FileCard {
+            uint32_t fid = 0;
+            uint32_t cluster_id = 0;
+            int tier = 1;
+            bool is_header = false;
+            bool has_entry = false;
+            float box_w = 540.0f, box_h = 160.0f, header_h = 34.0f, free_y0 = 0.0f;
+            int struct_count = 0, func_count = 0, total_loc = 0;
+            std::vector<std::string> incs;
+            struct ColBlock { uint32_t si; float w, h, rx, ry; std::vector<GraphNode> fns; };
+            std::vector<ColBlock> blocks;
+            std::vector<GraphNode> free_nodes;
+        };
+
+        std::vector<FileCard> cards;
+        std::vector<int> fid_to_card(idx.file_count, -1);
+        double total_area = 0.0;
+
+        for (uint32_t fid = 0; fid < idx.file_count; fid++) {
+            std::vector<uint32_t> f_structs, f_free_funcs;
+            std::map<uint32_t, std::vector<uint32_t>> s_funcs;
+            bool has_entry = false;
+            for (uint32_t si = 0; si < idx.struct_count; si++) {
+                if (idx.structs[si].file_idx == fid) f_structs.push_back(si);
+            }
+            for (uint32_t fi = 0; fi < idx.function_count; fi++) {
+                if (idx.funcs[fi].file_idx != fid) continue;
+                if (classify_func_role(idx.funcs[fi]) == NodeRole::EntryPoint) has_entry = true;
+                uint32_t ps = fn_struct[fi];
+                if (ps < idx.struct_count && idx.structs[ps].file_idx == fid)
+                    s_funcs[ps].push_back(fi);
+                else
+                    f_free_funcs.push_back(fi);
+            }
+            if (f_structs.empty() && f_free_funcs.empty()) continue;
+
+            std::sort(f_structs.begin(), f_structs.end(), [&](uint32_t a, uint32_t b) {
+                if (s_funcs[a].size() != s_funcs[b].size()) return s_funcs[a].size() > s_funcs[b].size();
+                return strcmp(idx.structs[a].name, idx.structs[b].name) < 0;
+            });
+            std::sort(f_free_funcs.begin(), f_free_funcs.end(), [&](uint32_t a, uint32_t b) {
+                return fn_loc[a] > fn_loc[b];
+            });
+
+            FileCard fc;
+            fc.fid = fid;
+            fc.cluster_id = idx.files[fid].cluster;
+            fc.is_header = (idx.files[fid].is_header != 0);
+            fc.has_entry = has_entry;
+            fc.incs = st.file_includes[fid];
+            fc.struct_count = (int)f_structs.size();
+            fc.func_count = (int)f_free_funcs.size();
+            for (uint32_t fi : f_free_funcs) fc.total_loc += fn_loc[fi];
+            for (uint32_t si : f_structs) {
+                fc.func_count += (int)s_funcs[si].size();
+                for (uint32_t fi : s_funcs[si]) fc.total_loc += fn_loc[fi];
+            }
+            float inc_h = fc.incs.empty() ? 0.0f : 24.0f;
+            fc.header_h = 34.0f + inc_h;
+
+            /* Multi-column structs (or structs with many associated functions) go on a clean
+               top shelf with aspect-balanced function grids underneath; small 1-col structs +
+               free functions pack via shortest-column masonry below. */
+            float wide_x = 0.0f, wide_y = 0.0f, wide_row_h = 0.0f, wide_max_w = 0.0f;
+            std::vector<uint32_t> narrow_structs;
+            for (uint32_t si : f_structs) {
+                float sw, sh; int scols, srows;
+                compute_struct_dims(idx, si, max_struct_bytes, sw, sh, scols, srows);
+                auto &fv = s_funcs[si];
+                if (scols > 1 || fv.size() >= 6) {
+                    FileCard::ColBlock cb;
+                    cb.si = si;
+                    float fw = 0.0f, fh = 0.0f;
+                    pack_fn_grid(fv, fid, sw, 8, cb.fns, fw, fh);
+                    cb.w = std::max(sw, fw);
+                    cb.h = sh + (cb.fns.empty() ? 0.0f : (GAP_Y + fh));
+                    if (wide_x + cb.w > std::max(1850.0f, cb.w) && wide_x > 0.0f) {
+                        wide_x = 0.0f; wide_y += wide_row_h + 20.0f; wide_row_h = 0.0f;
+                    }
+                    cb.rx = wide_x; cb.ry = wide_y;
+                    wide_x += cb.w + 22.0f;
+                    wide_max_w = std::max(wide_max_w, wide_x - 22.0f);
+                    wide_row_h = std::max(wide_row_h, cb.h);
+                    fc.blocks.push_back(std::move(cb));
+                } else {
+                    narrow_structs.push_back(si);
+                }
+            }
+            float masonry_y0 = (wide_row_h > 0.0f) ? (wide_y + wide_row_h + 20.0f) : 0.0f;
+
+            int total_items = (int)narrow_structs.size() + (int)f_free_funcs.size();
+            int ncols = (total_items <= 1) ? 1 : std::max(2, std::min(10, (int)std::ceil(std::sqrt((double)total_items * 1.45))));
+            if (!narrow_structs.empty()) ncols = std::max(ncols, std::min(4, (int)narrow_structs.size()));
+            float col_w = !narrow_structs.empty() ? STRUCT_W : FN_W;
+            std::vector<float> col_y(ncols, masonry_y0);
+
+            for (uint32_t si : narrow_structs) {
+                auto &fv = s_funcs[si];
+                float sw, sh; int scols, srows;
+                compute_struct_dims(idx, si, max_struct_bytes, sw, sh, scols, srows);
+                int c = (int)(std::min_element(col_y.begin(), col_y.end()) - col_y.begin());
+                FileCard::ColBlock cb;
+                cb.si = si;
+                float fw = 0.0f, fh = 0.0f;
+                pack_fn_grid(fv, fid, col_w, 1, cb.fns, fw, fh);
+                cb.w = col_w;
+                cb.h = sh + (cb.fns.empty() ? 0.0f : (GAP_Y + fh));
+                cb.rx = c * (col_w + GAP_X);
+                cb.ry = col_y[c];
+                col_y[c] += cb.h + 16.0f;
+                fc.blocks.push_back(std::move(cb));
+            }
+
+            for (uint32_t fi : f_free_funcs) {
+                int c = (int)(std::min_element(col_y.begin(), col_y.end()) - col_y.begin());
+                GraphNode gn = make_fn_node(fi, fid, col_w);
+                gn.x = c * (col_w + GAP_X) + col_w * 0.5f;
+                gn.y = col_y[c] + gn.h * 0.5f;
+                col_y[c] += gn.h + GAP_Y;
+                fc.free_nodes.push_back(gn);
+            }
+            fc.free_y0 = 0.0f;
+
+            int used_cols = 0;
+            float inner_h = masonry_y0;
+            for (int c = 0; c < ncols; c++) {
+                if (col_y[c] > masonry_y0) { used_cols = c + 1; inner_h = std::max(inner_h, col_y[c] - GAP_Y); }
+            }
+            float masonry_w = (used_cols > 0) ? (used_cols * col_w + (used_cols - 1) * GAP_X) : 0.0f;
+            float inner_w = std::max(wide_max_w, masonry_w);
+
+            /* Landscape minimum width so small files stay legible at macro Fit View */
+            fc.box_w = PAD * 2 + std::max(inner_w, 580.0f);
+            fc.box_h = PAD * 2 + fc.header_h + std::max(inner_h, 130.0f);
+            total_area += (double)(fc.box_w + 34.0f) * (double)(fc.box_h + 64.0f);
+            fid_to_card[fid] = (int)cards.size();
+            cards.push_back(std::move(fc));
         }
 
-        auto layout_file_row = [&](const std::vector<uint32_t> &fids, float start_y) -> float {
-            /* Build file blocks first so we can compute a balanced 16:10 widescreen target width */
-            struct FileCard {
-                uint32_t fid;
-                float box_w, box_h, header_h, free_y0;
-                int struct_count = 0, func_count = 0, total_loc = 0;
-                std::vector<std::string> incs;
-                struct ColBlock { uint32_t si; float w, h, rx, ry; std::vector<GraphNode> fns; };
-                std::vector<ColBlock> blocks;
-                std::vector<GraphNode> free_nodes;
-            };
-            std::vector<FileCard> cards;
-            double total_area = 0.0;
-
-            for (uint32_t fid : fids) {
-                std::vector<uint32_t> f_structs, f_free_funcs;
-                std::map<uint32_t, std::vector<uint32_t>> s_funcs;
-                for (uint32_t si = 0; si < idx.struct_count; si++) {
-                    if (idx.structs[si].file_idx == fid) f_structs.push_back(si);
-                }
-                for (uint32_t fi = 0; fi < idx.function_count; fi++) {
-                    if (idx.funcs[fi].file_idx != fid) continue;
-                    uint32_t ps = fn_struct[fi];
-                    if (ps < idx.struct_count && idx.structs[ps].file_idx == fid)
-                        s_funcs[ps].push_back(fi);
-                    else
-                        f_free_funcs.push_back(fi);
-                }
-                if (f_structs.empty() && f_free_funcs.empty()) continue;
-
-                std::sort(f_structs.begin(), f_structs.end(), [&](uint32_t a, uint32_t b) {
-                    if (s_funcs[a].size() != s_funcs[b].size()) return s_funcs[a].size() > s_funcs[b].size();
-                    return strcmp(idx.structs[a].name, idx.structs[b].name) < 0;
-                });
-                std::sort(f_free_funcs.begin(), f_free_funcs.end(), [&](uint32_t a, uint32_t b) {
-                    return fn_loc[a] > fn_loc[b];
-                });
-
-                FileCard fc;
-                fc.fid = fid;
-                fc.incs = st.file_includes[fid];
-                fc.struct_count = (int)f_structs.size();
-                fc.func_count = (int)f_free_funcs.size();
-                for (uint32_t fi : f_free_funcs) fc.total_loc += fn_loc[fi];
-                for (uint32_t si : f_structs) {
-                    fc.func_count += (int)s_funcs[si].size();
-                    for (uint32_t fi : s_funcs[si]) fc.total_loc += fn_loc[fi];
-                }
-                float inc_h = fc.incs.empty() ? 0.0f : 26.0f;
-                fc.header_h = 34.0f + inc_h;
-
-                /* Multi-column structs (wide) go in a clean top shelf inside the file;
-                   1-col structs + functions pack cleanly via shortest-column masonry below. */
-                float wide_x = 0.0f, wide_y = 0.0f, wide_row_h = 0.0f, wide_max_w = 0.0f;
-                std::vector<uint32_t> narrow_structs;
-                for (uint32_t si : f_structs) {
-                    float sw, sh; int scols, srows;
-                    compute_struct_dims(idx, si, max_struct_bytes, sw, sh, scols, srows);
-                    if (scols > 1) {
-                        auto &fv = s_funcs[si];
-                        std::sort(fv.begin(), fv.end(), [&](uint32_t a, uint32_t b) { return fn_loc[a] > fn_loc[b]; });
-                        FileCard::ColBlock cb;
-                        cb.si = si; cb.w = sw; cb.h = sh;
-                        for (uint32_t fi : fv) {
-                            GraphNode gn = make_fn_node(fi, fid, std::min(sw, FN_W));
-                            cb.h += GAP_Y + gn.h;
-                            cb.fns.push_back(gn);
-                        }
-                        if (wide_x + cb.w > 1650.0f && wide_x > 0.0f) {
-                            wide_x = 0.0f; wide_y += wide_row_h + 22.0f; wide_row_h = 0.0f;
-                        }
-                        cb.rx = wide_x; cb.ry = wide_y;
-                        wide_x += cb.w + 22.0f;
-                        wide_max_w = std::max(wide_max_w, wide_x - 22.0f);
-                        wide_row_h = std::max(wide_row_h, cb.h);
-                        fc.blocks.push_back(std::move(cb));
-                    } else {
-                        narrow_structs.push_back(si);
-                    }
-                }
-                float masonry_y0 = (wide_row_h > 0.0f) ? (wide_y + wide_row_h + 22.0f) : 0.0f;
-
-                int total_items = (int)narrow_structs.size() + (int)f_free_funcs.size();
-                int ncols = std::max(1, std::min(5, (int)std::ceil(std::sqrt((double)std::max(1, total_items) * 0.75))));
-                if (!narrow_structs.empty()) ncols = std::max(ncols, std::min(4, (int)narrow_structs.size()));
-                float col_w = !narrow_structs.empty() ? STRUCT_W : FN_W;
-                std::vector<float> col_y(ncols, masonry_y0);
-
-                for (uint32_t si : narrow_structs) {
-                    auto &fv = s_funcs[si];
-                    std::sort(fv.begin(), fv.end(), [&](uint32_t a, uint32_t b) { return fn_loc[a] > fn_loc[b]; });
-                    float sw, sh; int scols, srows;
-                    compute_struct_dims(idx, si, max_struct_bytes, sw, sh, scols, srows);
-                    int c = (int)(std::min_element(col_y.begin(), col_y.end()) - col_y.begin());
-                    FileCard::ColBlock cb;
-                    cb.si = si; cb.w = col_w; cb.h = sh;
-                    for (uint32_t fi : fv) {
-                        GraphNode gn = make_fn_node(fi, fid, col_w - 10.0f);
-                        cb.h += GAP_Y + gn.h;
-                        cb.fns.push_back(gn);
-                    }
-                    cb.rx = c * (col_w + GAP_X);
-                    cb.ry = col_y[c];
-                    col_y[c] += cb.h + 20.0f;
-                    fc.blocks.push_back(std::move(cb));
-                }
-
-                for (uint32_t fi : f_free_funcs) {
-                    int c = (int)(std::min_element(col_y.begin(), col_y.end()) - col_y.begin());
-                    GraphNode gn = make_fn_node(fi, fid, col_w);
-                    gn.x = c * (col_w + GAP_X) + col_w * 0.5f;
-                    gn.y = col_y[c] + gn.h * 0.5f;
-                    col_y[c] += gn.h + GAP_Y;
-                    fc.free_nodes.push_back(gn);
-                }
-                fc.free_y0 = 0.0f;
-
-                int used_cols = 0;
-                float inner_h = masonry_y0;
-                for (int c = 0; c < ncols; c++) {
-                    if (col_y[c] > masonry_y0) { used_cols = c + 1; inner_h = std::max(inner_h, col_y[c] - GAP_Y); }
-                }
-                float masonry_w = (used_cols > 0) ? (used_cols * col_w + (used_cols - 1) * GAP_X) : 0.0f;
-                float inner_w = std::max(wide_max_w, masonry_w);
-
-                fc.box_w = PAD * 2 + std::max(inner_w, 360.0f);
-                fc.box_h = PAD * 2 + fc.header_h + std::max(inner_h, 110.0f);
-                total_area += (double)(fc.box_w + 48.0f) * (double)(fc.box_h + 48.0f);
-                cards.push_back(std::move(fc));
+        /* Build directed File->File coupling weights from idx.edges */
+        struct FEdgeAcc { int calls = 0, reads = 0, muts = 0, weight = 0; };
+        std::map<std::pair<int, int>, FEdgeAcc> fedge_map;
+        std::vector<int> out_tu_deg(cards.size(), 0), in_deg(cards.size(), 0);
+        for (uint32_t e = 0; e < idx.edge_count; e++) {
+            const EdgeRow &ed = idx.edges[e];
+            if (ed.from_fn >= idx.function_count) continue;
+            uint32_t f_from = idx.funcs[ed.from_fn].file_idx;
+            uint32_t f_to = INDEX_INVALID_IDX;
+            if (ed.struct_idx < idx.struct_count) f_to = idx.structs[ed.struct_idx].file_idx;
+            else if (ed.to_fn < idx.function_count) f_to = idx.funcs[ed.to_fn].file_idx;
+            if (f_from >= idx.file_count || f_to >= idx.file_count || f_from == f_to) continue;
+            int ca = fid_to_card[f_from], cb = fid_to_card[f_to];
+            if (ca < 0 || cb < 0 || ca == cb) continue;
+            auto &acc = fedge_map[{ca, cb}];
+            if (ed.kind == EDGE_MUTATE || ed.kind == EDGE_INIT || ed.kind == EDGE_DESTROY) {
+                acc.muts++; acc.weight += 3;
+            } else if (ed.kind == EDGE_READ) {
+                acc.reads++; acc.weight += 1;
+            } else {
+                acc.calls++; acc.weight += 1;
             }
-            if (cards.empty()) return start_y;
+        }
+        for (const auto &kv : fedge_map) {
+            int ca = kv.first.first, cb = kv.first.second;
+            in_deg[cb] += kv.second.weight;
+            if (!cards[cb].is_header) out_tu_deg[ca] += kv.second.weight;
+        }
 
-            /* Sort tallest-first for clean shelf packing, targeting ~16:10 widescreen aspect */
-            std::sort(cards.begin(), cards.end(), [](const FileCard &a, const FileCard &b) {
-                return a.box_h > b.box_h;
-            });
-            float max_w = std::max(4200.0f, (float)std::sqrt(total_area * 3.2));
-            float cur_x = 50.0f, cur_y = start_y, shelf_h = 0.0f;
+        /* Stratify into architectural tiers:
+           Tier 0: ENTRY (files with main(), or highest out-degree source files if library)
+           Tier 1: CORE (source files directly invoked by Tier 0 or calling other source files)
+           Tier 2: PLATFORM / LEAF (downstream / leaf source files)
+           Tier 3: DATA CONTRACTS (.h headers) */
+        std::vector<int> tier_of(cards.size(), 2);
+        bool any_entry = false;
+        for (size_t i = 0; i < cards.size(); i++) {
+            if (cards[i].is_header) { tier_of[i] = 3; continue; }
+            if (cards[i].has_entry) { tier_of[i] = 0; any_entry = true; }
+        }
+        if (!any_entry) {
+            /* Library project: put non-header files with outgoing TU calls & lowest fan-in at Tier 0 */
+            for (size_t i = 0; i < cards.size(); i++) {
+                if (!cards[i].is_header && out_tu_deg[i] > 0 && in_deg[i] == 0) tier_of[i] = 0;
+            }
+        }
+        /* BFS 1-hop from Tier 0 along non-header edges -> Tier 1 (CORE) */
+        for (const auto &kv : fedge_map) {
+            int ca = kv.first.first, cb = kv.first.second;
+            if (tier_of[ca] == 0 && !cards[cb].is_header && tier_of[cb] > 1) {
+                tier_of[cb] = 1;
+            }
+        }
+        /* Any remaining non-header file that calls other non-header files also goes to CORE (Tier 1) */
+        for (size_t i = 0; i < cards.size(); i++) {
+            if (!cards[i].is_header && tier_of[i] == 2 && out_tu_deg[i] > 0) tier_of[i] = 1;
+        }
+        for (size_t i = 0; i < cards.size(); i++) cards[i].tier = tier_of[i];
 
-            for (const auto &fc : cards) {
-                if (cur_x + fc.box_w > max_w && cur_x > 50.0f) {
-                    cur_x = 50.0f; cur_y += shelf_h + 52.0f; shelf_h = 0.0f;
+        /* ================================================================== */
+        /* LAYERED SUBSYSTEM FLOW MAP (Louvain Communities + Sugiyama L->R)   */
+        /* ================================================================== */
+        std::vector<int> card_to_container(cards.size(), -1);
+
+        /* 1. Form cohesive Subsystems from Louvain clusters; merge tiny/isolated clusters by directory */
+        std::map<uint32_t, std::vector<int>> raw_clusters;
+        for (size_t i = 0; i < cards.size(); i++) raw_clusters[cards[i].cluster_id].push_back((int)i);
+
+        auto top_dir_of = [&](int ci) -> std::string {
+            std::string r = rel_path_of(common_root, idx.files[cards[ci].fid].path);
+            size_t sl = r.rfind('/');
+            return (sl != std::string::npos) ? r.substr(0, sl) : "";
+        };
+
+        std::map<std::string, std::vector<int>> sub_groups;
+        bool merge_small = (raw_clusters.size() > 10 || cards.size() >= 24);
+        for (auto &kv : raw_clusters) {
+            bool keep_louvain = (!merge_small) || (kv.second.size() >= 3);
+            if (keep_louvain) {
+                std::string key = "L:" + std::to_string(kv.first);
+                for (int ci : kv.second) sub_groups[key].push_back(ci);
+            } else {
+                for (int ci : kv.second) {
+                    std::string d = top_dir_of(ci);
+                    std::string key = d.empty() ? "D:root" : ("D:" + d);
+                    sub_groups[key].push_back(ci);
                 }
+            }
+        }
+
+        struct SubSys {
+            std::string label;
+            std::vector<int> members;
+            bool has_entry = false;
+            bool all_headers = true;
+            int total_loc = 0;
+            int layer = 0;
+            bool isolated = false;
+            float w = 0.0f, h = 0.0f;
+            float x0 = 0.0f, y0 = 0.0f;
+            std::vector<float> rel_x, rel_y;
+        };
+        std::vector<SubSys> subs;
+        std::vector<int> card_to_sub(cards.size(), 0);
+        for (auto &kv : sub_groups) {
+            SubSys ss;
+            ss.members = kv.second;
+            std::map<std::string, int> dir_cnt;
+            int best_ci = ss.members[0];
+            for (int ci : ss.members) {
+                card_to_sub[ci] = (int)subs.size();
+                if (cards[ci].has_entry) ss.has_entry = true;
+                if (!cards[ci].is_header) ss.all_headers = false;
+                ss.total_loc += cards[ci].total_loc;
+                std::string d = top_dir_of(ci);
+                dir_cnt[d.empty() ? "root" : d]++;
+                if (cards[ci].total_loc + in_deg[ci] * 10 > cards[best_ci].total_loc + in_deg[best_ci] * 10)
+                    best_ci = ci;
+            }
+            std::string dom_dir; int dom_cnt = 0;
+            for (const auto &dk : dir_cnt) {
+                if (dk.second > dom_cnt) { dom_cnt = dk.second; dom_dir = dk.first; }
+            }
+            std::string top_stem = basename_of(idx.files[cards[best_ci].fid].path);
+            size_t dot = top_stem.rfind('.');
+            if (dot != std::string::npos) top_stem = top_stem.substr(0, dot);
+            if (ss.members.size() == 1) {
+                ss.label = top_stem;
+            } else if (!dom_dir.empty() && dom_dir != "root") {
+                size_t sl = dom_dir.rfind('/');
+                std::string short_dir = (sl != std::string::npos) ? dom_dir.substr(sl + 1) : dom_dir;
+                if (short_dir == top_stem) ss.label = short_dir;
+                else ss.label = short_dir + " / " + top_stem;
+            } else {
+                ss.label = top_stem + " (+" + std::to_string(ss.members.size() - 1) + ")";
+            }
+            subs.push_back(std::move(ss));
+        }
+
+        /* 2. Build Subsystem->Subsystem dependency graph */
+        std::map<std::pair<int, int>, FEdgeAcc> sedge_map;
+        for (const auto &kv : fedge_map) {
+            int sa = card_to_sub[kv.first.first], sb = card_to_sub[kv.first.second];
+            if (sa == sb) continue;
+            auto &acc = sedge_map[{sa, sb}];
+            acc.calls += kv.second.calls;
+            acc.reads += kv.second.reads;
+            acc.muts  += kv.second.muts;
+            acc.weight += kv.second.weight;
+        }
+
+        std::vector<int> sub_in(subs.size(), 0), sub_out(subs.size(), 0);
+        std::vector<std::vector<int>> fwd_adj(subs.size());
+        for (const auto &kv : sedge_map) {
+            int sa = kv.first.first, sb = kv.first.second;
+            sub_out[sa] += kv.second.weight;
+            sub_in[sb]  += kv.second.weight;
+            auto rev = sedge_map.find({sb, sa});
+            bool is_fwd = (rev == sedge_map.end()) || (kv.second.weight > rev->second.weight) ||
+                          (kv.second.weight == rev->second.weight && sa < sb);
+            if (is_fwd) fwd_adj[sa].push_back(sb);
+        }
+
+        const int MAX_LAYERS = 4;
+        for (size_t s = 0; s < subs.size(); s++) {
+            if (sub_in[s] == 0 && sub_out[s] == 0) {
+                subs[s].isolated = true;
+                subs[s].layer = 0;
+            } else if (subs[s].has_entry) {
+                subs[s].layer = 0;
+            } else if (subs[s].all_headers) {
+                subs[s].layer = MAX_LAYERS - 1;
+            } else {
+                subs[s].layer = (sub_in[s] == 0) ? 0 : 1;
+            }
+        }
+        for (int iter = 0; iter < 6; iter++) {
+            bool changed = false;
+            for (size_t u = 0; u < subs.size(); u++) {
+                if (subs[u].isolated) continue;
+                for (int v : fwd_adj[u]) {
+                    if (subs[v].isolated || subs[v].has_entry) continue;
+                    int want = std::min(MAX_LAYERS - 1, subs[u].layer + 1);
+                    if (want > subs[v].layer) {
+                        subs[v].layer = want;
+                        changed = true;
+                    }
+                }
+            }
+            if (!changed) break;
+        }
+        std::set<int> used_layers;
+        for (const auto &ss : subs) if (!ss.isolated) used_layers.insert(ss.layer);
+        std::map<int, int> layer_remap;
+        int num_layers = 0;
+        for (int l : used_layers) layer_remap[l] = num_layers++;
+        for (auto &ss : subs) if (!ss.isolated) ss.layer = layer_remap[ss.layer];
+
+        /* 3. Compact 2D Skyline Pack files INSIDE each Subsystem Box */
+        const float SUB_PAD = 34.0f;
+        const float SUB_HDR_H = 185.0f;
+        const float FILE_GAP = 28.0f;
+        for (auto &ss : subs) {
+            std::sort(ss.members.begin(), ss.members.end(), [&](int a, int b) {
+                if (cards[a].has_entry != cards[b].has_entry) return cards[a].has_entry > cards[b].has_entry;
+                if (cards[a].is_header != cards[b].is_header) return cards[a].is_header < cards[b].is_header;
+                if (out_tu_deg[a] != out_tu_deg[b]) return out_tu_deg[a] > out_tu_deg[b];
+                return cards[a].total_loc > cards[b].total_loc;
+            });
+            double s_area = 0.0;
+            float max_fw = 0.0f;
+            for (int ci : ss.members) {
+                s_area += (double)(cards[ci].box_w + FILE_GAP) * (double)(cards[ci].box_h + FILE_GAP);
+                max_fw = std::max(max_fw, cards[ci].box_w + FILE_GAP);
+            }
+            float target_w = std::max(max_fw, (float)std::sqrt(s_area * 1.35));
+            struct SkySeg { float x0, x1, y; };
+            std::vector<SkySeg> sky = { { 0.0f, target_w, 0.0f } };
+            ss.rel_x.resize(ss.members.size(), 0.0f);
+            ss.rel_y.resize(ss.members.size(), 0.0f);
+            float max_x = 0.0f, max_y = 0.0f;
+
+            for (size_t k = 0; k < ss.members.size(); k++) {
+                int ci = ss.members[k];
+                float w = cards[ci].box_w + FILE_GAP;
+                float h = cards[ci].box_h + FILE_GAP;
+                float best_y = 1e30f, best_x = 0.0f;
+                for (size_t i = 0; i < sky.size(); i++) {
+                    float cx = sky[i].x0;
+                    if (cx + w > target_w + 0.5f) continue;
+                    float cy = sky[i].y;
+                    for (size_t j = i; j < sky.size() && sky[j].x0 < cx + w - 0.5f; j++)
+                        if (sky[j].y > cy) cy = sky[j].y;
+                    if (cy < best_y - 0.5f || (std::fabs(cy - best_y) <= 0.5f && cx < best_x)) {
+                        best_y = cy; best_x = cx;
+                    }
+                }
+                ss.rel_x[k] = best_x;
+                ss.rel_y[k] = best_y;
+                max_x = std::max(max_x, best_x + cards[ci].box_w);
+                max_y = std::max(max_y, best_y + cards[ci].box_h);
+                float nx0 = best_x, nx1 = best_x + w, ny = best_y + h;
+                std::vector<SkySeg> next;
+                bool inserted = false;
+                for (const auto &seg : sky) {
+                    if (seg.x1 <= nx0 + 0.1f) next.push_back(seg);
+                    else if (seg.x0 >= nx1 - 0.1f) {
+                        if (!inserted) { next.push_back({nx0, nx1, ny}); inserted = true; }
+                        next.push_back(seg);
+                    } else {
+                        if (seg.x0 < nx0 - 0.1f) next.push_back({seg.x0, nx0, seg.y});
+                        if (!inserted) { next.push_back({nx0, nx1, ny}); inserted = true; }
+                        if (seg.x1 > nx1 + 0.1f) next.push_back({nx1, seg.x1, seg.y});
+                    }
+                }
+                if (!inserted) next.push_back({nx0, nx1, ny});
+                sky.clear();
+                for (const auto &seg : next) {
+                    if (!sky.empty() && std::fabs(sky.back().y - seg.y) < 0.5f && std::fabs(sky.back().x1 - seg.x0) < 0.5f)
+                        sky.back().x1 = seg.x1;
+                    else sky.push_back(seg);
+                }
+            }
+            ss.w = SUB_PAD * 2 + max_x;
+            ss.h = SUB_PAD * 2 + SUB_HDR_H + max_y;
+        }
+
+        /* 4. Sugiyama Barycenter Ordering within each L->R Flow Column */
+        std::vector<std::vector<int>> cols(std::max(1, num_layers));
+        std::vector<int> iso_subs;
+        for (size_t s = 0; s < subs.size(); s++) {
+            if (subs[s].isolated) iso_subs.push_back((int)s);
+            else cols[subs[s].layer].push_back((int)s);
+        }
+        std::vector<float> sub_order_y(subs.size(), 0.0f);
+        for (int l = 0; l < num_layers; l++) {
+            std::sort(cols[l].begin(), cols[l].end(), [&](int a, int b) {
+                return subs[a].total_loc > subs[b].total_loc;
+            });
+            for (size_t k = 0; k < cols[l].size(); k++) sub_order_y[cols[l][k]] = (float)k;
+        }
+        for (int pass = 0; pass < 2; pass++) {
+            for (int l = 1; l < num_layers; l++) {
+                std::sort(cols[l].begin(), cols[l].end(), [&](int a, int b) {
+                    auto bary = [&](int s) -> double {
+                        double sum = 0.0, w = 0.0;
+                        for (const auto &kv : sedge_map) {
+                            if (kv.first.second == s && subs[kv.first.first].layer < l) {
+                                sum += sub_order_y[kv.first.first] * kv.second.weight;
+                                w += kv.second.weight;
+                            }
+                        }
+                        return w > 0.0 ? (sum / w) : 1e9;
+                    };
+                    double ba = bary(a), bb = bary(b);
+                    if (std::fabs(ba - bb) > 1e-3) return ba < bb;
+                    return subs[a].total_loc > subs[b].total_loc;
+                });
+                for (size_t k = 0; k < cols[l].size(); k++) sub_order_y[cols[l][k]] = (float)k;
+            }
+        }
+
+        /* 5. Position Subsystem Columns Left-to-Right with Routing Channels */
+        const float COL_GAP_X = 360.0f;
+        const float ROW_GAP_Y = 175.0f;
+        std::vector<float> col_w(num_layers, 0.0f), col_h(num_layers, 0.0f);
+        float max_col_h = 0.0f;
+        for (int l = 0; l < num_layers; l++) {
+            for (size_t k = 0; k < cols[l].size(); k++) {
+                int s = cols[l][k];
+                col_w[l] = std::max(col_w[l], subs[s].w);
+                col_h[l] += subs[s].h + (k > 0 ? ROW_GAP_Y : 0.0f);
+            }
+            max_col_h = std::max(max_col_h, col_h[l]);
+        }
+
+        float cur_x = 80.0f;
+        float flow_y0 = 100.0f;
+        float flow_y1 = flow_y0 + max_col_h;
+        static const char *col_labels_4[4] = { "ENTRY", "ORCHESTRATION", "CORE", "LEAF" };
+        for (int l = 0; l < num_layers; l++) {
+            float cy = flow_y0 + std::max(0.0f, (max_col_h - col_h[l]) * 0.5f);
+            for (int s : cols[l]) {
+                subs[s].x0 = cur_x + (col_w[l] - subs[s].w) * 0.5f;
+                subs[s].y0 = cy;
+                cy += subs[s].h + ROW_GAP_Y;
+            }
+            const char *lbl = (num_layers == 1) ? "SUBSYSTEMS"
+                            : (l == 0) ? col_labels_4[0]
+                            : (l == num_layers - 1) ? col_labels_4[3]
+                            : (l == 1 ? col_labels_4[1] : col_labels_4[2]);
+            TierBand tb;
+            tb.tier = l;
+            tb.label = lbl;
+            tb.x0 = cur_x - 28.0f;
+            tb.x1 = cur_x + col_w[l] + 28.0f;
+            tb.y0 = flow_y0 - 185.0f;
+            tb.y1 = flow_y1 + 28.0f;
+            tb.is_column = true;
+            st.tier_bands.push_back(tb);
+            cur_x += col_w[l] + COL_GAP_X;
+        }
+
+        if (!iso_subs.empty()) {
+            float iso_y = flow_y1 + 140.0f;
+            float iso_x = 80.0f;
+            float max_iso_w = std::max(2800.0f, cur_x - COL_GAP_X - 80.0f);
+            float row_h = 0.0f, iso_y1 = iso_y;
+            for (int s : iso_subs) {
+                if (iso_x > 80.0f && iso_x + subs[s].w > 80.0f + max_iso_w) {
+                    iso_x = 80.0f;
+                    iso_y += row_h + ROW_GAP_Y;
+                    row_h = 0.0f;
+                }
+                subs[s].x0 = iso_x;
+                subs[s].y0 = iso_y;
+                iso_x += subs[s].w + 64.0f;
+                row_h = std::max(row_h, subs[s].h);
+                iso_y1 = std::max(iso_y1, iso_y + subs[s].h);
+            }
+            TierBand tb;
+            tb.tier = num_layers;
+            tb.label = "STANDALONE / UNCOUPLED";
+            tb.x0 = 56.0f;
+            tb.x1 = std::max(cur_x - COL_GAP_X + 24.0f, iso_x);
+            tb.y0 = flow_y1 + 92.0f;
+            tb.y1 = iso_y1 + 24.0f;
+            tb.is_column = false;
+            st.tier_bands.push_back(tb);
+        }
+
+        /* 6. Emit ClusterHulls, File ContainerBoxes, and Nodes */
+        std::vector<int> sub_to_hull(subs.size(), -1);
+        for (size_t s = 0; s < subs.size(); s++) {
+            const SubSys &ss = subs[s];
+            ClusterHull ch;
+            ch.cluster_id = (uint32_t)s;
+            ch.tier = ss.layer;
+            ch.file_count = (int)ss.members.size();
+            ch.total_loc = ss.total_loc;
+            ch.label = ss.label;
+            ch.x0 = ss.x0; ch.y0 = ss.y0;
+            ch.x1 = ss.x0 + ss.w; ch.y1 = ss.y0 + ss.h;
+            sub_to_hull[s] = (int)st.cluster_hulls.size();
+            st.cluster_hulls.push_back(ch);
+
+            for (size_t k = 0; k < ss.members.size(); k++) {
+                int ci = ss.members[k];
+                const FileCard &fc = cards[ci];
+                float px = ss.x0 + SUB_PAD + ss.rel_x[k];
+                float py = ss.y0 + SUB_PAD + SUB_HDR_H + ss.rel_y[k];
 
                 ContainerBox cbox;
                 cbox.id = fc.fid;
                 cbox.title = rel_path_of(common_root, idx.files[fc.fid].path);
                 cbox.subtitle = "";
                 cbox.includes = fc.incs;
-                cbox.is_header = (idx.files[fc.fid].is_header != 0);
+                cbox.is_header = fc.is_header;
+                cbox.tier = ss.layer;
+                cbox.cluster_id = (uint32_t)s;
                 cbox.struct_count = fc.struct_count;
                 cbox.func_count = fc.func_count;
                 cbox.total_loc = fc.total_loc;
-                cbox.x0 = cur_x; cbox.y0 = cur_y;
-                cbox.x1 = cur_x + fc.box_w; cbox.y1 = cur_y + fc.box_h;
+                cbox.x0 = px; cbox.y0 = py;
+                cbox.x1 = px + fc.box_w; cbox.y1 = py + fc.box_h;
+                card_to_container[ci] = (int)st.containers.size();
                 st.containers.push_back(cbox);
 
-                float ox = cur_x + PAD;
-                float oy = cur_y + PAD + fc.header_h;
-
+                float ox = px + PAD;
+                float oy = py + PAD + fc.header_h;
                 for (const auto &cb : fc.blocks) {
                     float sw, sh; int scols, srows;
                     compute_struct_dims(idx, cb.si, max_struct_bytes, sw, sh, scols, srows);
@@ -485,7 +1090,7 @@ void viewer_build_layout(ViewerState &st) {
                     sn.role = NodeRole::Struct;
                     sn.row_idx = cb.si;
                     sn.group_id = fc.fid;
-                    sn.w = cb.w; sn.h = sh;
+                    sn.w = sw; sn.h = sh;
                     sn.struct_field_cols = scols;
                     sn.struct_display_rows = srows;
                     sn.x = ox + cb.rx + cb.w * 0.5f;
@@ -493,11 +1098,11 @@ void viewer_build_layout(ViewerState &st) {
                     st.struct_to_node[cb.si] = (int)st.nodes.size();
                     st.nodes.push_back(sn);
 
-                    float fy = oy + cb.ry + sh + GAP_Y;
+                    float fx0 = ox + cb.rx;
+                    float fy0 = oy + cb.ry + sh + GAP_Y;
                     for (GraphNode gn : cb.fns) {
-                        gn.x = ox + cb.rx + cb.w * 0.5f;
-                        gn.y = fy + gn.h * 0.5f;
-                        fy += gn.h + GAP_Y;
+                        gn.x += fx0;
+                        gn.y += fy0;
                         st.func_to_node[gn.row_idx] = (int)st.nodes.size();
                         st.nodes.push_back(gn);
                     }
@@ -508,15 +1113,45 @@ void viewer_build_layout(ViewerState &st) {
                     st.func_to_node[gn.row_idx] = (int)st.nodes.size();
                     st.nodes.push_back(gn);
                 }
-
-                cur_x += fc.box_w + 48.0f;
-                shelf_h = std::max(shelf_h, fc.box_h);
             }
-            return cur_y + shelf_h + 70.0f;
-        };
+        }
 
-        float next_y = layout_file_row(headers, 50.0f);
-        layout_file_row(tus, next_y);
+        /* 7. Emit Bundled Subsystem->Subsystem Highway Edges & File->File Edges */
+        for (const auto &kv : sedge_map) {
+            int ha = sub_to_hull[kv.first.first];
+            int hb = sub_to_hull[kv.first.second];
+            if (ha < 0 || hb < 0 || ha == hb) continue;
+            ClusterAggEdge ce;
+            ce.from_hull = ha;
+            ce.to_hull = hb;
+            ce.call_count = kv.second.calls;
+            ce.read_count = kv.second.reads;
+            ce.mutate_count = kv.second.muts;
+            ce.total_weight = kv.second.weight;
+            ce.is_backedge = (subs[kv.first.first].layer > subs[kv.first.second].layer);
+            st.cluster_edges.push_back(ce);
+        }
+        for (const auto &kv : fedge_map) {
+            int ca = card_to_container[kv.first.first];
+            int cb = card_to_container[kv.first.second];
+            if (ca < 0 || cb < 0 || ca == cb) continue;
+            FileAggEdge fe;
+            fe.from_container = ca;
+            fe.to_container = cb;
+            fe.call_count = kv.second.calls;
+            fe.read_count = kv.second.reads;
+            fe.mutate_count = kv.second.muts;
+            fe.total_weight = kv.second.weight;
+            fe.is_backedge = (st.containers[ca].tier > st.containers[cb].tier && !st.containers[cb].is_header);
+            st.file_agg_edges.push_back(fe);
+        }
+
+
+
+
+
+
+
 
         int max_c_loc = 1;
         for (const auto &c : st.containers) max_c_loc = std::max(max_c_loc, c.total_loc);
@@ -524,148 +1159,544 @@ void viewer_build_layout(ViewerState &st) {
             c.rel_loc = std::sqrt((float)c.total_loc / (float)std::max(1, max_c_loc));
     }
     /* ================================================================== */
-    /* VIEW MODE B: STRUCT-PRIMACY VIEW (Structs as top-level containers) */
+    /* VIEW MODE C: CODEPATH / EXECUTION FLOW DAG (Call-Site Line Order)  */
     /* ================================================================== */
-    else {
-        std::map<uint32_t, std::vector<uint32_t>> s_funcs;
-        std::vector<uint32_t> free_funcs;
-        for (uint32_t fi = 0; fi < idx.function_count; fi++) {
-            if (fn_struct[fi] < idx.struct_count) s_funcs[fn_struct[fi]].push_back(fi);
-            else free_funcs.push_back(fi);
+    else if (st.view_mode == ViewMode::Codepath) {
+        /* Choose default root: first main(), else highest out-degree function */
+        if (st.codepath_root_fn >= idx.function_count) {
+            uint32_t best = INDEX_INVALID_IDX;
+            for (uint32_t fi = 0; fi < idx.function_count; fi++) {
+                if (classify_func_role(idx.funcs[fi]) == NodeRole::EntryPoint) { best = fi; break; }
+            }
+            if (best == INDEX_INVALID_IDX && idx.function_count > 0) {
+                std::vector<int> outc(idx.function_count, 0);
+                for (uint32_t e = 0; e < idx.edge_count; e++) {
+                    if (idx.edges[e].kind == EDGE_CALL && idx.edges[e].from_fn < idx.function_count)
+                        outc[idx.edges[e].from_fn]++;
+                }
+                best = 0;
+                for (uint32_t fi = 1; fi < idx.function_count; fi++) {
+                    if (outc[fi] > outc[best]) best = fi;
+                }
+            }
+            st.codepath_root_fn = best;
         }
 
-        std::vector<uint32_t> ordered_structs;
-        for (uint32_t si = 0; si < idx.struct_count; si++) ordered_structs.push_back(si);
-        std::sort(ordered_structs.begin(), ordered_structs.end(), [&](uint32_t a, uint32_t b) {
-            if (s_funcs[a].size() != s_funcs[b].size()) return s_funcs[a].size() > s_funcs[b].size();
-            return idx.structs[a].field_count > idx.structs[b].field_count;
-        });
+        if (st.codepath_root_fn < idx.function_count) {
+            /* Precompute outgoing calls sorted by source line number + struct READ/MUTATE summaries */
+            struct CallTarget { uint32_t to_fn; uint32_t line; };
+            std::vector<std::vector<CallTarget>> callees(idx.function_count);
+            std::vector<std::set<std::string>> fn_reads(idx.function_count), fn_muts(idx.function_count);
 
-        float cur_x = 50.0f, cur_y = 50.0f, shelf_h = 0.0f;
-        const float MAX_W = std::max(3800.0f, (float)ordered_structs.size() * 140.0f);
-
-        for (uint32_t si : ordered_structs) {
-            auto &fv = s_funcs[si];
-            std::sort(fv.begin(), fv.end(), [&](uint32_t a, uint32_t b) { return fn_loc[a] > fn_loc[b]; });
-
-            int fcols = fv.size() <= 4 ? 1 : (fv.size() <= 10 ? 2 : 3);
-            std::vector<float> col_y(fcols, 0.0f);
-            std::vector<GraphNode> fns;
-            for (uint32_t fi : fv) {
-                int c = (int)(std::min_element(col_y.begin(), col_y.end()) - col_y.begin());
-                GraphNode gn = make_fn_node(fi, si, FN_W);
-                gn.x = c * (FN_W + GAP_X) + FN_W * 0.5f;
-                gn.y = col_y[c] + gn.h * 0.5f;
-                col_y[c] += gn.h + GAP_Y;
-                fns.push_back(gn);
+            for (uint32_t e = 0; e < idx.edge_count; e++) {
+                const EdgeRow &ed = idx.edges[e];
+                if (ed.from_fn >= idx.function_count) continue;
+                if ((ed.kind == EDGE_CALL || ed.kind == EDGE_CALLBACK || ed.kind == EDGE_INDIRECT) &&
+                    ed.to_fn < idx.function_count && ed.to_fn != ed.from_fn) {
+                    callees[ed.from_fn].push_back({ed.to_fn, ed.line});
+                }
+                if (ed.struct_idx < idx.struct_count) {
+                    const char *sname = idx.structs[ed.struct_idx].name;
+                    if (sname[0] && strncmp(sname, "anon_", 5) != 0) {
+                        if (ed.kind == EDGE_MUTATE || ed.kind == EDGE_INIT || ed.kind == EDGE_DESTROY)
+                            fn_muts[ed.from_fn].insert(sname);
+                        else if (ed.kind == EDGE_READ)
+                            fn_reads[ed.from_fn].insert(sname);
+                    }
+                }
             }
-            float sw, sh; int scols, srows;
-            compute_struct_dims(idx, si, max_struct_bytes, sw, sh, scols, srows);
-            float fblock_w = fv.empty() ? sw : (fcols * FN_W + (fcols - 1) * GAP_X);
-            float fblock_h = fv.empty() ? 0.0f : (*std::max_element(col_y.begin(), col_y.end()) - GAP_Y);
-            float pad_here = fv.empty() ? 0.0f : PAD;
-            float box_w = pad_here * 2 + std::max(sw, fblock_w);
-            float box_h = pad_here * 2 + sh + (fv.empty() ? 0.0f : (18.0f + fblock_h));
-
-            if (cur_x + box_w > MAX_W && cur_x > 50.0f) {
-                cur_x = 50.0f; cur_y += shelf_h + 44.0f; shelf_h = 0.0f;
+            for (auto &cv : callees) {
+                std::sort(cv.begin(), cv.end(), [](const CallTarget &a, const CallTarget &b) {
+                    return a.line < b.line;
+                });
             }
 
-            if (!fv.empty()) {
+            /* BFS up to st.codepath_max_depth preserving call-site execution order */
+            int max_d = std::max(1, std::min(8, st.codepath_max_depth));
+            std::vector<int> depth_of(idx.function_count, -1);
+            std::vector<std::vector<uint32_t>> cols(max_d + 1);
+            depth_of[st.codepath_root_fn] = 0;
+            cols[0].push_back(st.codepath_root_fn);
+
+            for (int d = 0; d < max_d; d++) {
+                for (uint32_t u : cols[d]) {
+                    std::set<uint32_t> seen_child;
+                    for (const auto &ct : callees[u]) {
+                        uint32_t v = ct.to_fn;
+                        if (seen_child.count(v)) continue;
+                        seen_child.insert(v);
+                        if (!st.codepath_show_static && classify_func_role(idx.funcs[v]) == NodeRole::StaticFunc)
+                            continue;
+                        if (depth_of[v] == -1) {
+                            depth_of[v] = d + 1;
+                            cols[d + 1].push_back(v);
+                        }
+                    }
+                }
+            }
+
+            const float CP_W = 286.0f;
+            const float CP_GAP_X = 24.0f;
+            const float CP_GAP_Y = 16.0f;
+            const float CP_BAND_GAP = 86.0f;
+            float max_col_h = 0.0f;
+            std::vector<int> subcols_of(max_d + 1, 1);
+            std::vector<float> col_widths(max_d + 1, CP_W);
+            std::vector<float> col_heights(max_d + 1, 0.0f);
+
+            for (int d = 0; d <= max_d; d++) {
+                if (cols[d].empty()) continue;
+                int sc = (cols[d].size() > 24) ? 3 : (cols[d].size() > 11) ? 2 : 1;
+                subcols_of[d] = sc;
+                col_widths[d] = sc * CP_W + (sc - 1) * CP_GAP_X;
+                int per_sc = (int)((cols[d].size() + (size_t)sc - 1) / (size_t)sc);
+                float max_sc_h = 0.0f;
+                for (int s = 0; s < sc; s++) {
+                    float y = 0.0f;
+                    for (int r = 0; r < per_sc; r++) {
+                        size_t idx_f = (size_t)(s * per_sc + r);
+                        if (idx_f >= cols[d].size()) break;
+                        uint32_t fi = cols[d][idx_f];
+                        bool has_pills = !fn_reads[fi].empty() || !fn_muts[fi].empty();
+                        y += (has_pills ? 86.0f : 62.0f) + CP_GAP_Y;
+                    }
+                    if (y > 0.0f) max_sc_h = std::max(max_sc_h, y - CP_GAP_Y);
+                }
+                col_heights[d] = max_sc_h;
+                max_col_h = std::max(max_col_h, col_heights[d]);
+            }
+
+            float cur_cx = 60.0f;
+            for (int d = 0; d <= max_d; d++) {
+                if (cols[d].empty()) continue;
+                int sc = subcols_of[d];
+                int per_sc = (int)((cols[d].size() + (size_t)sc - 1) / (size_t)sc);
+                float start_y = 70.0f + std::max(0.0f, (max_col_h - col_heights[d]) * 0.5f);
+
                 ContainerBox cbox;
-                cbox.id = si;
-                cbox.title = idx.structs[si].name;
-                cbox.subtitle = basename_of(idx.structs[si].file_idx < idx.file_count ? idx.files[idx.structs[si].file_idx].path : "");
-                cbox.is_struct_container = true;
-                cbox.struct_count = (int)idx.structs[si].field_count;
-                cbox.func_count = (int)fv.size();
-                cbox.total_loc = (int)idx.structs[si].size_bytes;
-                cbox.rel_loc = std::sqrt((float)idx.structs[si].size_bytes / (float)std::max(1u, max_struct_bytes));
-                cbox.x0 = cur_x; cbox.y0 = cur_y;
-                cbox.x1 = cur_x + box_w; cbox.y1 = cur_y + box_h;
+                cbox.id = (uint32_t)d;
+                char clbl[64];
+                if (d == 0) snprintf(clbl, sizeof(clbl), "Entry");
+                else snprintf(clbl, sizeof(clbl), "Depth %d (%zu calls)", d, cols[d].size());
+                cbox.title = clbl;
+                cbox.func_count = (int)cols[d].size();
+                cbox.x0 = cur_cx - 18.0f;
+                cbox.y0 = start_y - 38.0f;
+                cbox.x1 = cur_cx + col_widths[d] + 18.0f;
+                cbox.y1 = start_y + col_heights[d] + 18.0f;
                 st.containers.push_back(cbox);
-            }
 
+                for (int s = 0; s < sc; s++) {
+                    float cy = start_y;
+                    float sx = cur_cx + s * (CP_W + CP_GAP_X);
+                    for (int r = 0; r < per_sc; r++) {
+                        size_t idx_f = (size_t)(s * per_sc + r);
+                        if (idx_f >= cols[d].size()) break;
+                        uint32_t fi = cols[d][idx_f];
+                        GraphNode gn = make_fn_node(fi, idx.funcs[fi].file_idx, CP_W);
+                        gn.codepath_depth = d;
+                        for (const auto &sn : fn_muts[fi]) {
+                            if (gn.mutates_structs.size() < 3) gn.mutates_structs.push_back(sn);
+                        }
+                        for (const auto &sn : fn_reads[fi]) {
+                            if (fn_muts[fi].count(sn)) continue;
+                            if (gn.reads_structs.size() < 3) gn.reads_structs.push_back(sn);
+                        }
+                        bool has_pills = !gn.reads_structs.empty() || !gn.mutates_structs.empty();
+                        gn.h = has_pills ? 86.0f : 62.0f;
+                        gn.x = sx + CP_W * 0.5f;
+                        gn.y = cy + gn.h * 0.5f;
+                        cy += gn.h + CP_GAP_Y;
+                        st.func_to_node[fi] = (int)st.nodes.size();
+                        st.nodes.push_back(gn);
+                    }
+                }
+                cur_cx += col_widths[d] + CP_BAND_GAP;
+            }
+        }
+    }
+    /* ================================================================== */
+    /* VIEW MODE B: PRODUCER -> STATE -> CONSUMER DATAFLOW LAYOUT         */
+    /* ================================================================== */
+    else {
+        /* 1. Partition functions into Writers (MUTATE) vs Readers (READ-only) per primary struct */
+        std::vector<std::vector<uint32_t>> s_writers(idx.struct_count), s_readers(idx.struct_count);
+        std::vector<uint32_t> free_funcs;
+        for (uint32_t fi = 0; fi < idx.function_count; fi++) {
+            uint32_t si = fn_struct[fi];
+            if (si < idx.struct_count) {
+                if (fn_mutates_struct[fi]) s_writers[si].push_back(fi);
+                else s_readers[si].push_back(fi);
+            } else {
+                free_funcs.push_back(fi);
+            }
+        }
+
+        /* 2. Build Struct -> Struct Dataflow Graph:
+              - Direct bridge: fn reads Struct A and mutates Struct B => dataflow A -> B
+              - Cross-struct call: fn owned by Struct A calls fn owned by Struct B => coupling A -> B */
+        struct SFEdgeAcc { int calls = 0, reads = 0, muts = 0, weight = 0; };
+        std::map<std::pair<uint32_t, uint32_t>, SFEdgeAcc> sflow_map;
+        std::vector<std::set<uint32_t>> fn_r_structs(idx.function_count), fn_w_structs(idx.function_count);
+        for (uint32_t e = 0; e < idx.edge_count; e++) {
+            const EdgeRow &ed = idx.edges[e];
+            if (ed.from_fn >= idx.function_count) continue;
+            if (ed.struct_idx < idx.struct_count) {
+                if (ed.kind == EDGE_MUTATE || ed.kind == EDGE_INIT || ed.kind == EDGE_DESTROY)
+                    fn_w_structs[ed.from_fn].insert(ed.struct_idx);
+                else if (ed.kind == EDGE_READ)
+                    fn_r_structs[ed.from_fn].insert(ed.struct_idx);
+            } else if ((ed.kind == EDGE_CALL || ed.kind == EDGE_INDIRECT) && ed.to_fn < idx.function_count) {
+                uint32_t sa = fn_struct[ed.from_fn], sb = fn_struct[ed.to_fn];
+                if (sa < idx.struct_count && sb < idx.struct_count && sa != sb) {
+                    auto &acc = sflow_map[{sa, sb}];
+                    acc.calls++; acc.weight += 1;
+                }
+            }
+        }
+        for (uint32_t fi = 0; fi < idx.function_count; fi++) {
+            for (uint32_t sa : fn_r_structs[fi]) {
+                for (uint32_t sb : fn_w_structs[fi]) {
+                    if (sa == sb) continue;
+                    auto &acc = sflow_map[{sa, sb}];
+                    acc.muts++; acc.reads++; acc.weight += 3;
+                }
+            }
+        }
+
+        /* 3. Build Producer -> State -> Consumer Card Geometry for each Struct */
+        struct PSCBlock {
+            uint32_t si = 0;
+            bool active = false;
+            int layer = 0;
+            float sw = 0.0f, sh = 0.0f;
+            int scols = 1, srows = 0;
+            std::vector<GraphNode> w_nodes, r_nodes;
+            float ww = 0.0f, wh = 0.0f;
+            float rw = 0.0f, rh = 0.0f;
+            float box_w = 0.0f, box_h = 0.0f;
+            float x0 = 0.0f, y0 = 0.0f;
+        };
+        std::vector<PSCBlock> blocks(idx.struct_count);
+        const float LANE_GAP = 28.0f;
+        const float LANE_HDR = 42.0f;
+
+        auto pack_lane = [&](std::vector<uint32_t> &fv, uint32_t si, float target_h,
+                             std::vector<GraphNode> &out_nodes, float &out_w, float &out_h) {
+            out_nodes.clear(); out_w = 0.0f; out_h = 0.0f;
+            if (fv.empty()) return;
+            float tot_h = 0.0f;
+            for (uint32_t fi : fv) tot_h += fn_card_h(fn_loc[fi]) + GAP_Y;
+            int ncols = std::max(1, std::min(3, (int)std::ceil(tot_h / std::max(220.0f, target_h * 1.15f))));
+            ncols = std::min(ncols, (int)fv.size());
+            pack_fn_grid(fv, si, ncols * FN_W + (ncols - 1) * GAP_X, ncols, out_nodes, out_w, out_h);
+        };
+
+        std::vector<int> s_in(idx.struct_count, 0), s_out(idx.struct_count, 0);
+        std::vector<std::vector<uint32_t>> s_fwd(idx.struct_count);
+        for (const auto &kv : sflow_map) {
+            uint32_t a = kv.first.first, b = kv.first.second;
+            s_out[a] += kv.second.weight;
+            s_in[b]  += kv.second.weight;
+            auto rev = sflow_map.find({b, a});
+            bool is_fwd = (rev == sflow_map.end()) || (kv.second.weight > rev->second.weight) ||
+                          (kv.second.weight == rev->second.weight && a < b);
+            if (is_fwd) s_fwd[a].push_back(b);
+        }
+
+        std::vector<uint32_t> active_structs, aux_structs;
+        for (uint32_t si = 0; si < idx.struct_count; si++) {
+            PSCBlock &b = blocks[si];
+            b.si = si;
+            compute_struct_dims(idx, si, max_struct_bytes, b.sw, b.sh, b.scols, b.srows);
+            pack_lane(s_writers[si], si, b.sh, b.w_nodes, b.ww, b.wh);
+            pack_lane(s_readers[si], si, b.sh, b.r_nodes, b.rw, b.rh);
+            bool has_fns = !b.w_nodes.empty() || !b.r_nodes.empty();
+            b.active = has_fns || s_in[si] > 0 || s_out[si] > 0;
+            if (!has_fns) {
+                b.box_w = std::max(b.sw, 440.0f);
+                b.box_h = std::max(b.sh, 150.0f);
+            } else {
+                float w_span = b.w_nodes.empty() ? 0.0f : (b.ww + LANE_GAP);
+                float r_span = b.r_nodes.empty() ? 0.0f : (LANE_GAP + b.rw);
+                float lane_max_h = std::max(b.w_nodes.empty() ? 0.0f : (LANE_HDR + b.wh),
+                                            b.r_nodes.empty() ? 0.0f : (LANE_HDR + b.rh));
+                b.box_w = std::max(440.0f, PAD * 2 + w_span + b.sw + r_span);
+                b.box_h = PAD * 2 + std::max(b.sh, lane_max_h);
+            }
+            if (b.active) active_structs.push_back(si);
+            else aux_structs.push_back(si);
+        }
+
+        /* 4. Sugiyama L->R Dataflow Layers for Active Structs */
+        const int MAX_SLAYERS = 4;
+        for (uint32_t si : active_structs) {
+            if (s_writers[si].empty() && !s_readers[si].empty()) blocks[si].layer = 0; /* read-only / rodata / config */
+            else if (s_in[si] == 0 && s_out[si] > 0) blocks[si].layer = 0;
+            else blocks[si].layer = (s_in[si] == 0) ? 0 : 1;
+        }
+        for (int iter = 0; iter < 6; iter++) {
+            bool changed = false;
+            for (uint32_t u : active_structs) {
+                for (uint32_t v : s_fwd[u]) {
+                    if (!blocks[v].active) continue;
+                    int want = std::min(MAX_SLAYERS - 1, blocks[u].layer + 1);
+                    if (want > blocks[v].layer) { blocks[v].layer = want; changed = true; }
+                }
+            }
+            if (!changed) break;
+        }
+        std::set<int> used_sl;
+        for (uint32_t si : active_structs) used_sl.insert(blocks[si].layer);
+        std::map<int, int> sl_remap;
+        int num_sl = 0;
+        for (int l : used_sl) sl_remap[l] = num_sl++;
+        for (uint32_t si : active_structs) blocks[si].layer = sl_remap[blocks[si].layer];
+
+        std::vector<std::vector<uint32_t>> scols_v(std::max(1, num_sl));
+        for (uint32_t si : active_structs) scols_v[blocks[si].layer].push_back(si);
+        std::vector<float> s_order_y(idx.struct_count, 0.0f);
+        for (int l = 0; l < num_sl; l++) {
+            std::sort(scols_v[l].begin(), scols_v[l].end(), [&](uint32_t a, uint32_t b) {
+                int da = (int)(s_writers[a].size() + s_readers[a].size()) + s_in[a] + s_out[a];
+                int db = (int)(s_writers[b].size() + s_readers[b].size()) + s_in[b] + s_out[b];
+                if (da != db) return da > db;
+                return idx.structs[a].size_bytes > idx.structs[b].size_bytes;
+            });
+            for (size_t k = 0; k < scols_v[l].size(); k++) s_order_y[scols_v[l][k]] = (float)k;
+        }
+        /* Barycenter ordering to align connected structs horizontally */
+        for (int pass = 0; pass < 2; pass++) {
+            for (int l = 1; l < num_sl; l++) {
+                std::sort(scols_v[l].begin(), scols_v[l].end(), [&](uint32_t a, uint32_t b) {
+                    auto bary = [&](uint32_t s) -> double {
+                        double sum = 0.0, w = 0.0;
+                        for (const auto &kv : sflow_map) {
+                            if (kv.first.second == s && blocks[kv.first.first].layer < l) {
+                                sum += s_order_y[kv.first.first] * kv.second.weight; w += kv.second.weight;
+                            }
+                        }
+                        return w > 0.0 ? (sum / w) : 1e9;
+                    };
+                    double ba = bary(a), bb = bary(b);
+                    if (std::fabs(ba - bb) > 1e-3) return ba < bb;
+                    return idx.structs[a].size_bytes > idx.structs[b].size_bytes;
+                });
+                for (size_t k = 0; k < scols_v[l].size(); k++) s_order_y[scols_v[l][k]] = (float)k;
+            }
+        }
+
+        /* 5. Position Active Struct Columns Left-to-Right (with multi-subcolumn wrapping if a column is huge) */
+        const float SCOL_GAP_X = 200.0f;
+        const float SROW_GAP_Y = 56.0f;
+        float cur_x = 80.0f;
+        float flow_y0 = 100.0f;
+        float flow_y1 = flow_y0;
+        static const char *sl_labels[4] = { "SOURCES", "STATE", "TRANSFORM", "SINKS" };
+        std::vector<int> struct_to_container(idx.struct_count, -1);
+
+        auto emit_struct_block = [&](uint32_t si, float x0, float y0, int tier) {
+            const PSCBlock &b = blocks[si];
+            bool has_fns = !b.w_nodes.empty() || !b.r_nodes.empty();
+            float w_span = b.w_nodes.empty() ? 0.0f : (b.ww + LANE_GAP);
+            float sx0 = has_fns ? (x0 + PAD + w_span) : x0;
+
+            ContainerBox cbox;
+            cbox.id = si;
+            cbox.title = idx.structs[si].name;
+            cbox.subtitle = basename_of(idx.structs[si].file_idx < idx.file_count ? idx.files[idx.structs[si].file_idx].path : "");
+            cbox.is_struct_container = true;
+            cbox.solo_struct = !has_fns;
+            cbox.tier = tier;
+            cbox.struct_count = (int)idx.structs[si].field_count;
+            cbox.func_count = (int)(b.w_nodes.size() + b.r_nodes.size());
+            cbox.writer_count = (int)b.w_nodes.size();
+            cbox.reader_count = (int)b.r_nodes.size();
+            cbox.struct_x0 = sx0;
+            cbox.struct_x1 = sx0 + b.sw;
+            cbox.total_loc = (int)idx.structs[si].size_bytes;
+            cbox.rel_loc = std::sqrt((float)idx.structs[si].size_bytes / (float)std::max(1u, max_struct_bytes));
+            cbox.x0 = x0; cbox.y0 = y0; cbox.x1 = x0 + b.box_w; cbox.y1 = y0 + b.box_h;
+            struct_to_container[si] = (int)st.containers.size();
+            st.containers.push_back(cbox);
+
+            /* Center STATE struct card */
             GraphNode sn;
             sn.is_struct = true;
             sn.role = NodeRole::Struct;
             sn.row_idx = si;
             sn.group_id = si;
-            sn.w = box_w - pad_here * 2;
-            sn.h = sh;
-            sn.struct_field_cols = scols;
-            sn.struct_display_rows = srows;
-            sn.x = cur_x + box_w * 0.5f;
-            sn.y = cur_y + pad_here + sh * 0.5f;
+            sn.w = b.sw; sn.h = b.sh;
+            sn.struct_field_cols = b.scols;
+            sn.struct_display_rows = b.srows;
+            sn.x = has_fns ? (sx0 + b.sw * 0.5f) : (x0 + b.box_w * 0.5f);
+            sn.y = y0 + b.box_h * 0.5f;
             st.struct_to_node[si] = (int)st.nodes.size();
             st.nodes.push_back(sn);
 
-            float fx0 = cur_x + pad_here;
-            float fy0 = cur_y + pad_here + sh + 18.0f;
-            for (GraphNode gn : fns) {
-                gn.x += fx0;
-                gn.y += fy0;
-                st.func_to_node[gn.row_idx] = (int)st.nodes.size();
-                st.nodes.push_back(gn);
-            }
-
-            cur_x += box_w + 42.0f;
-            shelf_h = std::max(shelf_h, box_h);
-        }
-
-        /* Standalone / utility functions subdivided by file/TU */
-        if (!free_funcs.empty()) {
-            std::map<uint32_t, std::vector<uint32_t>> free_by_file;
-            for (uint32_t fi : free_funcs) free_by_file[idx.funcs[fi].file_idx].push_back(fi);
-
-            float ux = 50.0f, uy = cur_y + shelf_h + 64.0f, ushelf = 0.0f;
-            const float U_MAX_W = std::max(4200.0f, MAX_W);
-            for (auto &kv : free_by_file) {
-                uint32_t fid = kv.first;
-                auto &fv = kv.second;
-                std::sort(fv.begin(), fv.end(), [&](uint32_t a, uint32_t b) { return fn_loc[a] > fn_loc[b]; });
-                int fcols = std::min(3, std::max(1, (int)fv.size()));
-                std::vector<float> col_y(fcols, 0.0f);
-                std::vector<GraphNode> fns;
-                for (uint32_t fi : fv) {
-                    int c = (int)(std::min_element(col_y.begin(), col_y.end()) - col_y.begin());
-                    GraphNode gn = make_fn_node(fi, fid, FN_W);
-                    gn.x = c * (FN_W + GAP_X) + FN_W * 0.5f;
-                    gn.y = col_y[c] + gn.h * 0.5f;
-                    col_y[c] += gn.h + GAP_Y;
-                    fns.push_back(gn);
-                }
-                float fw = fcols * FN_W + (fcols - 1) * GAP_X;
-                float fh = *std::max_element(col_y.begin(), col_y.end()) - GAP_Y;
-                float bw = PAD * 2 + std::max(fw, 380.0f);
-                float bh = PAD * 2 + 34.0f + std::max(fh, 100.0f);
-
-                if (ux + bw > U_MAX_W && ux > 50.0f) {
-                    ux = 50.0f; uy += ushelf + 44.0f; ushelf = 0.0f;
-                }
-                int uloc = 0;
-                for (uint32_t fi : fv) uloc += fn_loc[fi];
-                ContainerBox cbox;
-                cbox.id = fid;
-                cbox.title = (fid < idx.file_count) ? rel_path_of(common_root, idx.files[fid].path) : "Other";
-                cbox.subtitle = "";
-                cbox.func_count = (int)fv.size();
-                cbox.total_loc = uloc;
-                cbox.x0 = ux; cbox.y0 = uy;
-                cbox.x1 = ux + bw; cbox.y1 = uy + bh;
-                st.containers.push_back(cbox);
-
-                for (GraphNode gn : fns) {
-                    gn.x += ux + PAD;
-                    gn.y += uy + PAD + 34.0f;
+            /* Left lane: WRITERS (MUTATE) */
+            if (!b.w_nodes.empty()) {
+                float wx0 = x0 + PAD;
+                float wy0 = y0 + PAD + LANE_HDR + std::max(0.0f, (b.box_h - PAD * 2 - LANE_HDR - b.wh) * 0.5f);
+                for (GraphNode gn : b.w_nodes) {
+                    gn.x += wx0; gn.y += wy0;
                     st.func_to_node[gn.row_idx] = (int)st.nodes.size();
                     st.nodes.push_back(gn);
                 }
-                ux += bw + 44.0f;
-                ushelf = std::max(ushelf, bh);
             }
+            /* Right lane: READERS (READ-only) */
+            if (!b.r_nodes.empty()) {
+                float rx0 = sx0 + b.sw + LANE_GAP;
+                float ry0 = y0 + PAD + LANE_HDR + std::max(0.0f, (b.box_h - PAD * 2 - LANE_HDR - b.rh) * 0.5f);
+                for (GraphNode gn : b.r_nodes) {
+                    gn.x += rx0; gn.y += ry0;
+                    st.func_to_node[gn.row_idx] = (int)st.nodes.size();
+                    st.nodes.push_back(gn);
+                }
+            }
+        };
+
+        for (int l = 0; l < num_sl; l++) {
+            if (scols_v[l].empty()) continue;
+            /* Balance tall columns into 2..3 subcolumns so Fit View stays landscape & legible */
+            float tot_h = 0.0f;
+            for (uint32_t si : scols_v[l]) tot_h += blocks[si].box_h + SROW_GAP_Y;
+            int subc = 1;
+            if (scols_v[l].size() >= 12 && tot_h > 3600.0f) subc = 3;
+            else if (scols_v[l].size() >= 5 && tot_h > 1800.0f) subc = 2;
+            std::vector<float> sub_y(subc, flow_y0), sub_w(subc, 0.0f);
+            std::vector<std::vector<uint32_t>> sub_items(subc);
+            for (uint32_t si : scols_v[l]) {
+                int best = 0;
+                for (int c = 1; c < subc; c++) if (sub_y[c] < sub_y[best]) best = c;
+                sub_items[best].push_back(si);
+                sub_y[best] += blocks[si].box_h + SROW_GAP_Y;
+                sub_w[best] = std::max(sub_w[best], blocks[si].box_w);
+            }
+            float col_start_x = cur_x;
+            float sx = cur_x;
+            for (int c = 0; c < subc; c++) {
+                float cy = flow_y0;
+                for (uint32_t si : sub_items[c]) {
+                    emit_struct_block(si, sx + (sub_w[c] - blocks[si].box_w) * 0.5f, cy, l);
+                    cy += blocks[si].box_h + SROW_GAP_Y;
+                    flow_y1 = std::max(flow_y1, cy - SROW_GAP_Y);
+                }
+                sx += sub_w[c] + (c + 1 < subc ? 48.0f : 0.0f);
+            }
+            /* Enforce minimum column width so column headers never truncate to 2 letters */
+            float min_col_end = col_start_x + 560.0f;
+            if (sx < min_col_end) sx = min_col_end;
+            const char *lbl = (num_sl == 1) ? "DATAFLOW STATE"
+                            : (l == 0) ? sl_labels[0]
+                            : (l == num_sl - 1) ? sl_labels[3]
+                            : (l == 1 ? sl_labels[1] : sl_labels[2]);
+            TierBand tb;
+            tb.tier = l;
+            tb.label = lbl;
+            tb.x0 = col_start_x - 24.0f;
+            tb.x1 = sx + 24.0f;
+            tb.y0 = flow_y0 - 240.0f;
+            tb.y1 = flow_y1 + 24.0f;
+            tb.is_column = true;
+            st.tier_bands.push_back(tb);
+            cur_x = sx + SCOL_GAP_X;
+        }
+        /* Equalize column vertical band bottoms */
+        for (auto &tb : st.tier_bands) if (tb.is_column) tb.y1 = flow_y1 + 24.0f;
+
+        /* 6. Emit Struct -> Struct Dataflow Edges into st.file_agg_edges */
+        for (const auto &kv : sflow_map) {
+            int ca = struct_to_container[kv.first.first];
+            int cb = struct_to_container[kv.first.second];
+            if (ca < 0 || cb < 0 || ca == cb) continue;
+            FileAggEdge fe;
+            fe.from_container = ca;
+            fe.to_container = cb;
+            fe.call_count = kv.second.calls;
+            fe.read_count = kv.second.reads;
+            fe.mutate_count = kv.second.muts;
+            fe.total_weight = kv.second.weight;
+            fe.is_backedge = (st.containers[ca].tier > st.containers[cb].tier);
+            st.file_agg_edges.push_back(fe);
+        }
+
+        /* 7. Auxiliary / Standalone Structs (0 accessing functions) in a compact band below */
+        float shelf_y = (flow_y1 > flow_y0) ? (flow_y1 + 130.0f) : 100.0f;
+        float shelf_max_w = std::max(2600.0f, cur_x - SCOL_GAP_X - 80.0f);
+        if (!aux_structs.empty()) {
+            std::sort(aux_structs.begin(), aux_structs.end(), [&](uint32_t a, uint32_t b) {
+                return idx.structs[a].size_bytes > idx.structs[b].size_bytes;
+            });
+            float ax = 80.0f, ay = shelf_y, row_h = 0.0f, ay1 = shelf_y;
+            for (uint32_t si : aux_structs) {
+                if (ax > 80.0f && ax + blocks[si].box_w > 80.0f + shelf_max_w) {
+                    ax = 80.0f; ay += row_h + 32.0f; row_h = 0.0f;
+                }
+                emit_struct_block(si, ax, ay, num_sl);
+                ax += blocks[si].box_w + 32.0f;
+                row_h = std::max(row_h, blocks[si].box_h);
+                ay1 = std::max(ay1, ay + blocks[si].box_h);
+            }
+            TierBand tb;
+            tb.tier = num_sl;
+            tb.label = "AUXILIARY / DATA-ONLY STRUCTS";
+            tb.x0 = 60.0f; tb.x1 = std::max(80.0f + shelf_max_w, ax);
+            tb.y0 = shelf_y - 44.0f; tb.y1 = ay1 + 20.0f;
+            tb.is_column = false;
+            st.tier_bands.push_back(tb);
+            shelf_y = ay1 + 120.0f;
+        }
+
+        /* 8. Stateless / Utility Functions (no struct access), grouped by file */
+        if (!free_funcs.empty()) {
+            std::map<uint32_t, std::vector<uint32_t>> free_by_file;
+            for (uint32_t fi : free_funcs) free_by_file[idx.funcs[fi].file_idx].push_back(fi);
+            float fx = 80.0f, fy = shelf_y, row_h = 0.0f, fy1 = shelf_y;
+            for (auto &kv : free_by_file) {
+                uint32_t fid = kv.first;
+                std::vector<GraphNode> fns;
+                float fw = 0.0f, fh = 0.0f;
+                int max_c = std::max(1, std::min(5, (int)std::ceil(std::sqrt((double)kv.second.size()))));
+                pack_fn_grid(kv.second, fid, max_c * FN_W + (max_c - 1) * GAP_X, max_c, fns, fw, fh);
+                float bw = PAD * 2 + std::max(fw, 320.0f);
+                float bh = PAD * 2 + 34.0f + std::max(fh, 70.0f);
+                if (fx > 80.0f && fx + bw > 80.0f + shelf_max_w) {
+                    fx = 80.0f; fy += row_h + 32.0f; row_h = 0.0f;
+                }
+                int uloc = 0;
+                for (uint32_t fi : kv.second) uloc += fn_loc[fi];
+                ContainerBox cbox;
+                cbox.id = fid;
+                cbox.title = (fid < idx.file_count) ? rel_path_of(common_root, idx.files[fid].path) : "Other";
+                cbox.func_count = (int)kv.second.size();
+                cbox.total_loc = uloc;
+                cbox.tier = num_sl + 1;
+                cbox.x0 = fx; cbox.y0 = fy; cbox.x1 = fx + bw; cbox.y1 = fy + bh;
+                st.containers.push_back(cbox);
+
+                float ox = fx + (bw - fw) * 0.5f;
+                float oy = fy + PAD + 34.0f;
+                for (GraphNode gn : fns) {
+                    gn.x += ox; gn.y += oy;
+                    st.func_to_node[gn.row_idx] = (int)st.nodes.size();
+                    st.nodes.push_back(gn);
+                }
+                fx += bw + 32.0f;
+                row_h = std::max(row_h, bh);
+                fy1 = std::max(fy1, fy + bh);
+            }
+            TierBand tb;
+            tb.tier = num_sl + 1;
+            tb.label = "STATELESS / UTILITY FUNCTIONS";
+            tb.x0 = 60.0f; tb.x1 = std::max(80.0f + shelf_max_w, fx);
+            tb.y0 = shelf_y - 44.0f; tb.y1 = fy1 + 20.0f;
+            tb.is_column = false;
+            st.tier_bands.push_back(tb);
         }
     }
+
+
 
     /* Deduplicate and aggregate edges per (from_node, to_node) pair */
     std::map<std::pair<int, int>, int> agg_map;
@@ -692,6 +1723,8 @@ void viewer_build_layout(ViewerState &st) {
             ae.first_edge_idx = e;
             ae.count = 1;
             ae.cross_file = (fa != fb);
+            ae.is_backedge = (st.view_mode == ViewMode::Codepath) &&
+                             (st.nodes[a].codepath_depth >= st.nodes[b].codepath_depth);
             st.agg_edges.push_back(ae);
             agg_fields.emplace_back();
             st.node_adj_edges[a].push_back(idx_agg);
@@ -777,6 +1810,7 @@ void viewer_build_layout(ViewerState &st) {
 
     viewer_analyze_boundaries(st);
     viewer_discover_targets(st);
+    viewer_refresh_git_diff(st);
 }
 
 static bool is_io_sink_name(const char *name) {
@@ -802,32 +1836,75 @@ static bool is_thread_spawn_name(const char *name) {
     return false;
 }
 
+static bool is_lock_or_sync_name(const char *name) {
+    if (!name || !name[0]) return false;
+    return strstr(name, "mutex") != nullptr || strstr(name, "lock_guard") != nullptr ||
+           strstr(name, "unique_lock") != nullptr || strstr(name, "scoped_lock") != nullptr ||
+           strstr(name, "rwlock") != nullptr || strstr(name, "spin_lock") != nullptr ||
+           strstr(name, "LockMutex") != nullptr || strstr(name, "atomic_") != nullptr;
+}
+
 void viewer_analyze_boundaries(ViewerState &st) {
     for (auto &n : st.nodes) {
         n.is_io_gateway = false;
         n.thread_mask = 0;
         n.mt_hazard = false;
+        n.mt_threads.clear();
     }
+    std::vector<std::string> thread_names(32);
+    thread_names[0] = "main";
     uint32_t next_thread_bit = 1u;
+
+    std::vector<bool> fn_has_lock(st.nodes.size(), false);
+    std::vector<std::vector<uint32_t>> spawn_lines(st.nodes.size());
+
     for (size_t i = 0; i < st.nodes.size(); i++) {
         if (st.nodes[i].role == NodeRole::EntryPoint) st.nodes[i].thread_mask |= 1u;
     }
     for (uint32_t e = 0; e < st.idx.edge_count; e++) {
         const EdgeRow &ed = st.idx.edges[e];
-        if (ed.kind != EDGE_CALL || ed.from_fn >= st.func_to_node.size()) continue;
+        if (ed.from_fn >= st.func_to_node.size()) continue;
         int fn_node = st.func_to_node[ed.from_fn];
         if (fn_node < 0) continue;
-        if (is_io_sink_name(ed.target_name)) st.nodes[fn_node].is_io_gateway = true;
-        if (is_thread_spawn_name(ed.target_name) && next_thread_bit < 31u) {
-            st.nodes[fn_node].thread_mask |= (1u << next_thread_bit++);
+        if (ed.kind == EDGE_CALL && is_io_sink_name(ed.target_name))
+            st.nodes[fn_node].is_io_gateway = true;
+        if (is_lock_or_sync_name(ed.target_name))
+            fn_has_lock[fn_node] = true;
+        if (ed.kind == EDGE_CALL && is_thread_spawn_name(ed.target_name))
+            spawn_lines[fn_node].push_back(ed.line);
+    }
+
+    /* Assign distinct thread bits ONLY to actual thread entry callbacks passed
+       at the pthread_create / thread-spawn callsite (within 2 lines of the spawn
+       call), so unrelated callbacks like decl_visitor in main() are never mistaken
+       for threads! */
+    for (uint32_t e = 0; e < st.idx.edge_count; e++) {
+        const EdgeRow &ed = st.idx.edges[e];
+        if (ed.kind != EDGE_CALLBACK && ed.kind != EDGE_INDIRECT) continue;
+        if (ed.from_fn >= st.func_to_node.size() || ed.to_fn >= st.func_to_node.size()) continue;
+        int from_n = st.func_to_node[ed.from_fn];
+        int to_n = st.func_to_node[ed.to_fn];
+        if (from_n < 0 || to_n < 0 || spawn_lines[from_n].empty()) continue;
+        bool near_spawn = false;
+        for (uint32_t sl : spawn_lines[from_n]) {
+            uint32_t diff = (ed.line >= sl) ? (ed.line - sl) : (sl - ed.line);
+            if (diff <= 2u) { near_spawn = true; break; }
+        }
+        if (near_spawn && next_thread_bit < 31u && (st.nodes[to_n].thread_mask & ~1u) == 0) {
+            st.nodes[to_n].thread_mask |= (1u << next_thread_bit);
+            thread_names[next_thread_bit] = viewer_node_name(st, to_n);
+            next_thread_bit++;
         }
     }
+
+    /* Propagate thread bits along call graph (excluding spawner -> thread_entry so main doesn't bleed into worker) */
     bool changed = true;
     for (int iter = 0; iter < 16 && changed; iter++) {
         changed = false;
         for (const auto &ae : st.agg_edges) {
             if (ae.kind != EDGE_CALL && ae.kind != EDGE_CALLBACK && ae.kind != EDGE_INDIRECT) continue;
             if (st.nodes[ae.from_node].is_sync_channel || st.nodes[ae.to_node].is_sync_channel) continue;
+            if (!spawn_lines[ae.from_node].empty() && (st.nodes[ae.to_node].thread_mask & ~1u) != 0) continue;
             uint32_t src_mask = st.nodes[ae.from_node].thread_mask;
             if ((st.nodes[ae.to_node].thread_mask | src_mask) != st.nodes[ae.to_node].thread_mask) {
                 st.nodes[ae.to_node].thread_mask |= src_mask;
@@ -835,17 +1912,34 @@ void viewer_analyze_boundaries(ViewerState &st) {
             }
         }
     }
-    std::vector<bool> struct_mutated(st.nodes.size(), false);
+
+    /* Flag a struct ONLY if it has unlocked mutation from a worker thread (bit >= 1)
+       OR unlocked concurrent mutation across >= 2 distinct active threads (where at least
+       one worker thread touches it without lock protection). */
+    std::vector<uint32_t> unlocked_worker_mut(st.nodes.size(), 0);
+    std::vector<uint32_t> unlocked_access_mask(st.nodes.size(), 0);
     for (const auto &ae : st.agg_edges) {
         if (!st.nodes[ae.to_node].is_struct || st.nodes[ae.to_node].is_sync_channel) continue;
-        st.nodes[ae.to_node].thread_mask |= st.nodes[ae.from_node].thread_mask;
-        if (ae.kind == EDGE_MUTATE || ae.kind == EDGE_INIT || ae.kind == EDGE_DESTROY)
-            struct_mutated[ae.to_node] = true;
+        uint32_t fm = st.nodes[ae.from_node].thread_mask;
+        if (fm == 0) continue;
+        if (!fn_has_lock[ae.from_node]) {
+            unlocked_access_mask[ae.to_node] |= fm;
+            if (ae.kind == EDGE_MUTATE && (fm & ~1u) != 0) {
+                unlocked_worker_mut[ae.to_node] |= fm;
+            }
+        }
     }
     for (size_t i = 0; i < st.nodes.size(); i++) {
-        if (!st.nodes[i].is_struct || !struct_mutated[i]) continue;
-        uint32_t m = st.nodes[i].thread_mask;
-        if (m && (m & (m - 1u)) != 0) st.nodes[i].mt_hazard = true;
+        if (!st.nodes[i].is_struct || unlocked_worker_mut[i] == 0) continue;
+        uint32_t m = unlocked_access_mask[i];
+        if (m && (m & (m - 1u)) != 0) {
+            st.nodes[i].mt_hazard = true;
+            for (uint32_t b = 0; b < 32; b++) {
+                if ((m & (1u << b)) && !thread_names[b].empty()) {
+                    st.nodes[i].mt_threads.push_back(thread_names[b]);
+                }
+            }
+        }
     }
 }
 
@@ -887,7 +1981,7 @@ void viewer_fit_view(ViewerState &st, float canvas_w, float canvas_h) {
     float gh = std::max(1.0f, max_y - min_y);
     float pad = 48.0f;
     float z = std::min((canvas_w - pad * 2) / gw, (canvas_h - pad * 2) / gh);
-    z = std::max(0.12f, std::min(1.4f, z));
+    z = std::max(0.015f, std::min(1.4f, z));
     st.cam.zoom = st.cam.target_zoom = z;
     st.cam.easing = false;
     st.cam.pan_x = canvas_w * 0.5f - (min_x + max_x) * 0.5f * z;

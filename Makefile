@@ -12,7 +12,7 @@
 
 CC      ?= clang
 CXX     ?= clang++
-CFLAGS  ?= -O0 -g -Wall -Wextra -Wno-unused-parameter
+CFLAGS  ?= -O2 -g -Wall -Wextra -Wno-unused-parameter
 CXXFLAGS ?= -O2 -g -std=c++17 -Wall -Wextra -Wno-unused-parameter
 INC     := -Iinclude -Ithird_party/marshal -Ithird_party -Ithird_party/stb
 IMGUI_INC := -Ithird_party/imgui -Ithird_party/imgui/backends
@@ -53,7 +53,7 @@ IMGUI_SRCS := third_party/imgui/imgui.cpp \
               third_party/imgui/backends/imgui_impl_sdl2.cpp \
               third_party/imgui/backends/imgui_impl_opengl3.cpp
 IMGUI_OBJ  := $(patsubst third_party/imgui/%.cpp,$(BUILD)/imgui/%.o,$(IMGUI_SRCS))
-VIEWER_SRCS := src/viewer/main.cpp src/viewer/graph_layout.cpp src/viewer/canvas.cpp src/viewer/panels.cpp src/viewer/pins.cpp src/viewer/targets.cpp src/viewer/file_dialog.cpp
+VIEWER_SRCS := src/viewer/main.cpp src/viewer/graph_layout.cpp src/viewer/canvas.cpp src/viewer/panels.cpp src/viewer/pins.cpp src/viewer/targets.cpp src/viewer/file_dialog.cpp src/viewer/command_palette.cpp src/viewer/git_diff.cpp
 VIEWER_OBJ  := $(patsubst src/viewer/%.cpp,$(BUILD)/viewer/%.o,$(VIEWER_SRCS))
 
 .PHONY: all clean test distclean
@@ -71,9 +71,16 @@ $(CORE_OBJ): src/core.c include/core.h include/schema.h third_party/marshal/mars
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(INC) -c $< -o $@
 
-$(BIN)/introspect: src/introspect.c $(CORE_OBJ) $(LIBMARS)
+FRONTEND_SRCS := src/frontends/fe_asm.c src/frontends/fe_python.c
+FRONTEND_OBJ  := $(patsubst src/frontends/%.c,$(BUILD)/frontends/%.o,$(FRONTEND_SRCS))
+
+$(BUILD)/frontends/%.o: src/frontends/%.c include/frontend.h include/schema.h
+	@mkdir -p $(BUILD)/frontends
+	$(CC) $(CFLAGS) $(INC) -c $< -o $@
+
+$(BIN)/introspect: src/introspect.c $(FRONTEND_OBJ) $(CORE_OBJ) $(LIBMARS)
 	@mkdir -p $(BIN)
-	$(CC) $(CFLAGS) $(INC) $(LIBCLANG_INC) -o $@ src/introspect.c $(CORE_OBJ) $(LIBMARS) $(LIBCLANG) -lm -lpthread -ldl
+	$(CC) $(CFLAGS) $(INC) $(LIBCLANG_INC) -o $@ src/introspect.c $(FRONTEND_OBJ) $(CORE_OBJ) $(LIBMARS) $(LIBCLANG) -lm -lpthread -ldl
 
 $(BUILD)/imgui/%.o: third_party/imgui/%.cpp
 	@mkdir -p $(dir $@)

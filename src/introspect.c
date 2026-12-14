@@ -21,6 +21,7 @@
  *   asserts) grouped by target with ?/↻ context flags.
  * Thread/process boundary colouring and clustering are Phase 2.
  */
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,11 +29,13 @@
 #include <stdint.h>
 #include <time.h>
 #include <unistd.h>
+#include <pthread.h>
 #include <limits.h>
 #include <libgen.h>
 #include <sys/stat.h>
 #include <clang-c/Index.h>
 #include "core.h"
+#include "frontend.h"
 
 /* ------------------------------------------------------------------ */
 /* Small utilities                                                     */
@@ -316,7 +319,13 @@ static void loc_of(CXCursor cur, LocInfo *li) {
 static void loc_of_loc(CXSourceLocation loc, LocInfo *li) {
     CXFile f; unsigned line, col;
     clang_getSpellingLocation(loc, &f, &line, &col, NULL);
-    li->file = xstrdup(f ? clang_getCString(clang_getFileName(f)) : "");
+    if (f) {
+        CXString fn = clang_getFileName(f);
+        li->file = xstrdup(clang_getCString(fn) ? clang_getCString(fn) : "");
+        clang_disposeString(fn);
+    } else {
+        li->file = xstrdup("");
+    }
     li->line = line; li->col = col;
 }
 
@@ -463,18 +472,31 @@ static void resolve_member(Builder *b, CXCursor member, uint32_t *struct_idx, ui
     /* Semantic parent of a FieldDecl is the record decl. */
     if (clang_getCursorKind(parent) == CXCursor_StructDecl ||
         clang_getCursorKind(parent) == CXCursor_UnionDecl) {
+        uint32_t si = INDEX_INVALID_IDX;
         CXString pname = clang_getCursorSpelling(parent);
         const char *pname_s = clang_getCString(pname);
+        CXString tname = {0};
+        if (!pname_s || !pname_s[0]) {
+            /* Anonymous `typedef struct { ... } Name;` — use type spelling! */
+            tname = clang_getTypeSpelling(clang_getCursorType(parent));
+            pname_s = clang_getCString(tname);
+            if (pname_s) {
+                if (strncmp(pname_s, "struct ", 7) == 0) pname_s += 7;
+                else if (strncmp(pname_s, "union ", 6) == 0) pname_s += 6;
+            }
+        }
         /* Find struct row with this name (prefer same file). */
         LocInfo pli; loc_of(parent, &pli);
         uint32_t pfile = file_idx_for(b, pli.file);
-        uint32_t si = (pname_s && pname_s[0]) ? find_struct(b, pname_s, pfile) : INDEX_INVALID_IDX;
-        if (si == INDEX_INVALID_IDX && pname_s && pname_s[0]) {
-            /* Any struct with this name. */
-            for (uint32_t i = 0; i < b->nstructs; i++)
-                if (!strcmp(b->structs[i].name, pname_s)) { si = i; break; }
+        if (pname_s && pname_s[0]) {
+            si = find_struct(b, pname_s, pfile);
+            if (si == INDEX_INVALID_IDX) {
+                for (uint32_t i = 0; i < b->nstructs; i++)
+                    if (!strcmp(b->structs[i].name, pname_s)) { si = i; break; }
+            }
         }
         free(pli.file);
+        if (tname.data) clang_disposeString(tname);
         clang_disposeString(pname);
         if (si != INDEX_INVALID_IDX) {
             *struct_idx = si;
@@ -501,15 +523,6 @@ static void resolve_member(Builder *b, CXCursor member, uint32_t *struct_idx, ui
     }
     clang_disposeString(mname);
 }
-
-/* Is `cur` (a MemberRefExpr's referenced cursor) written through?
-   We detect this structurally at the parent: a BinaryOperator with
-   assignment op whose LHS subtree contains this member expr, or a
-   UnaryOperator ++/-- on it. Detection happens in the walk where we
-   have the parent chain; here we just classify by context flags set
-   by the walker via FnCtx mutation marks (see body_visitor). */
-
-typedef struct { CXCursor cur; int is_write; } WriteMark;
 
 static int cmp_source_line(const void *a, const void *b) {
     const SourceRow *x = a, *y = b;
@@ -559,11 +572,21 @@ static void emit_member_edge(WalkState *ws, CXCursor member, int is_write, int i
     clang_disposeString(mname);
 }
 
+static void register_local_struct(Builder *b, CXCursor cur);
+
 static enum CXChildVisitResult body_visitor(CXCursor cur, CXCursor parent, void *client_data) {
     WalkState *ws = (WalkState *)client_data;
     FnCtx *ctx = ws->ctx;
     Builder *b = ctx->b;
     enum CXCursorKind k = clang_getCursorKind(cur);
+
+    /* Register function-local structs/unions BEFORE later statements in the
+       same function access their fields (fixes false-unused on local C++ structs
+       like Rule, Hunk, FEdgeAcc). */
+    if (k == CXCursor_StructDecl || k == CXCursor_UnionDecl) {
+        register_local_struct(b, cur);
+        return CXChildVisit_Continue;
+    }
 
     /* Loop/branch context from THIS node's kind (not the parent's):
        entering a loop/branch node increments, leaving decrements —
@@ -887,10 +910,19 @@ static int is_system_path(const char *path) {
     return 0;
 }
 
-/* Vendored third-party code is not the codebase being indexed. */
+/* Vendored third-party code is not the codebase being indexed — unless
+   the user explicitly targeted a directory inside third_party/ as src_root. */
+static char g_src_root[PATH_MAX] = {0};
 static int is_vendored_path(const char *path) {
-    if (!path) return 0;
-    return strstr(path, "/third_party/") != NULL || strstr(path, "third_party/") == path;
+    if (!path || !path[0]) return 0;
+    const char *check = path;
+    if (g_src_root[0]) {
+        size_t rl = strlen(g_src_root);
+        if (!strncmp(path, g_src_root, rl) && (path[rl] == '/' || path[rl] == '\0')) {
+            check = (path[rl] == '/') ? (path + rl + 1) : "";
+        }
+    }
+    return strstr(check, "/third_party/") != NULL || strncmp(check, "third_party/", 12) == 0;
 }
 
 /* Find `typedef struct {...} Name` spelling for an anonymous record. */
@@ -1089,12 +1121,10 @@ static enum CXChildVisitResult decl_visitor(CXCursor cur, CXCursor parent, void 
 
 
 /* ParamDecl visitor: appends SRC_PARAM rows for function params. */
-typedef struct { FnCtx *ctx; } ParamCtx;
 static enum CXChildVisitResult param_visitor(CXCursor cur, CXCursor parent, void *data) {
     (void)parent;
     if (clang_getCursorKind(cur) != CXCursor_ParmDecl) return CXChildVisit_Recurse;
-    ParamCtx *pc = (ParamCtx *)data;
-    FnCtx *ctx = pc->ctx;
+    FnCtx *ctx = (FnCtx *)data;
     LocInfo li; loc_of(cur, &li);
     CXString nm = clang_getCursorSpelling(cur);
     const char *nms = clang_getCString(nm);
@@ -1217,10 +1247,7 @@ static void register_function(AstCtx *ac, CXCursor cur, int in_main_file) {
         FnCtx ctx; memset(&ctx, 0, sizeof(ctx));
         ctx.b = b; ctx.fn_idx = existing;
         /* Param port rows first (sorting by line later orders them). */
-        {
-            ParamCtx pc = { &ctx };
-            clang_visitChildren(cur, param_visitor, &pc);
-        }
+        clang_visitChildren(cur, param_visitor, &ctx);
         WalkState ws; memset(&ws, 0, sizeof(ws));
         ws.ctx = &ctx;
         clang_visitChildren(cur, body_visitor, &ws);
@@ -1261,23 +1288,44 @@ static void register_function(AstCtx *ac, CXCursor cur, int in_main_file) {
     free(li.file);
 }
 
+static void register_local_struct(Builder *b, CXCursor cur) {
+    LocInfo sli; loc_of(cur, &sli);
+    int sys = is_system_path(sli.file) || is_vendored_path(sli.file);
+    free(sli.file);
+    if (sys) return;
+    AstCtx lac;
+    memset(&lac, 0, sizeof(lac));
+    lac.b = b;
+    lac.src_root = g_src_root;
+    uint32_t si = register_struct(&lac, cur);
+    if (si != INDEX_INVALID_IDX && b->structs[si].field_count == 0) {
+        b->structs[si].field_start = b->nfields;
+        FieldCtx fc = { &lac, si, clang_getCursorType(cur) };
+        clang_visitChildren(cur, field_visitor, &fc);
+    }
+}
+
 static enum CXChildVisitResult decl_visitor(CXCursor cur, CXCursor parent, void *data) {
     (void)parent;
     AstCtx *ac = (AstCtx *)data;
     Builder *b = ac->b;
     enum CXCursorKind k = clang_getCursorKind(cur);
 
+    /* Fast O(1) skip for system/vendored headers (prevents walking STL / ImGui / SDL ASTs!) */
+    {
+        LocInfo dli; loc_of(cur, &dli);
+        int sys = is_system_path(dli.file) || is_vendored_path(dli.file);
+        free(dli.file);
+        if (sys) return CXChildVisit_Continue;
+    }
+
     /* Only descend into the TU and namespace-ish containers; struct and
        function bodies are handled by dedicated passes. */
     switch (k) {
     case CXCursor_StructDecl:
     case CXCursor_UnionDecl: {
-        LocInfo sli; loc_of(cur, &sli);
-        int sys = is_system_path(sli.file) || is_vendored_path(sli.file);
-        free(sli.file);
-        if (sys) return CXChildVisit_Recurse;
         uint32_t si = register_struct(ac, cur);
-        if (si == INDEX_INVALID_IDX) return CXChildVisit_Recurse;
+        if (si == INDEX_INVALID_IDX) return CXChildVisit_Continue;
         /* Register fields once (prevents exponential duplication across TUs). */
         if (b->structs[si].field_count == 0) {
             b->structs[si].field_start = b->nfields;
@@ -1306,31 +1354,23 @@ static enum CXChildVisitResult decl_visitor(CXCursor cur, CXCursor parent, void 
                 }
             }
         }
-        return CXChildVisit_Recurse;
+        return CXChildVisit_Continue;
     }
     case CXCursor_FunctionDecl: {
-        /* Only register funcs whose spelling location is in the main
-           file or a header we care about (skip system headers: their
-           file_idx rows would pollute the index; heuristic: skip files
-           under /usr/include). */
-        LocInfo li; loc_of(cur, &li);
-        int sys = is_system_path(li.file) || is_vendored_path(li.file);
         int mainf = 0;
         {
             CXFile mf; unsigned l, c;
             clang_getSpellingLocation(clang_getCursorLocation(cur), &mf, &l, &c, NULL);
             mainf = (mf && mf == ac->main_file);
         }
-        free(li.file);
-        if (sys) return CXChildVisit_Recurse;
         register_function(ac, cur, mainf);
-        return CXChildVisit_Recurse; /* body handled inside */
+        return CXChildVisit_Continue; /* body & local structs handled inside */
     }
     case CXCursor_CXXMethod:
     case CXCursor_Constructor:
     case CXCursor_Destructor:
     case CXCursor_FunctionTemplate:
-        return CXChildVisit_Recurse;
+        return CXChildVisit_Continue;
     default:
         return CXChildVisit_Recurse;
     }
@@ -1825,6 +1865,169 @@ static void run_louvain(Builder *b, double gamma) {
     free(orig_edges); free(deg);
 }
 
+typedef struct {
+    char *canon;
+    char **fargs;
+    const char **clang_argv;
+    uint32_t nf_args;
+    CXIndex cx_index;
+    CXTranslationUnit tu;
+} ParseJob;
+
+typedef struct {
+    ParseJob *jobs;
+    uint32_t njobs;
+    uint32_t next_job;
+    uint32_t done_jobs;
+    pthread_mutex_t mu;
+} ParsePool;
+
+static void *parse_worker(void *arg) {
+    ParsePool *pool = (ParsePool *)arg;
+    for (;;) {
+        pthread_mutex_lock(&pool->mu);
+        uint32_t ji = pool->next_job;
+        if (ji >= pool->njobs) {
+            pthread_mutex_unlock(&pool->mu);
+            break;
+        }
+        pool->next_job++;
+        pthread_mutex_unlock(&pool->mu);
+
+        ParseJob *job = &pool->jobs[ji];
+        job->cx_index = clang_createIndex(0, 0);
+        enum CXErrorCode pec = clang_parseTranslationUnit2(
+            job->cx_index, job->canon, job->clang_argv, (int)job->nf_args, NULL, 0,
+            CXTranslationUnit_None, &job->tu);
+        (void)pec;
+
+        pthread_mutex_lock(&pool->mu);
+        pool->done_jobs++;
+        printf("introspect: progress %u/%u\n", pool->done_jobs, pool->njobs);
+        fflush(stdout);
+        pthread_mutex_unlock(&pool->mu);
+    }
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* Pluggable multi-language IRBuilder adapter                          */
+/* ------------------------------------------------------------------ */
+
+static uint32_t ir_add_file_cb(void *ctx, const char *abs_path, const char *rel_sid, int is_header) {
+    Builder *b = (Builder *)ctx;
+    uint32_t fi = b_add_file(b, rel_sid, abs_path);
+    if (is_header) b->files[fi].is_header = 1;
+    return fi;
+}
+
+static uint32_t ir_add_struct_cb(void *ctx, const char *name, uint32_t file_idx,
+                                 const char *file_sid, uint32_t line,
+                                 uint32_t size_bytes, uint32_t align_bytes, int is_public) {
+    Builder *b = (Builder *)ctx;
+    uint32_t existing = find_struct(b, name, file_idx);
+    if (existing != INDEX_INVALID_IDX) return existing;
+    uint32_t si = b_add_struct(b);
+    StructRow *sr = &b->structs[si];
+    snprintf(sr->sid, sizeof(sr->sid), "struct:%s", name);
+    copy_trunc(sr->name, sizeof(sr->name), name);
+    copy_trunc(sr->file_sid, sizeof(sr->file_sid), file_sid ? file_sid : "");
+    sr->file_idx = file_idx;
+    sr->line = line;
+    sr->is_public = is_public ? 1u : 0u;
+    sr->size_bytes = size_bytes;
+    sr->align_bytes = align_bytes ? align_bytes : 8u;
+    return si;
+}
+
+static uint32_t ir_add_field_cb(void *ctx, uint32_t struct_idx, const char *name,
+                                const char *type_spelling, uint32_t offset, uint32_t size_bytes) {
+    Builder *b = (Builder *)ctx;
+    if (struct_idx >= b->nstructs) return INDEX_INVALID_IDX;
+    StructRow *sr = &b->structs[struct_idx];
+    for (uint32_t k = 0; k < sr->field_count; k++) {
+        uint32_t fi = sr->field_start + k;
+        if (fi < b->nfields && !strcmp(b->fields[fi].name, name)) return fi;
+    }
+    if (sr->field_count == 0) sr->field_start = b->nfields;
+    if (sr->field_start + sr->field_count != b->nfields) return INDEX_INVALID_IDX;
+    uint32_t fi = b_add_field(b);
+    sr = &b->structs[struct_idx];
+    FieldRow *fr = &b->fields[fi];
+    snprintf(fr->sid, sizeof(fr->sid), "field:%s.%s", sr->name, name);
+    copy_trunc(fr->name, sizeof(fr->name), name);
+    copy_trunc(fr->type_spelling, sizeof(fr->type_spelling), type_spelling ? type_spelling : "");
+    fr->offset = offset;
+    fr->size_bytes = size_bytes;
+    sr->field_count++;
+    if (offset + size_bytes > sr->size_bytes) sr->size_bytes = offset + size_bytes;
+    return fi;
+}
+
+static uint32_t ir_add_func_cb(void *ctx, const char *name, uint32_t file_idx,
+                               const char *file_sid, uint32_t line, uint32_t end_line,
+                               const char *signature, int is_public, int is_static) {
+    Builder *b = (Builder *)ctx;
+    for (uint32_t i = 0; i < b->nfuncs; i++) {
+        if (b->funcs[i].file_idx == file_idx && b->funcs[i].line == line && !strcmp(b->funcs[i].name, name)) {
+            if (end_line >= b->funcs[i].line) b->funcs[i].end_line = end_line;
+            if (signature && signature[0]) copy_trunc(b->funcs[i].signature, sizeof(b->funcs[i].signature), signature);
+            return i;
+        }
+    }
+    uint32_t fi = b_add_func(b);
+    FuncRow *fr = &b->funcs[fi];
+    snprintf(fr->sid, sizeof(fr->sid), "fn:%s", name);
+    copy_trunc(fr->name, sizeof(fr->name), name);
+    copy_trunc(fr->file_sid, sizeof(fr->file_sid), file_sid ? file_sid : "");
+    fr->file_idx = file_idx;
+    fr->line = line;
+    fr->end_line = (end_line >= line) ? end_line : line;
+    fr->is_public = is_public ? 1u : 0u;
+    fr->is_static = is_static ? 1u : 0u;
+    fr->is_definition = 1u;
+    if (signature && signature[0]) copy_trunc(fr->signature, sizeof(fr->signature), signature);
+    return fi;
+}
+
+static void ir_add_edge_cb(void *ctx, uint32_t kind, uint32_t from_fn, uint32_t to_fn,
+                           uint32_t struct_idx, uint32_t field_idx,
+                           uint32_t line, const char *target_name) {
+    Builder *b = (Builder *)ctx;
+    if (from_fn >= b->nfuncs) return;
+    EdgeRow e;
+    memset(&e, 0, sizeof(e));
+    snprintf(e.sid, sizeof(e.sid), "edge:%u:%u:%u:%s", from_fn, kind, line, target_name ? target_name : "");
+    e.kind = kind;
+    e.from_fn = from_fn;
+    e.to_fn = to_fn;
+    e.struct_idx = struct_idx;
+    e.field_idx = field_idx;
+    e.line = line;
+    if (target_name) copy_trunc(e.target_name, sizeof(e.target_name), target_name);
+    b_add_edge_row(b, &e);
+}
+
+static uint32_t ir_find_func_cb(void *ctx, const char *name) {
+    return find_func_by_name((Builder *)ctx, name);
+}
+
+static int ir_find_field_cb(void *ctx, const char *field_name, uint32_t *out_struct_idx, uint32_t *out_field_idx) {
+    Builder *b = (Builder *)ctx;
+    for (uint32_t s = 0; s < b->nstructs; s++) {
+        const StructRow *sr = &b->structs[s];
+        for (uint32_t k = 0; k < sr->field_count; k++) {
+            uint32_t fi = sr->field_start + k;
+            if (fi < b->nfields && !strcmp(b->fields[fi].name, field_name)) {
+                *out_struct_idx = s;
+                *out_field_idx = fi;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *cc_path = NULL;
     const char *out_path = NULL;
@@ -1871,6 +2074,14 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    if (src_root && src_root[0]) {
+        char *cr = canon_path(src_root, NULL);
+        copy_trunc(g_src_root, sizeof(g_src_root), cr);
+        free(cr);
+        size_t rl = strlen(g_src_root);
+        while (rl > 1 && g_src_root[rl - 1] == '/') g_src_root[--rl] = '\0';
+    }
+
     TUEntry *entries = NULL; uint32_t nentries = 0;
     TUEntry *list_entries = NULL;
     if (file_list) {
@@ -1896,13 +2107,43 @@ int main(int argc, char **argv) {
         list_entries = xmalloc(nfiles_list * sizeof(TUEntry));
         memset(list_entries, 0, nfiles_list * sizeof(TUEntry));
         for (uint32_t i = 0; i < nfiles_list; i++) {
-            int is_cpp = has_suffix(file_list[i], ".cpp") || has_suffix(file_list[i], ".cc") || has_suffix(file_list[i], ".cxx");
+            int is_cpp = has_suffix(file_list[i], ".cpp") || has_suffix(file_list[i], ".cc") ||
+                         has_suffix(file_list[i], ".cxx") || has_suffix(file_list[i], ".hpp");
+            int is_hdr = has_suffix(file_list[i], ".h") || has_suffix(file_list[i], ".hpp");
+            /* For header-only libraries (e.g. stb), detect #ifdef *_IMPLEMENTATION macro */
+            char impl_def[128] = {0};
+            if (is_hdr) {
+                FILE *hf = fopen(file_list[i], "r");
+                if (hf) {
+                    char lbuf[512];
+                    int lines_read = 0;
+                    while (fgets(lbuf, sizeof(lbuf), hf) && lines_read++ < 4000) {
+                        char *p = strstr(lbuf, "_IMPLEMENTATION");
+                        if (!p) continue;
+                        if (!strstr(lbuf, "#ifdef") && !strstr(lbuf, "defined(")) continue;
+                        char *s = p;
+                        while (s > lbuf && (isalnum((unsigned char)s[-1]) || s[-1] == '_')) s--;
+                        size_t mlen = (size_t)((p + 15) - s);
+                        if (mlen > 15 && mlen + 3 < sizeof(impl_def)) {
+                            snprintf(impl_def, sizeof(impl_def), "-D%.*s", (int)mlen, s);
+                            break;
+                        }
+                    }
+                    fclose(hf);
+                }
+            }
+            uint32_t extra_hdr = (is_hdr ? 2u : 0u) + (impl_def[0] ? 1u : 0u);
             uint32_t extra_cpp = is_cpp ? (1u + (cpp_inc1[0] ? 2u : 0u) + (cpp_inc2[0] ? 2u : 0u)) : 0u;
             list_entries[i].file = xstrdup(file_list[i]);
             list_entries[i].directory = xstrdup(".");
-            list_entries[i].args = xmalloc((2 + nextra_inc + extra_cpp) * sizeof(char *));
+            list_entries[i].args = xmalloc((2 + nextra_inc + extra_cpp + extra_hdr) * sizeof(char *));
             uint32_t a = 0;
             list_entries[i].args[a++] = xstrdup(is_cpp ? "c++" : "cc");
+            if (is_hdr) {
+                list_entries[i].args[a++] = xstrdup("-x");
+                list_entries[i].args[a++] = xstrdup(is_cpp ? "c++" : "c");
+            }
+            if (impl_def[0]) list_entries[i].args[a++] = xstrdup(impl_def);
             if (is_cpp) {
                 list_entries[i].args[a++] = xstrdup("-std=c++17");
                 if (cpp_inc1[0]) {
@@ -1930,40 +2171,53 @@ int main(int argc, char **argv) {
     }
 
     Builder b; memset(&b, 0, sizeof(b));
-    CXIndex index = clang_createIndex(0, 1);
 
-    /* Deduplicate TUs by canonical file path (first entry wins its args). */
-    char **seen = xmalloc(nentries * sizeof(char *));
-    uint32_t nseen = 0;
-    int parsed = 0;
+    /* Partition files across pluggable language frontends (ASM, Python, ...) vs libclang C/C++. */
+    static const LangFrontend *const k_frontends[] = { &g_fe_asm, &g_fe_python };
+    const size_t k_nfrontends = sizeof(k_frontends) / sizeof(k_frontends[0]);
+    const char **fe_files[2] = { NULL, NULL };
+    uint32_t fe_counts[2] = { 0, 0 };
+    for (size_t fi = 0; fi < k_nfrontends; fi++)
+        fe_files[fi] = xmalloc((nentries + 1) * sizeof(char *));
+
+    /* Deduplicate TUs by canonical file path and build C/C++ parse jobs up front. */
+    ParseJob *jobs = xmalloc(nentries * sizeof(ParseJob));
+    memset(jobs, 0, nentries * sizeof(ParseJob));
+    uint32_t njobs = 0;
     for (uint32_t ei = 0; ei < nentries; ei++) {
         TUEntry *e = &entries[ei];
         const char *dir = e->directory && e->directory[0] ? e->directory : ".";
         char *canon = canon_path(e->file, dir);
+
+        /* Route non-C/C++ files to their registered language frontend */
+        int handled_by_fe = 0;
+        for (size_t fi = 0; fi < k_nfrontends; fi++) {
+            if (k_frontends[fi]->matches_path(canon)) {
+                int fdup = 0;
+                for (uint32_t k = 0; k < fe_counts[fi]; k++)
+                    if (!strcmp(fe_files[fi][k], canon)) { fdup = 1; break; }
+                if (!fdup) fe_files[fi][fe_counts[fi]++] = canon;
+                else free(canon);
+                handled_by_fe = 1;
+                break;
+            }
+        }
+        if (handled_by_fe) continue;
         int dup = 0;
-        for (uint32_t s = 0; s < nseen; s++)
-            if (!strcmp(seen[s], canon)) { dup = 1; break; }
+        for (uint32_t s = 0; s < njobs; s++)
+            if (!strcmp(jobs[s].canon, canon)) { dup = 1; break; }
         if (dup) {
-            /* Still count the TU reference. */
-            int32_t ex = file_index_by_path(&b, canon);
-            if (ex >= 0) b.files[ex].tu_count++;
             free(canon);
             continue;
         }
-        seen[nseen++] = canon;
 
         uint32_t nf_args = 0;
         char **fargs = filter_args(e->args, e->nargs, &nf_args);
-        /* Ensure the source file itself isn't in the args: libclang takes
-           it as the separate filename parameter. filter_args already kept
-           everything except compiler/-o/-c; but the file arg may still be
-           present — remove entries equal to e->file or canon path. */
         {
             uint32_t w = 0;
             for (uint32_t r = 0; r < nf_args; r++) {
                 const char *a = fargs[r];
                 if (!strcmp(a, e->file) || !strcmp(a, canon)) continue;
-                /* Also skip relative spellings of the same file. */
                 char *ac = canon_path(a, dir);
                 int same = !strcmp(ac, canon);
                 free(ac);
@@ -1972,36 +2226,95 @@ int main(int argc, char **argv) {
             }
             nf_args = w;
         }
-        /* libclang needs NUL-terminated argv. */
         const char **clang_argv = xmalloc((nf_args + 1) * sizeof(char *));
         for (uint32_t r = 0; r < nf_args; r++) clang_argv[r] = fargs[r];
         clang_argv[nf_args] = NULL;
 
-        CXTranslationUnit tu = NULL;
-        enum CXErrorCode pec = clang_parseTranslationUnit2(
-            index, canon, clang_argv, (int)nf_args, NULL, 0,
-            CXTranslationUnit_DetailedPreprocessingRecord, &tu);
-        (void)pec;
-        free(fargs); free(clang_argv);
-        if (!tu) {
-            fprintf(stderr, "introspect: warning: failed to parse %s\n", canon);
+        jobs[njobs].canon = canon;
+        jobs[njobs].fargs = fargs;
+        jobs[njobs].clang_argv = clang_argv;
+        jobs[njobs].nf_args = nf_args;
+        njobs++;
+    }
+
+    /* Parse all TUs in parallel across worker threads (one CXIndex per job). */
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    uint32_t nworkers = (ncpu > 1) ? (uint32_t)ncpu : 1u;
+    if (nworkers > 8u) nworkers = 8u;
+    if (nworkers > njobs) nworkers = njobs;
+
+    ParsePool pool;
+    memset(&pool, 0, sizeof(pool));
+    pool.jobs = jobs;
+    pool.njobs = njobs;
+    pthread_mutex_init(&pool.mu, NULL);
+
+    if (njobs > 0) {
+        if (nworkers <= 1u) {
+            parse_worker(&pool);
+        } else {
+            pthread_t threads[8];
+            for (uint32_t t = 0; t < nworkers; t++)
+                pthread_create(&threads[t], NULL, parse_worker, &pool);
+            for (uint32_t t = 0; t < nworkers; t++)
+                pthread_join(threads[t], NULL);
+        }
+    }
+    pthread_mutex_destroy(&pool.mu);
+
+    /* Walk C/C++ ASTs serially in deterministic job order into Builder b. */
+    int parsed = 0;
+    for (uint32_t ji = 0; ji < njobs; ji++) {
+        ParseJob *job = &jobs[ji];
+        free(job->fargs);
+        free(job->clang_argv);
+        if (!job->tu) {
+            fprintf(stderr, "introspect: warning: failed to parse %s\n", job->canon);
+            if (job->cx_index) clang_disposeIndex(job->cx_index);
+            free(job->canon);
             continue;
         }
         AstCtx ac; memset(&ac, 0, sizeof(ac));
         ac.b = &b;
         ac.src_root = src_root ? src_root : "";
-        ac.main_file = clang_getFile(tu, canon);
-        ac.tu_cursor = clang_getTranslationUnitCursor(tu);
+        ac.main_file = clang_getFile(job->tu, job->canon);
+        ac.tu_cursor = clang_getTranslationUnitCursor(job->tu);
         clang_visitChildren(ac.tu_cursor, decl_visitor, &ac);
-        clang_disposeTranslationUnit(tu);
+        clang_disposeTranslationUnit(job->tu);
+        clang_disposeIndex(job->cx_index);
         parsed++;
         if (getenv("MC_DEBUG"))
             fprintf(stderr, "[tu %u %s] files=%u structs=%u fields=%u funcs=%u edges=%u srcs=%u\n",
-                    ei, canon, b.nfiles, b.nstructs, b.nfields, b.nfuncs, b.nedges, b.nsrcs);
+                    ji, job->canon, b.nfiles, b.nstructs, b.nfields, b.nfuncs, b.nedges, b.nsrcs);
+        free(job->canon);
     }
-    for (uint32_t s = 0; s < nseen; s++) free(seen[s]);
-    free(seen);
-    clang_disposeIndex(index);
+    free(jobs);
+
+    /* Run pluggable non-C language frontends (ASM, Python, ...) into the same Builder b */
+    IRBuilder ir = {
+        &b,
+        ir_add_file_cb,
+        ir_add_struct_cb,
+        ir_add_field_cb,
+        ir_add_func_cb,
+        ir_add_edge_cb,
+        ir_find_func_cb,
+        ir_find_field_cb
+    };
+    for (size_t fi = 0; fi < k_nfrontends; fi++) {
+        if (fe_counts[fi] > 0) {
+            parsed += k_frontends[fi]->index_files(&ir, fe_files[fi], fe_counts[fi], g_src_root);
+            for (uint32_t k = 0; k < fe_counts[fi]; k++) free((void *)fe_files[fi][k]);
+        }
+        free(fe_files[fi]);
+    }
+
+    /* Cross-frontend call target resolution (e.g., C <-> ASM or cross-file calls) */
+    for (uint32_t e = 0; e < b.nedges; e++) {
+        if (b.edges[e].kind == EDGE_CALL && b.edges[e].to_fn == INDEX_INVALID_IDX && b.edges[e].target_name[0]) {
+            b.edges[e].to_fn = find_func_by_name(&b, b.edges[e].target_name);
+        }
+    }
 
     for (uint32_t i = 0; i < nentries; i++) tu_free(&entries[i]);
     free(entries);

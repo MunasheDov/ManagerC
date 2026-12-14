@@ -10,7 +10,8 @@ struct ImFont;
 
 enum class ViewMode {
     FileTU = 1,
-    StructPrimacy = 2
+    StructPrimacy = 2,
+    Codepath = 3
 };
 
 enum class NodeRole {
@@ -18,6 +19,14 @@ enum class NodeRole {
     EntryPoint,
     PublicFunc,
     StaticFunc
+};
+
+enum class LangKind {
+    Unknown = 0,
+    C = 1,
+    Cpp = 2,
+    Asm = 3,
+    Python = 4
 };
 
 struct GraphNode {
@@ -41,10 +50,17 @@ struct GraphNode {
     bool is_single_static_struct = false;   /* internal struct used by <=1 static function */
     std::vector<std::string> body_lines;    /* lazily cached real source lines for LOD-2 inline body */
     bool body_loaded = false;
+    std::string doc_comment;                /* lazily cached leading doc comment above decl */
+    bool doc_loaded = false;
 
     /* Struct multi-column field display */
     int struct_field_cols = 1;
     int struct_display_rows = 0;
+
+    /* Codepath view metadata */
+    int codepath_depth = 0;
+    std::vector<std::string> reads_structs;
+    std::vector<std::string> mutates_structs;
 
     /* Boundaries & Pins */
     bool pos_pinned = false;
@@ -52,6 +68,7 @@ struct GraphNode {
     bool is_sync_channel = false;
     uint32_t thread_mask = 0;
     bool mt_hazard = false;
+    std::vector<std::string> mt_threads;
 };
 
 struct AggEdge {
@@ -61,7 +78,45 @@ struct AggEdge {
     uint32_t first_edge_idx = 0;
     int count = 0;
     bool cross_file = false;
+    bool is_backedge = false;
     std::string label;
+};
+
+struct FileAggEdge {
+    int from_container = -1;
+    int to_container = -1;
+    int call_count = 0;
+    int read_count = 0;
+    int mutate_count = 0;
+    int total_weight = 0;
+    bool is_backedge = false;
+};
+
+struct ClusterHull {
+    uint32_t cluster_id = 0;
+    int tier = 0;                           /* flow column (0 = Entry -> N = Leaf/Data) */
+    int file_count = 0;
+    int total_loc = 0;
+    std::string label;
+    float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
+};
+
+struct ClusterAggEdge {
+    int from_hull = -1;
+    int to_hull = -1;
+    int call_count = 0;
+    int read_count = 0;
+    int mutate_count = 0;
+    int total_weight = 0;
+    bool is_backedge = false;
+};
+
+struct TierBand {
+    int tier = 0;
+    std::string label;
+    float x0 = 0.0f, x1 = 0.0f;             /* vertical column span (for L->R flow) */
+    float y0 = 0.0f, y1 = 0.0f;             /* horizontal band span */
+    bool is_column = false;
 };
 
 struct BuildTarget {
@@ -78,8 +133,14 @@ struct ContainerBox {
     std::vector<std::string> includes;      /* #include list for File/TU containers */
     bool is_header = false;
     bool is_struct_container = false;
+    bool solo_struct = false;
+    int tier = 0;
+    uint32_t cluster_id = 0;
     int struct_count = 0;
     int func_count = 0;
+    int writer_count = 0;                   /* StructPrimacy: functions mutating this struct (left lane) */
+    int reader_count = 0;                   /* StructPrimacy: read-only functions (right lane) */
+    float struct_x0 = 0.0f, struct_x1 = 0.0f; /* StructPrimacy: center state column bounds */
     int total_loc = 0;
     float rel_loc = 0.0f;
     float x0 = 0.0f, y0 = 0.0f, x1 = 0.0f, y1 = 0.0f;
@@ -107,8 +168,26 @@ struct ViewerState {
     std::vector<AggEdge> agg_edges;
     std::vector<std::vector<int>> node_adj_edges;
     std::vector<ContainerBox> containers;
+    std::vector<FileAggEdge> file_agg_edges;
+    std::vector<ClusterHull> cluster_hulls;
+    std::vector<ClusterAggEdge> cluster_edges;
+    std::vector<TierBand> tier_bands;
     std::vector<std::vector<std::string>> file_includes; /* indexed by file_idx */
     int max_fn_loc = 1;
+    bool show_file_edges = true;
+
+    /* Codepath view controls */
+    uint32_t codepath_root_fn = INDEX_INVALID_IDX;
+    int codepath_max_depth = 3;
+    bool codepath_show_static = false;
+
+    /* Background non-blocking indexing state */
+    std::string project_dir;
+    bool reindex_requested = false;
+    bool bg_indexing = false;
+    int bg_index_done = 0;
+    int bg_index_total = 0;
+    std::string bg_index_label;
 
     Camera cam;
 
@@ -121,10 +200,12 @@ struct ViewerState {
     bool hide_static = false;
     bool hide_unused = false;
 
-    /* Build Target filtering */
+    /* Build Target & Language filtering */
     std::vector<BuildTarget> targets;
     int active_target = -1;                 /* -1 = All targets */
     bool hide_out_of_target = false;
+    int active_lang = 0;                    /* 0 = All languages, else (int)LangKind */
+    int lang_counts[5] = { 0, 0, 0, 0, 0 }; /* file counts per LangKind */
 
     /* Navigation breadcrumbs & pinned nodes */
     std::vector<int> breadcrumbs;
@@ -142,21 +223,59 @@ struct ViewerState {
     /* Search */
     char search_buf[128] = {};
     bool focus_search = false;
+    bool search_dropdown = false;
+    int  search_sel = 0;
+    std::vector<std::string> recent_sids;   /* recently visited node SIDs for recency-ranked search */
 
     /* Annotations & Prompt */
     std::vector<Annotation> annotations;
     std::string packed_prompt;
     long prompt_tokens = 0;
+    bool auto_copy_prompt = true;
     std::string status_msg;
     double status_time = 0.0;
+
+    /* Inspector source line-range selection */
+    uint32_t sel_src_file = INDEX_INVALID_IDX;
+    uint32_t sel_src_fn   = INDEX_INVALID_IDX;
+    uint32_t sel_line_a   = 0;
+    uint32_t sel_line_b   = 0;
+
+    /* Live Git Diff Change Overlay & Auto-Watch */
+    bool auto_watch = true;
+    bool filter_changed_only = false;
+    int  changed_file_count = 0;
+    int  changed_node_count = 0;
+    std::vector<uint8_t> file_changed;       /* indexed by idx.file_count */
+    std::vector<uint8_t> node_changed;       /* indexed by st.nodes.size() */
+    std::vector<uint8_t> node_blast_radius;  /* 1-hop neighbors of changed nodes */
+    std::string git_diff_summary;
 
     /* Baked multi-size fonts for crisp dynamic zoom (11, 14, 18, 24px) */
     ImFont *fonts[4] = { nullptr, nullptr, nullptr, nullptr };
     ImFont *code_font = nullptr;
 
-    /* Note editor */
+    /* Floating custom-note popup & right-click context menu */
     char note_buf[512] = {};
     uint32_t note_field_idx = INDEX_INVALID_IDX;
+    int ctx_node = -1;
+    int ctx_edge = -1;
+    uint32_t ctx_file = INDEX_INVALID_IDX;
+    int ctx_container = -1;
+    bool note_popup_open_req = false;
+    int note_popup_node = -1;
+    int note_popup_edge = -1;
+    uint32_t note_popup_field = INDEX_INVALID_IDX;
+    uint32_t note_popup_file = INDEX_INVALID_IDX;
+    uint32_t note_popup_line_start = 0;
+    uint32_t note_popup_line_end = 0;
+
+    /* Command Palette (Prospero Ctrl+K / raddbg-inspired verbs + nouns) */
+    bool cmd_palette_req = false;
+    bool cmd_palette_shown = false;
+    char cmd_palette_buf[256] = {};
+    int  cmd_palette_sel = 0;
+    int  cmd_palette_top = 0;
 
     /* Prospero-style Open File / Project modal & persisted recent projects */
     bool open_dialog_req = false;
@@ -188,6 +307,11 @@ void viewer_toggle_pin(ViewerState &st, int node_idx);
 bool viewer_is_pinned(const ViewerState &st, int node_idx);
 const char *viewer_node_name(const ViewerState &st, int node_idx);
 const char *viewer_node_file_base(const ViewerState &st, int node_idx);
+const std::string &viewer_node_doc_comment(ViewerState &st, int node_idx);
+LangKind viewer_file_lang(const char *path);
+const char *viewer_lang_name(LangKind lk);
+LangKind viewer_node_lang(const ViewerState &st, int node_idx);
+LangKind viewer_container_lang(const ViewerState &st, const ContainerBox &c);
 void viewer_format_bytes(uint32_t bytes, char *out, size_t cap);
 void viewer_analyze_boundaries(ViewerState &st);
 void viewer_select_shortest_path(ViewerState &st, int from_node, int to_node);
@@ -211,12 +335,28 @@ void viewer_remove_recent(ViewerState &st, size_t idx);
 void viewer_request_open_dialog(ViewerState &st, const std::string &initial_path = "");
 void viewer_draw_open_dialog(ViewerState &st);
 
+/* command_palette.cpp (Prospero Ctrl+K / raddbg-inspired command & symbol palette) */
+void viewer_request_command_palette(ViewerState &st, const char *initial_query = "");
+void viewer_draw_command_palette(ViewerState &st, float canvas_w, float canvas_h);
+void viewer_apply_prospero_theme();
+
 /* canvas.cpp */
 void viewer_draw_canvas(ViewerState &st);
+
+/* Baked multi-size fonts + git_diff.cpp */
+void viewer_refresh_git_diff(ViewerState &st);
 
 /* panels.cpp */
 void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h);
 void viewer_draw_inspector(ViewerState &st);
 void viewer_draw_prompt_tray(ViewerState &st);
+void viewer_add_note(ViewerState &st, int node_idx, int edge_idx, uint32_t field_idx, const char *note_text,
+                     uint32_t file_idx = INDEX_INVALID_IDX, uint32_t line_start = 0, uint32_t line_end = 0);
+void viewer_clear_node_notes(ViewerState &st, int node_idx);
+void viewer_clear_file_notes(ViewerState &st, uint32_t file_idx);
+void viewer_clear_all_notes(ViewerState &st);
+void viewer_open_note_popup(ViewerState &st, int node_idx, int edge_idx, uint32_t field_idx = INDEX_INVALID_IDX,
+                            uint32_t file_idx = INDEX_INVALID_IDX, uint32_t line_start = 0, uint32_t line_end = 0);
+void viewer_draw_note_popup(ViewerState &st);
 
 #endif /* MANAGERC_VIEWER_STATE_H */

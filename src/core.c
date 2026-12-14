@@ -197,8 +197,8 @@ int core_write_index(const char *path, const CodebaseIndex *idx, char *errmsg, s
            a ~2.4k-edge index). Estimate ~2KB/row + slack, min 64MiB. */
         size_t est = ((size_t)idx->file_count + idx->struct_count + idx->field_count +
                       idx->function_count + idx->edge_count + idx->source_count +
-                      idx->cluster_count) * 2048u + (1u << 20);
-        if (est < (64u << 20)) est = 64u << 20;
+                      idx->cluster_count) * 4096u + (4u << 20);
+        if (est < (128u << 20)) est = 128u << 20;
         h = marshal_handle_create_root(est, "CodebaseIndex", 0, "ManagerC codebase index v2");
     }
     CHK(h != NULL, "marshal create_root failed");
@@ -295,6 +295,18 @@ int core_write_index(const char *path, const CodebaseIndex *idx, char *errmsg, s
     }
     CHK(t_file && t_struct && t_field && t_func && t_edge && t_src && t_cluster, "marshal row type alloc failed");
 
+    /* Add all scalar root members BEFORE allocating large row arrays so Marshall's
+       schema-growth walk runs while section 4 only contains the root struct. */
+    CHKRC(marshal_uint32_root_set_create(h, "version", INDEX_VERSION), "set version");
+    CHKRC(marshal_uint32_root_set_create(h, "file_count", idx->file_count), "set file_count");
+    CHKRC(marshal_uint32_root_set_create(h, "struct_count", idx->struct_count), "set struct_count");
+    CHKRC(marshal_uint32_root_set_create(h, "field_count", idx->field_count), "set field_count");
+    CHKRC(marshal_uint32_root_set_create(h, "function_count", idx->function_count), "set function_count");
+    CHKRC(marshal_uint32_root_set_create(h, "edge_count", idx->edge_count), "set edge_count");
+    CHKRC(marshal_uint32_root_set_create(h, "source_count", idx->source_count), "set source_count");
+    CHKRC(marshal_uint32_root_set_create(h, "cluster_count", idx->cluster_count), "set cluster_count");
+    CHKRC(marshal_uint32_root_set_create(h, "generated_at", idx->generated_at), "set generated_at");
+
     files_id = structs_id = fields_id = funcs_id = edges_id = srcs_id = clusters_id = MARSHAL_ALLOCATION_NULL;
     if (idx->file_count)
         CHK(marshal_allocation_allocate(h, idx->file_count, t_file, &files_id, NULL, 0, TRUE) != NULL, "alloc files failed");
@@ -323,16 +335,6 @@ int core_write_index(const char *path, const CodebaseIndex *idx, char *errmsg, s
             CHKRC(prc, "set row ptr");
         }
     }
-
-    CHKRC(marshal_uint32_root_set_create(h, "version", INDEX_VERSION), "set version");
-    CHKRC(marshal_uint32_root_set_create(h, "file_count", idx->file_count), "set file_count");
-    CHKRC(marshal_uint32_root_set_create(h, "struct_count", idx->struct_count), "set struct_count");
-    CHKRC(marshal_uint32_root_set_create(h, "field_count", idx->field_count), "set field_count");
-    CHKRC(marshal_uint32_root_set_create(h, "function_count", idx->function_count), "set function_count");
-    CHKRC(marshal_uint32_root_set_create(h, "edge_count", idx->edge_count), "set edge_count");
-    CHKRC(marshal_uint32_root_set_create(h, "source_count", idx->source_count), "set source_count");
-    CHKRC(marshal_uint32_root_set_create(h, "cluster_count", idx->cluster_count), "set cluster_count");
-    CHKRC(marshal_uint32_root_set_create(h, "generated_at", idx->generated_at), "set generated_at");
 
     uint32_t i;
     for (i = 0; i < idx->file_count; i++) {
@@ -523,20 +525,28 @@ static const char *short_file_label(const CodebaseIndex *idx, uint32_t file_idx,
     return "?";
 }
 
-static void sb_append_source_slice(StrBuf *sb, const char *path, uint32_t start_ln, uint32_t end_ln) {
-    if (!path || !path[0] || start_ln == 0 || end_ln < start_ln) return;
-    FILE *f = fopen(path, "r");
-    if (!f) return;
-    sb_puts(sb, "```c\n");
-    char line[1024];
-    uint32_t ln = 0;
-    while (fgets(line, sizeof(line), f)) {
-        ln++;
-        if (ln > end_ln) break;
-        if (ln >= start_ln) sb_puts(sb, line);
+static void compute_project_root(const CodebaseIndex *idx, char *out, size_t cap) {
+    out[0] = '\0';
+    if (!idx || idx->file_count == 0 || cap == 0) return;
+    const char *first = idx->files[0].path;
+    size_t plen = strlen(first);
+    if (plen >= cap) plen = cap - 1;
+    memcpy(out, first, plen);
+    out[plen] = '\0';
+    for (uint32_t i = 1; i < idx->file_count; i++) {
+        const char *p = idx->files[i].path;
+        size_t j = 0;
+        while (j < plen && p[j] && out[j] == p[j]) j++;
+        plen = j;
+        out[plen] = '\0';
     }
-    sb_puts(sb, "```\n");
-    fclose(f);
+    char *sl = strrchr(out, '/');
+    if (sl) {
+        if (sl == out) out[1] = '\0';
+        else *sl = '\0';
+    } else {
+        out[0] = '\0';
+    }
 }
 
 long core_pack_prompt(const CodebaseIndex *idx, const Annotation *annots, int n_annots,
@@ -544,167 +554,72 @@ long core_pack_prompt(const CodebaseIndex *idx, const Annotation *annots, int n_
     if (!idx || !annots || n_annots <= 0 || !out_buf || out_cap == 0) return -1;
     StrBuf sb = { out_buf, out_cap, 0 };
     out_buf[0] = '\0';
-    sb_puts(&sb, "# Codebase Context\n\n");
-
-    uint8_t *mentioned_fn = calloc(idx->function_count ? idx->function_count : 1, 1);
+    char proj_root[512];
+    compute_project_root(idx, proj_root, sizeof(proj_root));
+    if (proj_root[0]) sb_printf(&sb, "Project: `%s`\n\n", proj_root);
 
     for (int a = 0; a < n_annots; a++) {
         const Annotation *an = &annots[a];
+        const char *req_txt = an->note[0] ? an->note : "Explain this item in context.";
         if (an->field_idx != INDEX_INVALID_IDX && an->field_idx < idx->field_count) {
             const FieldRow *f = &idx->fields[an->field_idx];
-            sb_printf(&sb, "## Field `%s` (`%s`, +%u, %uB)\n", f->sid, f->type_spelling, f->offset, f->size_bytes);
-            if (an->note[0]) sb_printf(&sb, "> **Note:** %s\n\n", an->note);
-            uint8_t *seen_fn = calloc(idx->function_count ? idx->function_count : 1, 1);
-            int any = 0;
-            for (uint32_t e = 0; e < idx->edge_count; e++) {
-                const EdgeRow *ed = &idx->edges[e];
-                if (ed->field_idx == an->field_idx && ed->from_fn < idx->function_count) {
-                    if (seen_fn && seen_fn[ed->from_fn]) continue;
-                    if (seen_fn) seen_fn[ed->from_fn] = 1;
-                    if (!any) { sb_puts(&sb, "- **Accessed by:** "); any = 1; }
-                    else sb_puts(&sb, ", ");
-                    const FuncRow *ff = &idx->funcs[ed->from_fn];
-                    sb_printf(&sb, "%s `%s` (`%s:%u`)", edge_kind_name(ed->kind), ff->name,
-                              short_file_label(idx, ff->file_idx, ff->file_sid), ed->line);
-                }
+            const char *flbl = "?";
+            uint32_t sln = 0;
+            if (an->struct_idx != INDEX_INVALID_IDX && an->struct_idx < idx->struct_count) {
+                const StructRow *s = &idx->structs[an->struct_idx];
+                flbl = short_file_label(idx, s->file_idx, s->file_sid);
+                sln = s->line;
             }
-            if (any) sb_puts(&sb, "\n");
-            free(seen_fn);
+            sb_printf(&sb, "%d. **Field `%s`** (`%s:%u`, `%s`, +%u, %uB) — %s\n",
+                      a + 1, f->sid, flbl, sln, f->type_spelling, f->offset, f->size_bytes, req_txt);
         } else if (an->struct_idx != INDEX_INVALID_IDX && an->struct_idx < idx->struct_count) {
             const StructRow *s = &idx->structs[an->struct_idx];
-            sb_printf(&sb, "## Struct `%s` — `%s:%u` (%u bytes)\n",
-                      s->name, short_file_label(idx, s->file_idx, s->file_sid), s->line, s->size_bytes);
-            if (an->note[0]) sb_printf(&sb, "> **Note:** %s\n\n", an->note);
-            sb_puts(&sb, "```c\nstruct ");
-            sb_puts(&sb, s->name);
-            sb_puts(&sb, " {\n");
-            for (uint32_t k = 0; k < s->field_count; k++) {
-                uint32_t fi = s->field_start + k;
-                if (fi < idx->field_count)
-                    sb_printf(&sb, "    %s %s; /* +%u, %uB */\n", idx->fields[fi].type_spelling,
-                              idx->fields[fi].name, idx->fields[fi].offset, idx->fields[fi].size_bytes);
-            }
-            sb_puts(&sb, "};\n```\n");
+            sb_printf(&sb, "%d. **Struct `%s`** (`%s:%u`, %uB, %u fields) — %s\n",
+                      a + 1, s->name, short_file_label(idx, s->file_idx, s->file_sid),
+                      s->line, s->size_bytes, s->field_count, req_txt);
         } else if (an->fn_idx != INDEX_INVALID_IDX && an->fn_idx < idx->function_count) {
             const FuncRow *fn = &idx->funcs[an->fn_idx];
-            if (mentioned_fn) mentioned_fn[an->fn_idx] = 1;
-            sb_printf(&sb, "## Function `%s` — `%s:%u-%u`\n",
-                      fn->name, short_file_label(idx, fn->file_idx, fn->file_sid), fn->line, fn->end_line);
-            if (an->note[0]) sb_printf(&sb, "> **Note:** %s\n\n", an->note);
-
-            if (fn->file_idx < idx->file_count && fn->line > 0 && fn->end_line >= fn->line) {
-                sb_append_source_slice(&sb, idx->files[fn->file_idx].path, fn->line, fn->end_line);
+            if (an->line_start > 0 && an->line_end >= an->line_start) {
+                sb_printf(&sb, "%d. **Lines `%s:%u-%u`** (in `%s`) — %s\n",
+                          a + 1, short_file_label(idx, fn->file_idx, fn->file_sid),
+                          an->line_start, an->line_end, fn->name, req_txt);
             } else {
-                sb_printf(&sb, "```c\n%s;\n```\n", fn->signature);
+                uint32_t loc = (fn->end_line >= fn->line && fn->line > 0) ? (fn->end_line - fn->line + 1) : 1;
+                sb_printf(&sb, "%d. **Function `%s`** (`%s:%u-%u`, %uL) — %s\n",
+                          a + 1, fn->name, short_file_label(idx, fn->file_idx, fn->file_sid),
+                          fn->line, fn->end_line, loc, req_txt);
             }
-
-            /* Deduplicated Callers & Callees with file paths */
-            uint8_t *seen_caller = calloc(idx->function_count ? idx->function_count : 1, 1);
-            uint8_t *seen_callee = calloc(idx->function_count ? idx->function_count : 1, 1);
-            int n_callers = 0, n_callees = 0;
-            for (uint32_t e = 0; e < idx->edge_count; e++) {
-                const EdgeRow *ed = &idx->edges[e];
-                if (ed->kind != EDGE_CALL) continue;
-                if (ed->to_fn == an->fn_idx && ed->from_fn < idx->function_count &&
-                    ed->from_fn != an->fn_idx && seen_caller && !seen_caller[ed->from_fn]) {
-                    seen_caller[ed->from_fn] = 1;
-                    if (mentioned_fn) mentioned_fn[ed->from_fn] = 1;
-                    const FuncRow *c = &idx->funcs[ed->from_fn];
-                    sb_puts(&sb, n_callers == 0 ? "- **Called by:** " : ", ");
-                    sb_printf(&sb, "`%s` (`%s`)", c->name, short_file_label(idx, c->file_idx, c->file_sid));
-                    n_callers++;
-                }
-            }
-            if (n_callers > 0) sb_puts(&sb, "\n");
-            for (uint32_t e = 0; e < idx->edge_count; e++) {
-                const EdgeRow *ed = &idx->edges[e];
-                if (ed->kind != EDGE_CALL) continue;
-                if (ed->from_fn == an->fn_idx && ed->to_fn < idx->function_count &&
-                    ed->to_fn != an->fn_idx && seen_callee && !seen_callee[ed->to_fn]) {
-                    seen_callee[ed->to_fn] = 1;
-                    if (mentioned_fn) mentioned_fn[ed->to_fn] = 1;
-                    const FuncRow *c = &idx->funcs[ed->to_fn];
-                    sb_puts(&sb, n_callees == 0 ? "- **Calls:** " : ", ");
-                    sb_printf(&sb, "`%s` (`%s`)", c->name, short_file_label(idx, c->file_idx, c->file_sid));
-                    n_callees++;
-                }
-            }
-            if (n_callees > 0) sb_puts(&sb, "\n");
-            free(seen_caller);
-            free(seen_callee);
         } else if (an->edge_idx >= 0 && (uint32_t)an->edge_idx < idx->edge_count) {
             const EdgeRow *ed = &idx->edges[an->edge_idx];
-            sb_printf(&sb, "## Edge `%s` (%s at line %u)\n", ed->sid, edge_kind_name(ed->kind), ed->line);
-            if (an->note[0]) sb_printf(&sb, "> **Note:** %s\n\n", an->note);
-            if (ed->from_fn < idx->function_count) {
-                const FuncRow *f = &idx->funcs[ed->from_fn];
-                sb_printf(&sb, "- **From:** `%s` (`%s`)\n", f->name, short_file_label(idx, f->file_idx, f->file_sid));
+            const char *from_name = (ed->from_fn < idx->function_count) ? idx->funcs[ed->from_fn].name : "?";
+            const char *from_file = (ed->from_fn < idx->function_count)
+                ? short_file_label(idx, idx->funcs[ed->from_fn].file_idx, idx->funcs[ed->from_fn].file_sid) : "?";
+            char target_desc[256];
+            if (ed->struct_idx < idx->struct_count) {
+                const StructRow *s = &idx->structs[ed->struct_idx];
+                if (ed->field_idx < idx->field_count)
+                    snprintf(target_desc, sizeof(target_desc), "%s.%s", s->name, idx->fields[ed->field_idx].name);
+                else
+                    snprintf(target_desc, sizeof(target_desc), "struct %s", s->name);
+            } else if (ed->to_fn < idx->function_count) {
+                snprintf(target_desc, sizeof(target_desc), "%s", idx->funcs[ed->to_fn].name);
+            } else {
+                snprintf(target_desc, sizeof(target_desc), "%s", ed->target_name);
             }
-            if (ed->to_fn < idx->function_count) {
-                const FuncRow *t = &idx->funcs[ed->to_fn];
-                sb_printf(&sb, "- **To:** `%s` (`%s`)\n", t->name, short_file_label(idx, t->file_idx, t->file_sid));
-            }
+            sb_printf(&sb, "%d. **Edge `%s`** `%s` -> `%s` (`%s:%u`) — %s\n",
+                      a + 1, edge_kind_name(ed->kind), from_name, target_desc, from_file, ed->line, req_txt);
+        } else if (an->file_idx != INDEX_INVALID_IDX && an->file_idx < idx->file_count) {
+            const FileRow *fl = &idx->files[an->file_idx];
+            uint32_t n_structs = 0, n_funcs = 0;
+            for (uint32_t s = 0; s < idx->struct_count; s++)
+                if (idx->structs[s].file_idx == an->file_idx) n_structs++;
+            for (uint32_t f = 0; f < idx->function_count; f++)
+                if (idx->funcs[f].file_idx == an->file_idx) n_funcs++;
+            sb_printf(&sb, "%d. **File `%s`** (%u structs, %u funcs) — %s\n",
+                      a + 1, short_file_label(idx, an->file_idx, fl->sid), n_structs, n_funcs, req_txt);
         }
-        sb_puts(&sb, "\n");
     }
 
-    /* Personalized PageRank context ranking — strictly excluding already-mentioned functions */
-    if (idx->function_count > 1) {
-        uint32_t nf = idx->function_count;
-        double *pr = calloc(nf, sizeof(double));
-        double *next = calloc(nf, sizeof(double));
-        double *seed = calloc(nf, sizeof(double));
-        uint32_t *outdeg = calloc(nf, sizeof(uint32_t));
-        if (pr && next && seed && outdeg) {
-            int nseed = 0;
-            for (int a = 0; a < n_annots; a++) {
-                if (annots[a].fn_idx < nf) { seed[annots[a].fn_idx] = 1.0; nseed++; }
-            }
-            if (nseed > 0) {
-                for (uint32_t i = 0; i < nf; i++) { seed[i] /= (double)nseed; pr[i] = seed[i]; }
-                for (uint32_t e = 0; e < idx->edge_count; e++) {
-                    const EdgeRow *ed = &idx->edges[e];
-                    if (ed->kind == EDGE_CALL && ed->from_fn < nf && ed->to_fn < nf) {
-                        outdeg[ed->from_fn]++;
-                        outdeg[ed->to_fn]++;
-                    }
-                }
-                for (int it = 0; it < 12; it++) {
-                    for (uint32_t i = 0; i < nf; i++) next[i] = 0.15 * seed[i];
-                    for (uint32_t e = 0; e < idx->edge_count; e++) {
-                        const EdgeRow *ed = &idx->edges[e];
-                        if (ed->kind == EDGE_CALL && ed->from_fn < nf && ed->to_fn < nf) {
-                            if (outdeg[ed->from_fn]) next[ed->to_fn] += 0.85 * pr[ed->from_fn] / (double)outdeg[ed->from_fn];
-                            if (outdeg[ed->to_fn])   next[ed->from_fn] += 0.85 * pr[ed->to_fn] / (double)outdeg[ed->to_fn];
-                        }
-                    }
-                    memcpy(pr, next, nf * sizeof(double));
-                }
-                int header_printed = 0;
-                for (int top = 0; top < 5; top++) {
-                    uint32_t best = INDEX_INVALID_IDX;
-                    double best_v = 1e-6;
-                    for (uint32_t i = 0; i < nf; i++) {
-                        if (mentioned_fn && mentioned_fn[i]) continue;
-                        if (pr[i] > best_v) { best_v = pr[i]; best = i; }
-                    }
-                    if (best == INDEX_INVALID_IDX) break;
-                    if (!header_printed) {
-                        sb_puts(&sb, "## Related Context (PageRank)\n");
-                        header_printed = 1;
-                    }
-                    const FuncRow *bf = &idx->funcs[best];
-                    sb_printf(&sb, "- `%s` (`%s`) — `%s`\n", bf->name,
-                              short_file_label(idx, bf->file_idx, bf->file_sid), bf->signature);
-                    if (mentioned_fn) mentioned_fn[best] = 1;
-                    pr[best] = 0.0;
-                }
-                if (header_printed) sb_puts(&sb, "\n");
-            }
-        }
-        free(pr); free(next); free(seed); free(outdeg);
-    }
-    free(mentioned_fn);
     return (long)sb.len;
 }
 

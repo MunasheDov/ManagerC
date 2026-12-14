@@ -2,15 +2,208 @@
 #include "imgui.h"
 #include <SDL.h>
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 
 namespace fs = std::filesystem;
 
+static void sync_clipboard_if_auto(ViewerState &st) {
+    if (!st.auto_copy_prompt) return;
+    if (!st.packed_prompt.empty()) {
+        if (SDL_SetClipboardText(st.packed_prompt.c_str()) == 0) {
+            st.status_msg = "Prompt auto-copied to clipboard";
+            st.status_time = ImGui::GetTime();
+        }
+    }
+}
+
 static void add_or_update_annotation(ViewerState &st, const Annotation &an) {
     st.annotations.push_back(an);
     viewer_rebuild_prompt(st);
+    sync_clipboard_if_auto(st);
+}
+
+void viewer_add_note(ViewerState &st, int node_idx, int edge_idx, uint32_t field_idx, const char *note_text,
+                     uint32_t file_idx, uint32_t line_start, uint32_t line_end) {
+    if (!note_text || !note_text[0]) return;
+    Annotation an = {};
+    an.fn_idx = INDEX_INVALID_IDX;
+    an.struct_idx = INDEX_INVALID_IDX;
+    an.field_idx = INDEX_INVALID_IDX;
+    an.file_idx = INDEX_INVALID_IDX;
+    an.line_start = line_start;
+    an.line_end = line_end;
+    an.edge_idx = -1;
+    an.level = 1;
+
+    if (edge_idx >= 0 && (uint32_t)edge_idx < st.idx.edge_count) {
+        an.edge_idx = edge_idx;
+    } else if (file_idx != INDEX_INVALID_IDX && file_idx < st.idx.file_count) {
+        an.file_idx = file_idx;
+    } else if (node_idx >= 0 && node_idx < (int)st.nodes.size()) {
+        const GraphNode &n = st.nodes[node_idx];
+        if (n.is_struct) {
+            an.struct_idx = n.row_idx;
+            an.field_idx = field_idx;
+            an.level = 1;
+        } else {
+            an.fn_idx = n.row_idx;
+            an.level = 2;
+        }
+    } else {
+        return;
+    }
+
+    snprintf(an.note, sizeof(an.note), "%s", note_text);
+    add_or_update_annotation(st, an);
+}
+
+void viewer_clear_node_notes(ViewerState &st, int node_idx) {
+    if (node_idx < 0 || node_idx >= (int)st.nodes.size()) return;
+    const GraphNode &n = st.nodes[node_idx];
+    size_t before = st.annotations.size();
+    st.annotations.erase(
+        std::remove_if(st.annotations.begin(), st.annotations.end(), [&](const Annotation &an) {
+            if (n.is_struct) {
+                if (an.struct_idx == n.row_idx) return true;
+                if (an.field_idx != INDEX_INVALID_IDX && n.row_idx < st.idx.struct_count) {
+                    const StructRow &sr = st.idx.structs[n.row_idx];
+                    if (an.field_idx >= sr.field_start && an.field_idx < sr.field_start + sr.field_count)
+                        return true;
+                }
+                if (an.edge_idx >= 0 && (uint32_t)an.edge_idx < st.idx.edge_count) {
+                    if (st.idx.edges[an.edge_idx].struct_idx == n.row_idx) return true;
+                }
+            } else {
+                if (an.fn_idx == n.row_idx) return true;
+                if (an.edge_idx >= 0 && (uint32_t)an.edge_idx < st.idx.edge_count) {
+                    const EdgeRow &ed = st.idx.edges[an.edge_idx];
+                    if (ed.from_fn == n.row_idx || ed.to_fn == n.row_idx) return true;
+                }
+            }
+            return false;
+        }),
+        st.annotations.end());
+    if (st.annotations.size() != before) {
+        viewer_rebuild_prompt(st);
+        st.status_msg = "Cleared notes for " + std::string(viewer_node_name(st, node_idx));
+        st.status_time = ImGui::GetTime();
+    }
+}
+
+void viewer_clear_file_notes(ViewerState &st, uint32_t file_idx) {
+    if (file_idx >= st.idx.file_count) return;
+    size_t before = st.annotations.size();
+    st.annotations.erase(
+        std::remove_if(st.annotations.begin(), st.annotations.end(), [&](const Annotation &an) {
+            if (an.file_idx == file_idx) return true;
+            if (an.struct_idx != INDEX_INVALID_IDX && an.struct_idx < st.idx.struct_count &&
+                st.idx.structs[an.struct_idx].file_idx == file_idx) return true;
+            if (an.fn_idx != INDEX_INVALID_IDX && an.fn_idx < st.idx.function_count &&
+                st.idx.funcs[an.fn_idx].file_idx == file_idx) return true;
+            if (an.edge_idx >= 0 && (uint32_t)an.edge_idx < st.idx.edge_count) {
+                const EdgeRow &ed = st.idx.edges[an.edge_idx];
+                if (ed.from_fn < st.idx.function_count && st.idx.funcs[ed.from_fn].file_idx == file_idx) return true;
+            }
+            return false;
+        }),
+        st.annotations.end());
+    if (st.annotations.size() != before) {
+        viewer_rebuild_prompt(st);
+        const char *p = st.idx.files[file_idx].path;
+        const char *sl = strrchr(p, '/');
+        st.status_msg = "Cleared notes for " + std::string(sl ? sl + 1 : p);
+        st.status_time = ImGui::GetTime();
+    }
+}
+
+void viewer_clear_all_notes(ViewerState &st) {
+    if (st.annotations.empty()) return;
+    st.annotations.clear();
+    st.packed_prompt.clear();
+    st.prompt_tokens = 0;
+    st.status_msg = "Cleared all notes";
+    st.status_time = ImGui::GetTime();
+}
+
+void viewer_open_note_popup(ViewerState &st, int node_idx, int edge_idx, uint32_t field_idx,
+                            uint32_t file_idx, uint32_t line_start, uint32_t line_end) {
+    st.note_popup_open_req = true;
+    st.note_popup_node = node_idx;
+    st.note_popup_edge = edge_idx;
+    st.note_popup_field = field_idx;
+    st.note_popup_file = file_idx;
+    st.note_popup_line_start = line_start;
+    st.note_popup_line_end = line_end;
+    st.note_buf[0] = '\0';
+}
+
+void viewer_draw_note_popup(ViewerState &st) {
+    if (st.note_popup_open_req) {
+        ImGui::OpenPopup("Custom Note##note_popup");
+        st.note_popup_open_req = false;
+    }
+
+    ImGuiViewport *vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x * 0.5f, vp->Pos.y + vp->Size.y * 0.38f),
+                            ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(480.0f, 0.0f), ImGuiCond_Appearing);
+
+    if (ImGui::BeginPopupModal("Custom Note##note_popup", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (st.note_popup_edge >= 0 && (uint32_t)st.note_popup_edge < st.idx.edge_count) {
+            const EdgeRow &ed = st.idx.edges[st.note_popup_edge];
+            const char *from_fn = (ed.from_fn < st.idx.function_count) ? st.idx.funcs[ed.from_fn].name : "?";
+            ImGui::TextColored(ImVec4(0.95f, 0.78f, 0.35f, 1.0f), "Edge %s: %s -> %s",
+                               edge_kind_name(ed.kind), from_fn, ed.target_name);
+        } else if (st.note_popup_file != INDEX_INVALID_IDX && st.note_popup_file < st.idx.file_count) {
+            const char *p = st.idx.files[st.note_popup_file].sid;
+            if (strncmp(p, "file:", 5) == 0 && p[5]) p += 5;
+            ImGui::TextColored(ImVec4(0.62f, 0.85f, 1.0f, 1.0f), "File / Module: %s", p);
+        } else if (st.note_popup_node >= 0 && st.note_popup_node < (int)st.nodes.size()) {
+            const GraphNode &n = st.nodes[st.note_popup_node];
+            if (n.is_struct && st.note_popup_field != INDEX_INVALID_IDX && st.note_popup_field < st.idx.field_count) {
+                ImGui::TextColored(ImVec4(0.55f, 0.82f, 1.0f, 1.0f), "Field %s",
+                                   st.idx.fields[st.note_popup_field].sid);
+            } else if (n.is_struct) {
+                ImGui::TextColored(ImVec4(0.55f, 0.82f, 1.0f, 1.0f), "struct %s",
+                                   viewer_node_name(st, st.note_popup_node));
+            } else if (st.note_popup_line_start > 0 && st.note_popup_line_end >= st.note_popup_line_start) {
+                ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.45f, 1.0f), "%s() lines %u-%u",
+                                   viewer_node_name(st, st.note_popup_node),
+                                   st.note_popup_line_start, st.note_popup_line_end);
+            } else {
+                ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.45f, 1.0f), "%s()",
+                                   viewer_node_name(st, st.note_popup_node));
+            }
+        }
+        ImGui::TextDisabled("Enter your question or requested change (Ctrl+Enter to submit, Esc to cancel):");
+        ImGui::Spacing();
+
+        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+        ImGui::InputTextMultiline("##popup_note_input", st.note_buf, sizeof(st.note_buf), ImVec2(452.0f, 92.0f));
+
+        ImGuiIO &io = ImGui::GetIO();
+        bool submit = (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Enter));
+        bool cancel = ImGui::IsKeyPressed(ImGuiKey_Escape);
+
+        ImGui::Spacing();
+        if (ImGui::Button("Add Note  (Ctrl+Enter)") || submit) {
+            if (st.note_buf[0]) {
+                viewer_add_note(st, st.note_popup_node, st.note_popup_edge, st.note_popup_field,
+                                st.note_buf, st.note_popup_file,
+                                st.note_popup_line_start, st.note_popup_line_end);
+                st.note_buf[0] = '\0';
+            }
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel") || cancel) {
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
 }
 
 static ImVec4 edge_kind_color_v4(uint32_t kind) {
@@ -25,10 +218,184 @@ static ImVec4 edge_kind_color_v4(uint32_t kind) {
     }
 }
 
-void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
-    bool has_bar2 = !st.breadcrumbs.empty() || !st.pinned_nodes.empty();
-    ImGui::BeginChild("##toolbar", ImVec2(0, has_bar2 ? 64.0f : 34.0f), false, ImGuiWindowFlags_NoScrollbar);
+static int score_search_match(const char *hay, const char *needle) {
+    if (!needle || !needle[0]) return 10;
+    if (!hay || !hay[0]) return -1;
+    std::string h(hay), q(needle);
+    for (char &c : h) c = (char)std::tolower((unsigned char)c);
+    for (char &c : q) c = (char)std::tolower((unsigned char)c);
+    if (h == q) return 400;
+    if (h.rfind(q, 0) == 0) return 300 - (int)std::min<size_t>(50, h.size() - q.size());
+    size_t pos = h.find(q);
+    if (pos != std::string::npos) return 200 - (int)std::min<size_t>(50, pos);
+    size_t hi = 0, qi = 0;
+    while (hi < h.size() && qi < q.size()) {
+        if (h[hi] == q[qi]) qi++;
+        hi++;
+    }
+    if (qi == q.size()) return 80;
+    return -1;
+}
 
+static int node_recency_bonus(const ViewerState &st, int ni) {
+    if (ni < 0 || ni >= (int)st.nodes.size() || st.recent_sids.empty()) return 0;
+    const GraphNode &n = st.nodes[ni];
+    const char *sid = n.is_struct ? st.idx.structs[n.row_idx].sid : st.idx.funcs[n.row_idx].sid;
+    for (size_t i = 0; i < st.recent_sids.size(); i++) {
+        if (st.recent_sids[i] == sid) return (int)(100 - std::min<size_t>(90, i * 6));
+    }
+    return 0;
+}
+
+static bool node_has_any_notes(const ViewerState &st, int node_idx) {
+    if (node_idx < 0 || node_idx >= (int)st.nodes.size()) return false;
+    const GraphNode &n = st.nodes[node_idx];
+    for (const auto &an : st.annotations) {
+        if (n.is_struct) {
+            if (an.struct_idx == n.row_idx) return true;
+            if (an.edge_idx >= 0 && (uint32_t)an.edge_idx < st.idx.edge_count &&
+                st.idx.edges[an.edge_idx].struct_idx == n.row_idx) return true;
+        } else {
+            if (an.fn_idx == n.row_idx) return true;
+            if (an.edge_idx >= 0 && (uint32_t)an.edge_idx < st.idx.edge_count) {
+                const EdgeRow &ed = st.idx.edges[an.edge_idx];
+                if (ed.from_fn == n.row_idx || ed.to_fn == n.row_idx) return true;
+            }
+        }
+    }
+    return false;
+}
+
+void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
+    bool has_codepath_bar = (st.view_mode == ViewMode::Codepath);
+    bool has_bar3 = has_codepath_bar || !st.breadcrumbs.empty() || !st.pinned_nodes.empty();
+    float bar_h = has_bar3 ? 92.0f : 64.0f;
+    ImGui::BeginChild("##toolbar", ImVec2(0, bar_h), false, ImGuiWindowFlags_NoScrollbar);
+
+    /* Row 1: Prospero-style Tab Bar for Views + Command Palette + Live Ranked Search */
+    static ViewMode last_tab_mode = ViewMode::FileTU;
+    bool mode_changed_ext = (last_tab_mode != st.view_mode);
+
+    ImGui::BeginChild("##tab_strip", ImVec2(320.0f, 28.0f), false, ImGuiWindowFlags_NoScrollbar);
+    if (ImGui::BeginTabBar("##views_tabbar", ImGuiTabBarFlags_NoCloseWithMiddleMouseButton)) {
+        ImGuiTabItemFlags f_arch = (mode_changed_ext && st.view_mode == ViewMode::FileTU) ? ImGuiTabItemFlags_SetSelected : 0;
+        ImGuiTabItemFlags f_st   = (mode_changed_ext && st.view_mode == ViewMode::StructPrimacy) ? ImGuiTabItemFlags_SetSelected : 0;
+        ImGuiTabItemFlags f_cp   = (mode_changed_ext && st.view_mode == ViewMode::Codepath) ? ImGuiTabItemFlags_SetSelected : 0;
+
+        if (ImGui::BeginTabItem("Architecture", nullptr, f_arch)) {
+            if (st.view_mode != ViewMode::FileTU && !mode_changed_ext) {
+                st.view_mode = ViewMode::FileTU;
+                viewer_build_layout(st);
+                viewer_fit_view(st, canvas_w, canvas_h);
+            }
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Structs", nullptr, f_st)) {
+            if (st.view_mode != ViewMode::StructPrimacy && !mode_changed_ext) {
+                st.view_mode = ViewMode::StructPrimacy;
+                viewer_build_layout(st);
+                viewer_fit_view(st, canvas_w, canvas_h);
+            }
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Codepath", nullptr, f_cp)) {
+            if (st.view_mode != ViewMode::Codepath && !mode_changed_ext) {
+                st.view_mode = ViewMode::Codepath;
+                viewer_build_layout(st);
+                viewer_fit_view(st, canvas_w, canvas_h);
+            }
+            ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
+    }
+    last_tab_mode = st.view_mode;
+    ImGui::EndChild();
+
+    ImGui::SameLine();
+    if (ImGui::Button("Cmd  (Ctrl+K)")) {
+        viewer_request_command_palette(st);
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Open Command & Symbol Palette (Ctrl+K or Ctrl+Shift+P)");
+
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(230.0f);
+    if (st.focus_search) { ImGui::SetKeyboardFocusHere(); st.focus_search = false; }
+    bool search_enter = ImGui::InputTextWithHint("##search", "Jump to symbol (/)...", st.search_buf, sizeof(st.search_buf),
+                                                 ImGuiInputTextFlags_EnterReturnsTrue);
+    bool search_active = ImGui::IsItemActive();
+    bool search_edited = ImGui::IsItemEdited();
+    ImVec2 search_min = ImGui::GetItemRectMin();
+    ImVec2 search_max = ImGui::GetItemRectMax();
+    if (search_edited) { st.search_sel = 0; st.search_dropdown = true; }
+    if (search_active) st.search_dropdown = true;
+
+    /* Live ranked search suggestions dropdown (likelihood + recency) */
+    if (st.search_dropdown && (st.search_buf[0] != '\0' || !st.recent_sids.empty())) {
+        struct SearchHit { int ni; int score; bool is_recent; };
+        std::vector<SearchHit> hits;
+        hits.reserve(st.nodes.size());
+        for (size_t i = 0; i < st.nodes.size(); i++) {
+            int s = score_search_match(viewer_node_name(st, (int)i), st.search_buf);
+            if (s < 0) continue;
+            int rb = node_recency_bonus(st, (int)i);
+            if (st.search_buf[0] == '\0' && rb == 0) continue;
+            hits.push_back({(int)i, s + rb, rb > 0});
+        }
+        std::sort(hits.begin(), hits.end(), [](const SearchHit &a, const SearchHit &b) {
+            return a.score > b.score;
+        });
+        if (hits.size() > 10) hits.resize(10);
+
+        if (!hits.empty()) {
+            if (st.search_sel >= (int)hits.size()) st.search_sel = 0;
+            if (search_active) {
+                if (ImGui::IsKeyPressed(ImGuiKey_DownArrow)) st.search_sel = (st.search_sel + 1) % (int)hits.size();
+                if (ImGui::IsKeyPressed(ImGuiKey_UpArrow))   st.search_sel = (st.search_sel - 1 + (int)hits.size()) % (int)hits.size();
+                if (ImGui::IsKeyPressed(ImGuiKey_Escape))    st.search_dropdown = false;
+            }
+            if (search_enter) {
+                viewer_select_node(st, hits[st.search_sel].ni, true);
+                st.search_dropdown = false;
+            } else {
+                ImGui::SetNextWindowPos(ImVec2(search_min.x, search_max.y + 2.0f));
+                ImGui::SetNextWindowSize(ImVec2(320.0f, 0.0f));
+                ImGui::Begin("##search_drop", nullptr,
+                             ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
+                             ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings |
+                             ImGuiWindowFlags_AlwaysAutoResize);
+                bool drop_hovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_AllowWhenBlockedByActiveItem);
+                for (int hi = 0; hi < (int)hits.size(); hi++) {
+                    int ni = hits[hi].ni;
+                    const GraphNode &gn = st.nodes[ni];
+                    char rlbl[256];
+                    snprintf(rlbl, sizeof(rlbl), "%s %s  (%s)%s",
+                             gn.is_struct ? "[S]" : "[fn]",
+                             viewer_node_name(st, ni),
+                             viewer_node_file_base(st, ni),
+                             hits[hi].is_recent ? " *" : "");
+                    ImGui::PushID(hi);
+                    if (ImGui::Selectable(rlbl, hi == st.search_sel)) {
+                        viewer_select_node(st, ni, true);
+                        st.search_dropdown = false;
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::End();
+                if (!search_active && !drop_hovered) st.search_dropdown = false;
+            }
+        } else if (!search_active) {
+            st.search_dropdown = false;
+        }
+    } else if (!search_active) {
+        st.search_dropdown = false;
+    }
+
+    if (!st.status_msg.empty() && (ImGui::GetTime() - st.status_time) < 3.5) {
+        ImGui::SameLine();
+        ImGui::TextColored(ImVec4(0.45f, 0.90f, 0.55f, 1.0f), "%s", st.status_msg.c_str());
+    }
+
+    /* Row 2: Project controls, Target selector, and View filters */
     if (ImGui::SmallButton("Open...")) {
         viewer_request_open_dialog(st);
     }
@@ -37,7 +404,6 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
         ImGui::SameLine();
         if (ImGui::SmallButton("Recent")) ImGui::OpenPopup("##recent_popup");
         if (ImGui::BeginPopup("##recent_popup")) {
-            int rm_idx = -1;
             for (size_t i = 0; i < st.recent_paths.size(); i++) {
                 const std::string &rp = st.recent_paths[i];
                 std::error_code ec;
@@ -49,31 +415,18 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
                 char lbl[512];
                 snprintf(lbl, sizeof(lbl), "%s %s  (%s)", is_dir ? "[dir]" : "[idx]", base.c_str(), parent.c_str());
                 ImGui::PushID((int)i);
-                if (ImGui::MenuItem(lbl)) {
-                    st.pending_open_path = rp;
-                }
+                if (ImGui::MenuItem(lbl)) st.pending_open_path = rp;
                 ImGui::PopID();
             }
             ImGui::Separator();
-            if (ImGui::MenuItem("Open Project or Index...  (Ctrl+O)")) {
-                viewer_request_open_dialog(st);
-            }
-            if (rm_idx >= 0) viewer_remove_recent(st, (size_t)rm_idx);
+            if (ImGui::MenuItem("Open Project or Index...  (Ctrl+O)")) viewer_request_open_dialog(st);
             ImGui::EndPopup();
         }
     }
-    ImGui::SameLine(); ImGui::TextDisabled("|"); ImGui::SameLine();
-
-    if (ImGui::RadioButton("File / TU", st.view_mode == ViewMode::FileTU)) {
-        st.view_mode = ViewMode::FileTU;
-        viewer_build_layout(st);
-        viewer_fit_view(st, canvas_w, canvas_h);
-    }
-    ImGui::SameLine();
-    if (ImGui::RadioButton("Structs", st.view_mode == ViewMode::StructPrimacy)) {
-        st.view_mode = ViewMode::StructPrimacy;
-        viewer_build_layout(st);
-        viewer_fit_view(st, canvas_w, canvas_h);
+    if (!st.project_dir.empty()) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Re-index")) st.reindex_requested = true;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Force fresh re-index of project directory (Ctrl+R)");
     }
 
     ImGui::SameLine(); ImGui::TextDisabled("|"); ImGui::SameLine();
@@ -92,64 +445,126 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
         }
         if (st.active_target >= 0) {
             ImGui::SameLine();
-            ImGui::Checkbox("Hide others", &st.hide_out_of_target);
+            ImGui::Checkbox("Hide", &st.hide_out_of_target);
         }
         ImGui::SameLine(); ImGui::TextDisabled("|"); ImGui::SameLine();
     }
+
     ImGui::TextDisabled("%.0f%%", st.cam.zoom * 100.0f);
     ImGui::SameLine();
     if (ImGui::SmallButton("Fit")) viewer_fit_view(st, canvas_w, canvas_h);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Fit all to view (F)");
+    if (st.view_mode == ViewMode::FileTU) {
+        ImGui::SameLine();
+        ImGui::Checkbox("Flow", &st.show_file_edges);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show bundled File->File dependency arrows at macro zoom");
+    }
     ImGui::SameLine();
-    ImGui::Checkbox("Hide unused", &st.hide_unused);
+    ImGui::Checkbox("Unused", &st.hide_unused);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Hide unused static functions and unused structs");
     ImGui::SameLine();
-    ImGui::Checkbox("Hide static", &st.hide_static);
+    ImGui::Checkbox("Static", &st.hide_static);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Hide static helper functions");
     ImGui::SameLine();
-    ImGui::Checkbox("All Edges", &st.show_all_edges);
+    ImGui::Checkbox("Edges", &st.show_all_edges);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show all node-level edges (E)");
 
-    ImGui::SameLine(); ImGui::TextDisabled("|"); ImGui::SameLine();
-    ImGui::SetNextItemWidth(128.0f);
-    if (st.focus_search) { ImGui::SetKeyboardFocusHere(); st.focus_search = false; }
-    if (ImGui::InputTextWithHint("##search", "Search (/)...", st.search_buf, sizeof(st.search_buf), ImGuiInputTextFlags_EnterReturnsTrue)) {
-        if (st.search_buf[0]) {
-            for (size_t i = 0; i < st.nodes.size(); i++) {
-                if (strstr(viewer_node_name(st, (int)i), st.search_buf)) {
-                    viewer_select_node(st, (int)i, true);
-                    break;
-                }
+    if (st.changed_file_count > 0 || st.changed_node_count > 0) {
+        ImGui::SameLine();
+        char ch_lbl[48];
+        snprintf(ch_lbl, sizeof(ch_lbl), "Changed (%d)", st.changed_node_count > 0 ? st.changed_node_count : st.changed_file_count);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.45f, 0.90f, 0.58f, 1.0f));
+        ImGui::Checkbox(ch_lbl, &st.filter_changed_only);
+        ImGui::PopStyleColor();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s\nHighlight changed symbols & 1-hop blast radius", st.git_diff_summary.c_str());
+    }
+
+    int distinct_langs = 0;
+    for (int l = 1; l <= 4; l++) if (st.lang_counts[l] > 0) distinct_langs++;
+    if (distinct_langs >= 2) {
+        ImGui::SameLine();
+        const char *cur_l = (st.active_lang == 0) ? "All Langs" : viewer_lang_name((LangKind)st.active_lang);
+        ImGui::SetNextItemWidth(92.0f);
+        if (ImGui::BeginCombo("##lang_filter", cur_l)) {
+            if (ImGui::Selectable("All Langs", st.active_lang == 0)) st.active_lang = 0;
+            for (int l = 1; l <= 4; l++) {
+                if (st.lang_counts[l] == 0) continue;
+                char llbl[48];
+                snprintf(llbl, sizeof(llbl), "%s (%d)", viewer_lang_name((LangKind)l), st.lang_counts[l]);
+                if (ImGui::Selectable(llbl, st.active_lang == l)) st.active_lang = l;
             }
+            ImGui::EndCombo();
         }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Filter view by programming language");
     }
 
     ImGui::SameLine(); ImGui::TextDisabled("|"); ImGui::SameLine();
-    char pack_lbl[64];
-    snprintf(pack_lbl, sizeof(pack_lbl), "Pack & Copy (%zu | ~%ld tok)", st.annotations.size(), st.prompt_tokens);
-    if (ImGui::SmallButton(pack_lbl)) {
-        viewer_rebuild_prompt(st);
-        if (!st.packed_prompt.empty()) {
-            int ok = (SDL_SetClipboardText(st.packed_prompt.c_str()) == 0);
-            st.status_msg = ok ? "Copied prompt to clipboard" : "Clipboard copy failed";
-            st.status_time = ImGui::GetTime();
-        }
-    }
-    ImGui::SameLine();
     if (ImGui::SmallButton("Save Pins")) {
         bool ok = viewer_save_pins(st, viewer_pins_path(st));
         st.status_msg = ok ? "Saved pins.marshal" : "Failed to save pins.marshal";
         st.status_time = ImGui::GetTime();
     }
-    if (!st.status_msg.empty() && (ImGui::GetTime() - st.status_time) < 3.5) {
-        ImGui::SameLine();
-        ImGui::TextColored(ImVec4(0.45f, 0.9f, 0.55f, 1.0f), "%s", st.status_msg.c_str());
-    }
 
-    if (has_bar2) {
+    /* Row 3 (optional): Codepath controls + Path breadcrumbs + Pins */
+    if (has_bar3) {
+        if (has_codepath_bar) {
+            ImGui::TextDisabled("Root:");
+            ImGui::SameLine();
+            const char *root_lbl = (st.codepath_root_fn < st.idx.function_count)
+                                 ? st.idx.funcs[st.codepath_root_fn].name : "(none)";
+            ImGui::SetNextItemWidth(180.0f);
+            if (ImGui::BeginCombo("##cp_root", root_lbl)) {
+                for (uint32_t fi = 0; fi < st.idx.function_count; fi++) {
+                    const char *fn = st.idx.funcs[fi].name;
+                    bool is_ep = (!strcmp(fn, "main") || !strcmp(fn, "_start") ||
+                                  !strcmp(fn, "entry") || !strcmp(fn, "efi_main"));
+                    if (!is_ep && fi != st.codepath_root_fn) continue;
+                    char flbl[700];
+                    const char *fp = (st.idx.funcs[fi].file_idx < st.idx.file_count)
+                                   ? st.idx.files[st.idx.funcs[fi].file_idx].path : "";
+                    const char *sl = strrchr(fp, '/');
+                    snprintf(flbl, sizeof(flbl), "%s (%s)", st.idx.funcs[fi].name, sl ? sl + 1 : fp);
+                    ImGui::PushID((int)fi);
+                    if (ImGui::Selectable(flbl, st.codepath_root_fn == fi)) {
+                        st.codepath_root_fn = fi;
+                        viewer_build_layout(st);
+                        viewer_fit_view(st, canvas_w, canvas_h);
+                    }
+                    ImGui::PopID();
+                }
+                ImGui::EndCombo();
+            }
+            ImGui::SameLine();
+            ImGui::TextDisabled("Depth:");
+            ImGui::SameLine();
+            if (ImGui::SmallButton("-##cpd") && st.codepath_max_depth > 1) {
+                st.codepath_max_depth--;
+                viewer_build_layout(st);
+                viewer_fit_view(st, canvas_w, canvas_h);
+            }
+            ImGui::SameLine();
+            ImGui::Text("%d", st.codepath_max_depth);
+            ImGui::SameLine();
+            if (ImGui::SmallButton("+##cpd") && st.codepath_max_depth < 8) {
+                st.codepath_max_depth++;
+                viewer_build_layout(st);
+                viewer_fit_view(st, canvas_w, canvas_h);
+            }
+            ImGui::SameLine();
+            if (ImGui::Checkbox("Show static##cp", &st.codepath_show_static)) {
+                viewer_build_layout(st);
+                viewer_fit_view(st, canvas_w, canvas_h);
+            }
+            ImGui::SameLine();
+            ImGui::TextDisabled("(double-click any node to re-root)");
+            if (!st.breadcrumbs.empty() || !st.pinned_nodes.empty()) {
+                ImGui::SameLine(); ImGui::TextDisabled("|"); ImGui::SameLine();
+            }
+        }
         if (!st.breadcrumbs.empty()) {
             ImGui::TextDisabled("Path:");
             ImGui::SameLine();
-            if (ImGui::SmallButton("Clear##path")) {
-                st.breadcrumbs.clear();
-            }
+            if (ImGui::SmallButton("Clear##path")) st.breadcrumbs.clear();
             for (size_t i = 0; i < st.breadcrumbs.size(); i++) {
                 int ni = st.breadcrumbs[i];
                 ImGui::SameLine();
@@ -214,9 +629,25 @@ static void draw_flow_links(ViewerState &st, int node_idx) {
     }
 }
 
-static void draw_real_source_box(const ViewerState &st, uint32_t file_idx, uint32_t start_ln, uint32_t end_ln, float height) {
+static void draw_real_source_box(ViewerState &st, uint32_t file_idx, uint32_t fn_idx,
+                                 uint32_t start_ln, uint32_t end_ln, float height, bool allow_line_select) {
     if (file_idx >= st.idx.file_count) return;
-    ImGui::TextDisabled("Source (%s:%u-%u):", st.idx.files[file_idx].path, start_ln, end_ln);
+    const char *lbl = st.idx.files[file_idx].sid;
+    if (strncmp(lbl, "file:", 5) == 0 && lbl[5]) lbl += 5;
+    else {
+        const char *p = st.idx.files[file_idx].path;
+        const char *sl = strrchr(p, '/');
+        lbl = sl ? sl + 1 : p;
+    }
+    if (allow_line_select)
+        ImGui::TextDisabled("Source (%s:%u-%u)  [click / Shift+click lines]:", lbl, start_ln, end_ln);
+    else
+        ImGui::TextDisabled("Source (%s:%u-%u):", lbl, start_ln, end_ln);
+
+    bool has_sel = allow_line_select && (st.sel_src_file == file_idx && st.sel_src_fn == fn_idx && st.sel_line_a > 0);
+    uint32_t sel_lo = has_sel ? std::min(st.sel_line_a, st.sel_line_b ? st.sel_line_b : st.sel_line_a) : 0;
+    uint32_t sel_hi = has_sel ? std::max(st.sel_line_a, st.sel_line_b ? st.sel_line_b : st.sel_line_a) : 0;
+
     ImGui::BeginChild("##real_src", ImVec2(0, height), true, ImGuiWindowFlags_HorizontalScrollbar);
     if (st.code_font) ImGui::PushFont(st.code_font);
     FILE *f = fopen(st.idx.files[file_idx].path, "r");
@@ -226,7 +657,28 @@ static void draw_real_source_box(const ViewerState &st, uint32_t file_idx, uint3
         while (fgets(lbuf, sizeof(lbuf), f)) {
             ln++;
             if (ln >= start_ln && ln <= end_ln) {
-                ImGui::Text("%4u | %s", ln, lbuf);
+                size_t ll = strlen(lbuf);
+                while (ll > 0 && (lbuf[ll - 1] == '\n' || lbuf[ll - 1] == '\r')) lbuf[--ll] = '\0';
+                if (allow_line_select) {
+                    char row_txt[1088];
+                    snprintf(row_txt, sizeof(row_txt), "%4u | %s", ln, lbuf);
+                    bool in_sel = (has_sel && ln >= sel_lo && ln <= sel_hi);
+                    ImGui::PushID((int)ln);
+                    if (ImGui::Selectable(row_txt, in_sel, ImGuiSelectableFlags_SpanAllColumns)) {
+                        if (ImGui::GetIO().KeyShift && has_sel) {
+                            st.sel_line_b = ln;
+                        } else if (has_sel && sel_lo == ln && sel_hi == ln) {
+                            st.sel_line_a = st.sel_line_b = 0;
+                        } else {
+                            st.sel_src_file = file_idx;
+                            st.sel_src_fn = fn_idx;
+                            st.sel_line_a = st.sel_line_b = ln;
+                        }
+                    }
+                    ImGui::PopID();
+                } else {
+                    ImGui::Text("%4u | %s", ln, lbuf);
+                }
             }
         }
         fclose(f);
@@ -243,6 +695,15 @@ void viewer_draw_inspector(ViewerState &st) {
         ImGui::SameLine();
         if (ImGui::SmallButton(viewer_is_pinned(st, st.selected_node) ? "Unpin" : "Pin"))
             viewer_toggle_pin(st, st.selected_node);
+        if (!st.nodes[st.selected_node].is_struct) {
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Trace Codepath")) {
+                st.codepath_root_fn = st.nodes[st.selected_node].row_idx;
+                st.view_mode = ViewMode::Codepath;
+                viewer_build_layout(st);
+                viewer_fit_view(st, st.last_canvas_w, st.last_canvas_h);
+            }
+        }
     }
     ImGui::Separator();
 
@@ -254,6 +715,21 @@ void viewer_draw_inspector(ViewerState &st) {
             viewer_format_bytes(sr.size_bytes, bstr, sizeof(bstr));
             ImGui::TextColored(ImVec4(0.55f, 0.8f, 1.0f, 1.0f), "struct %s", sr.name);
             ImGui::TextDisabled("%s:%u  |  %s (align %u)", sr.file_sid, sr.line, bstr, sr.align_bytes);
+            const std::string &sdoc = viewer_node_doc_comment(st, st.selected_node);
+            if (!sdoc.empty()) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.68f, 0.86f, 0.78f, 1.0f));
+                ImGui::TextWrapped("%s", sdoc.c_str());
+                ImGui::PopStyleColor();
+            }
+            if (n.mt_hazard && !n.mt_threads.empty()) {
+                std::string th_list;
+                for (size_t ti = 0; ti < n.mt_threads.size(); ti++) {
+                    if (ti > 0) th_list += ", ";
+                    th_list += n.mt_threads[ti];
+                }
+                ImGui::TextColored(ImVec4(0.98f, 0.58f, 0.36f, 1.0f),
+                                   "[MT] Unlocked mutation across threads: %s", th_list.c_str());
+            }
             draw_flow_links(st, st.selected_node);
             ImGui::Spacing();
 
@@ -310,15 +786,40 @@ void viewer_draw_inspector(ViewerState &st) {
             }
 
             ImGui::Spacing();
-            ImGui::Text("Annotate %s:", st.note_field_idx != INDEX_INVALID_IDX ? st.idx.fields[st.note_field_idx].sid : sr.name);
-            ImGui::InputTextMultiline("##note", st.note_buf, sizeof(st.note_buf), ImVec2(-1, 50));
-            if (ImGui::Button("Add Annotation")) {
-                Annotation an = {};
-                an.fn_idx = INDEX_INVALID_IDX; an.struct_idx = n.row_idx;
-                an.field_idx = st.note_field_idx; an.edge_idx = -1; an.level = 1;
-                snprintf(an.note, sizeof(an.note), "%s", st.note_buf);
-                add_or_update_annotation(st, an);
-                st.note_buf[0] = '\0';
+            ImGui::TextDisabled("Annotate %s (or right-click any node/edge):",
+                                st.note_field_idx != INDEX_INVALID_IDX ? st.idx.fields[st.note_field_idx].sid : sr.name);
+            if (ImGui::Button("Explain"))
+                viewer_add_note(st, st.selected_node, -1, st.note_field_idx, "Explain how this is structured and used.");
+            ImGui::SameLine();
+            if (ImGui::Button("Why?"))
+                viewer_add_note(st, st.selected_node, -1, st.note_field_idx, "Why does this exist / why is it designed this way?");
+            ImGui::SameLine();
+            if (ImGui::Button("Bugs?"))
+                viewer_add_note(st, st.selected_node, -1, st.note_field_idx, "Check for bugs, memory/resource leaks, UB, or missed edge cases here.");
+            ImGui::SameLine();
+            if (ImGui::Button("Refactor"))
+                viewer_add_note(st, st.selected_node, -1, st.note_field_idx, "Can this be simplified, decomposed, or refactored more cleanly?");
+            if (n.is_unused) {
+                if (ImGui::Button("Why unused?"))
+                    viewer_add_note(st, st.selected_node, -1, st.note_field_idx, "Why is this unused, and is it safe to delete or is it dead/missing wiring?");
+                ImGui::SameLine();
+            }
+            if (n.mt_hazard) {
+                if (ImGui::Button("Audit race"))
+                    viewer_add_note(st, st.selected_node, -1, st.note_field_idx, "Audit this struct for multithreading data races or missing lock protection.");
+                ImGui::SameLine();
+            }
+            if ((size_t)st.selected_node < st.node_changed.size() && st.node_changed[st.selected_node]) {
+                if (ImGui::Button("Review diff"))
+                    viewer_add_note(st, st.selected_node, -1, st.note_field_idx, "Review the recent changes here for bugs or unintended side effects.");
+                ImGui::SameLine();
+            }
+            if (ImGui::Button("Custom Note..."))
+                viewer_open_note_popup(st, st.selected_node, -1, st.note_field_idx);
+            if (node_has_any_notes(st, st.selected_node)) {
+                ImGui::SameLine();
+                if (ImGui::Button("Clear Notes"))
+                    viewer_clear_node_notes(st, st.selected_node);
             }
         } else {
             const FuncRow &fr = st.idx.funcs[n.row_idx];
@@ -326,39 +827,109 @@ void viewer_draw_inspector(ViewerState &st) {
                                  : (n.role == NodeRole::PublicFunc) ? "PUBLIC" : "static";
             ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.45f, 1.0f), "[%s] %s", role_tag, fr.name);
             ImGui::TextDisabled("%d LOC  |  %d callsites%s", n.loc, n.callsite_count, n.is_unused ? " (UNUSED)" : "");
+            const std::string &fdoc = viewer_node_doc_comment(st, st.selected_node);
+            if (!fdoc.empty()) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.68f, 0.86f, 0.78f, 1.0f));
+                ImGui::TextWrapped("%s", fdoc.c_str());
+                ImGui::PopStyleColor();
+            }
             draw_flow_links(st, st.selected_node);
             ImGui::Spacing();
 
-            /* Real C Source Code (replaces opaque port-row skeleton!) */
-            draw_real_source_box(st, fr.file_idx, fr.line, fr.end_line, 260.0f);
+            draw_real_source_box(st, fr.file_idx, n.row_idx, fr.line, fr.end_line, 250.0f, true);
+
+            bool has_line_sel = (st.sel_src_file == fr.file_idx && st.sel_src_fn == n.row_idx && st.sel_line_a > 0);
+            uint32_t ls = has_line_sel ? std::min(st.sel_line_a, st.sel_line_b ? st.sel_line_b : st.sel_line_a) : 0;
+            uint32_t le = has_line_sel ? std::max(st.sel_line_a, st.sel_line_b ? st.sel_line_b : st.sel_line_a) : 0;
 
             ImGui::Spacing();
-            ImGui::InputTextMultiline("##note", st.note_buf, sizeof(st.note_buf), ImVec2(-1, 46));
-            if (ImGui::Button("Annotate Function")) {
-                Annotation an = {};
-                an.fn_idx = n.row_idx; an.struct_idx = INDEX_INVALID_IDX;
-                an.field_idx = INDEX_INVALID_IDX; an.edge_idx = -1; an.level = 2;
-                snprintf(an.note, sizeof(an.note), "%s", st.note_buf);
-                add_or_update_annotation(st, an);
-                st.note_buf[0] = '\0';
+            if (has_line_sel) {
+                ImGui::TextColored(ImVec4(0.55f, 0.82f, 1.0f, 1.0f), "Lines %u-%u:", ls, le);
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Clear range")) { st.sel_line_a = st.sel_line_b = 0; }
+            }
+            if (ImGui::Button("Explain"))
+                viewer_add_note(st, st.selected_node, -1, INDEX_INVALID_IDX,
+                                has_line_sel ? "Explain what these lines do and why."
+                                             : "Explain what this function does and why.",
+                                INDEX_INVALID_IDX, ls, le);
+            ImGui::SameLine();
+            if (ImGui::Button("Why?"))
+                viewer_add_note(st, st.selected_node, -1, INDEX_INVALID_IDX,
+                                has_line_sel ? "Why is this written this way?"
+                                             : "Why is this function called / implemented this way?",
+                                INDEX_INVALID_IDX, ls, le);
+            ImGui::SameLine();
+            if (ImGui::Button("Bugs?"))
+                viewer_add_note(st, st.selected_node, -1, INDEX_INVALID_IDX,
+                                "Check for bugs, memory/resource leaks, UB, or missed edge cases here.",
+                                INDEX_INVALID_IDX, ls, le);
+            ImGui::SameLine();
+            if (ImGui::Button("Refactor"))
+                viewer_add_note(st, st.selected_node, -1, INDEX_INVALID_IDX,
+                                "Can this be simplified, decomposed, or refactored more cleanly?",
+                                INDEX_INVALID_IDX, ls, le);
+            if (n.is_unused) {
+                if (ImGui::Button("Why unused?"))
+                    viewer_add_note(st, st.selected_node, -1, INDEX_INVALID_IDX,
+                                    "Why is this unused, and is it safe to delete or is it dead/missing wiring?",
+                                    INDEX_INVALID_IDX, ls, le);
+                ImGui::SameLine();
+            }
+            if ((size_t)st.selected_node < st.node_changed.size() && st.node_changed[st.selected_node]) {
+                if (ImGui::Button("Review diff"))
+                    viewer_add_note(st, st.selected_node, -1, INDEX_INVALID_IDX,
+                                    "Review the recent changes here for bugs or unintended side effects.",
+                                    INDEX_INVALID_IDX, ls, le);
+                ImGui::SameLine();
+            }
+            if (ImGui::Button("Custom Note..."))
+                viewer_open_note_popup(st, st.selected_node, -1, INDEX_INVALID_IDX, INDEX_INVALID_IDX, ls, le);
+            if (node_has_any_notes(st, st.selected_node)) {
+                ImGui::SameLine();
+                if (ImGui::Button("Clear Notes"))
+                    viewer_clear_node_notes(st, st.selected_node);
             }
         }
     } else if (st.selected_edge >= 0 && (uint32_t)st.selected_edge < st.idx.edge_count) {
         const EdgeRow &ed = st.idx.edges[st.selected_edge];
-        ImGui::TextColored(ImVec4(0.95f, 0.65f, 0.45f, 1.0f), "Edge: %s -> %s", edge_kind_name(ed.kind), ed.target_name);
-        ImGui::InputTextMultiline("##note", st.note_buf, sizeof(st.note_buf), ImVec2(-1, 56));
-        if (ImGui::Button("Annotate Edge")) {
-            Annotation an = {};
-            an.fn_idx = INDEX_INVALID_IDX; an.struct_idx = INDEX_INVALID_IDX;
-            an.field_idx = INDEX_INVALID_IDX; an.edge_idx = st.selected_edge; an.level = 1;
-            snprintf(an.note, sizeof(an.note), "%s", st.note_buf);
-            add_or_update_annotation(st, an);
-            st.note_buf[0] = '\0';
+        const char *from_fn = (ed.from_fn < st.idx.function_count) ? st.idx.funcs[ed.from_fn].name : "?";
+        ImGui::TextColored(edge_kind_color_v4(ed.kind), "Edge: %s", edge_kind_name(ed.kind));
+        ImGui::SameLine();
+        ImGui::Text("%s -> %s", from_fn, ed.target_name);
+        if (ed.from_fn < st.idx.function_count) {
+            const FuncRow &ff = st.idx.funcs[ed.from_fn];
+            ImGui::TextDisabled("%s:%u", ff.file_sid, ed.line);
+            if (ed.line > 0) {
+                uint32_t s_ln = (ed.line > 4) ? (ed.line - 4) : 1;
+                draw_real_source_box(st, ff.file_idx, ed.from_fn, s_ln, ed.line + 4, 175.0f, false);
+            }
+        }
+        ImGui::Spacing();
+        if (ImGui::Button("Explain"))
+            viewer_add_note(st, -1, st.selected_edge, INDEX_INVALID_IDX, "Explain this interaction and why it happens here.");
+        ImGui::SameLine();
+        if (ImGui::Button("Why?"))
+            viewer_add_note(st, -1, st.selected_edge, INDEX_INVALID_IDX, "Why does this call/access happen here?");
+        ImGui::SameLine();
+        if (ImGui::Button("Custom Note..."))
+            viewer_open_note_popup(st, -1, st.selected_edge);
+        bool has_en = false;
+        for (const auto &an : st.annotations) if (an.edge_idx == st.selected_edge) { has_en = true; break; }
+        if (has_en) {
+            ImGui::SameLine();
+            if (ImGui::Button("Clear Notes")) {
+                st.annotations.erase(
+                    std::remove_if(st.annotations.begin(), st.annotations.end(),
+                                   [&](const Annotation &an) { return an.edge_idx == st.selected_edge; }),
+                    st.annotations.end());
+                viewer_rebuild_prompt(st);
+            }
         }
     } else {
         int unused_cnt = 0;
         for (const auto &n : st.nodes) if (n.is_unused) unused_cnt++;
-        ImGui::TextDisabled("Codebase Overview");
+        ImGui::TextDisabled("Codebase Overview  (Right-click any node/edge to annotate)");
         ImGui::Text("%u files  |  %u structs  |  %u funcs (%d unused)",
                     st.idx.file_count, st.idx.struct_count, st.idx.function_count, unused_cnt);
         ImGui::Spacing();
@@ -376,32 +947,83 @@ void viewer_draw_inspector(ViewerState &st) {
         }
         ImGui::Spacing();
 
-        ImGui::TextDisabled("Key Structs (by size):");
         std::vector<int> s_nodes;
         for (size_t i = 0; i < st.nodes.size(); i++)
             if (st.nodes[i].is_struct) s_nodes.push_back((int)i);
-        std::sort(s_nodes.begin(), s_nodes.end(), [&](int a, int b) {
-            return st.idx.structs[st.nodes[a].row_idx].size_bytes > st.idx.structs[st.nodes[b].row_idx].size_bytes;
-        });
-        ImGui::BeginChild("##top_structs", ImVec2(0, 220), true);
-        for (size_t k = 0; k < std::min<size_t>(s_nodes.size(), 12); k++) {
-            int ni = s_nodes[k];
-            const StructRow &sr = st.idx.structs[st.nodes[ni].row_idx];
-            char bstr[32];
-            viewer_format_bytes(sr.size_bytes, bstr, sizeof(bstr));
-            ImGui::PushID(ni + 40000);
-            if (ImGui::SmallButton(sr.name)) viewer_select_node(st, ni, true);
-            ImGui::SameLine();
-            ImGui::TextDisabled("%s | %u fields", bstr, sr.field_count);
-            ImGui::PopID();
+        if (!s_nodes.empty()) {
+            ImGui::TextDisabled("Key Structs (by size):");
+            std::sort(s_nodes.begin(), s_nodes.end(), [&](int a, int b) {
+                return st.idx.structs[st.nodes[a].row_idx].size_bytes > st.idx.structs[st.nodes[b].row_idx].size_bytes;
+            });
+            ImGui::BeginChild("##top_structs", ImVec2(0, 220), true);
+            for (size_t k = 0; k < std::min<size_t>(s_nodes.size(), 12); k++) {
+                int ni = s_nodes[k];
+                const StructRow &sr = st.idx.structs[st.nodes[ni].row_idx];
+                char bstr[32];
+                viewer_format_bytes(sr.size_bytes, bstr, sizeof(bstr));
+                ImGui::PushID(ni + 40000);
+                if (ImGui::SmallButton(sr.name)) viewer_select_node(st, ni, true);
+                ImGui::SameLine();
+                ImGui::TextDisabled("%s | %u fields", bstr, sr.field_count);
+                ImGui::PopID();
+            }
+            ImGui::EndChild();
+        } else if (st.view_mode == ViewMode::Codepath && !st.nodes.empty()) {
+            ImGui::TextDisabled("Codepath Functions (click to inspect, double-click on canvas to re-root):");
+            ImGui::BeginChild("##cp_fns", ImVec2(0, 220), true);
+            for (size_t i = 0; i < st.nodes.size(); i++) {
+                if (st.nodes[i].is_struct) continue;
+                ImGui::PushID((int)i + 45000);
+                if (ImGui::SmallButton(viewer_node_name(st, (int)i))) viewer_select_node(st, (int)i, true);
+                ImGui::SameLine();
+                ImGui::TextDisabled("depth %d | %dL", st.nodes[i].codepath_depth, st.nodes[i].loc);
+                ImGui::PopID();
+            }
+            ImGui::EndChild();
         }
-        ImGui::EndChild();
     }
 }
 
 void viewer_draw_prompt_tray(ViewerState &st) {
+    ImGui::Spacing();
     ImGui::Separator();
-    ImGui::Text("Annotations (%zu)  |  ~%ld tokens", st.annotations.size(), st.prompt_tokens);
+    ImGui::Spacing();
+
+    /* Prominent bottom Pack & Copy action bar + bulk Clear All */
+    float avail_w = ImGui::GetContentRegionAvail().x;
+    float clear_w = st.annotations.empty() ? 0.0f : 86.0f;
+    float pack_w = std::max(120.0f, avail_w - (clear_w > 0.0f ? clear_w + 8.0f : 0.0f));
+
+    char pack_lbl[96];
+    snprintf(pack_lbl, sizeof(pack_lbl), "Pack & Copy Prompt (%zu | ~%ld tok)  [Ctrl+C]",
+             st.annotations.size(), st.prompt_tokens);
+
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.19f, 0.42f, 0.68f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.50f, 0.80f, 1.0f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.15f, 0.35f, 0.58f, 1.0f));
+    if (ImGui::Button(pack_lbl, ImVec2(pack_w, 30.0f))) {
+        viewer_rebuild_prompt(st);
+        if (!st.packed_prompt.empty()) {
+            int ok = (SDL_SetClipboardText(st.packed_prompt.c_str()) == 0);
+            st.status_msg = ok ? "Copied prompt to clipboard" : "Clipboard copy failed";
+            st.status_time = ImGui::GetTime();
+        } else {
+            st.status_msg = "No notes to pack (right-click any node/edge)";
+            st.status_time = ImGui::GetTime();
+        }
+    }
+    ImGui::PopStyleColor(3);
+
+    if (!st.annotations.empty()) {
+        ImGui::SameLine();
+        if (ImGui::Button("Clear All", ImVec2(clear_w, 30.0f))) {
+            viewer_clear_all_notes(st);
+        }
+    }
+    ImGui::Checkbox("Auto-copy clipboard on note", &st.auto_copy_prompt);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Automatically copy packed prompt to clipboard whenever you add or edit a note");
+
+    ImGui::Spacing();
     int remove_idx = -1;
     for (size_t i = 0; i < st.annotations.size(); i++) {
         const Annotation &an = st.annotations[i];
@@ -409,17 +1031,29 @@ void viewer_draw_prompt_tray(ViewerState &st) {
         if (ImGui::SmallButton("x")) remove_idx = (int)i;
         ImGui::SameLine();
         if (an.field_idx != INDEX_INVALID_IDX && an.field_idx < st.idx.field_count)
-            ImGui::Text("%s: %s", st.idx.fields[an.field_idx].sid, an.note);
-        else if (an.struct_idx != INDEX_INVALID_IDX && an.struct_idx < st.idx.struct_count)
-            ImGui::Text("struct %s: %s", st.idx.structs[an.struct_idx].name, an.note);
-        else if (an.fn_idx != INDEX_INVALID_IDX && an.fn_idx < st.idx.function_count)
-            ImGui::Text("fn %s: %s", st.idx.funcs[an.fn_idx].name, an.note);
-        else if (an.edge_idx >= 0)
-            ImGui::Text("edge #%d: %s", an.edge_idx, an.note);
+            ImGui::TextWrapped("%s: %s", st.idx.fields[an.field_idx].sid, an.note);
+        else if (an.file_idx != INDEX_INVALID_IDX && an.file_idx < st.idx.file_count) {
+            const char *p = st.idx.files[an.file_idx].path;
+            const char *sl = strrchr(p, '/');
+            ImGui::TextWrapped("file %s: %s", sl ? sl + 1 : p, an.note);
+        } else if (an.struct_idx != INDEX_INVALID_IDX && an.struct_idx < st.idx.struct_count)
+            ImGui::TextWrapped("struct %s: %s", st.idx.structs[an.struct_idx].name, an.note);
+        else if (an.fn_idx != INDEX_INVALID_IDX && an.fn_idx < st.idx.function_count) {
+            if (an.line_start > 0 && an.line_end >= an.line_start)
+                ImGui::TextWrapped("fn %s:%u-%u: %s", st.idx.funcs[an.fn_idx].name, an.line_start, an.line_end, an.note);
+            else
+                ImGui::TextWrapped("fn %s: %s", st.idx.funcs[an.fn_idx].name, an.note);
+        } else if (an.edge_idx >= 0 && (uint32_t)an.edge_idx < st.idx.edge_count) {
+            const EdgeRow &ed = st.idx.edges[an.edge_idx];
+            const char *fn = (ed.from_fn < st.idx.function_count) ? st.idx.funcs[ed.from_fn].name : "?";
+            ImGui::TextWrapped("%s %s->%s: %s", edge_kind_name(ed.kind), fn, ed.target_name, an.note);
+        } else if (an.edge_idx >= 0)
+            ImGui::TextWrapped("edge #%d: %s", an.edge_idx, an.note);
         ImGui::PopID();
     }
     if (remove_idx >= 0) {
         st.annotations.erase(st.annotations.begin() + remove_idx);
         viewer_rebuild_prompt(st);
+        sync_clipboard_if_auto(st);
     }
 }

@@ -317,6 +317,7 @@ bool viewer_node_in_active_target(const ViewerState &st, int node_idx) {
 }
 
 bool viewer_container_in_active_target(const ViewerState &st, const ContainerBox &c) {
+    if (st.view_mode == ViewMode::Codepath) return true;
     if (st.active_target < 0 || st.active_target >= (int)st.targets.size()) return true;
     const BuildTarget &bt = st.targets[st.active_target];
     if (c.is_struct_container) {

@@ -62,6 +62,9 @@ typedef struct {
     uint32_t fn_idx;      /* annotated function, or INDEX_INVALID_IDX */
     uint32_t struct_idx;  /* annotated struct (field annots set field_idx) */
     uint32_t field_idx;
+    uint32_t file_idx;    /* annotated file/module, or INDEX_INVALID_IDX */
+    uint32_t line_start;  /* optional exact line range start (0 = whole symbol) */
+    uint32_t line_end;    /* optional exact line range end (0 = whole symbol) */
     int32_t  edge_idx;    /* annotated edge, -1 = none */
     char     note[512];   /* user note, may be "" */
     int      level;       /* 0=signature 1=port skeleton 2=full body */

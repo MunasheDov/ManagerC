@@ -4,13 +4,17 @@
 #include "imgui_impl_opengl3.h"
 #include <SDL.h>
 #include <SDL_opengl.h>
+#include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -64,75 +68,115 @@ static std::string shell_quote(const std::string &s) {
     return out;
 }
 
-static bool index_directory(const char *argv0, const std::string &dir_str, std::string &out_marshal) {
+static bool skip_scan_dir(const fs::path &root_dir, const std::string &name) {
+    if (name == ".git" || name == "build" || name == "bin" ||
+        name == "third_party" || name == "node_modules") return true;
+    std::error_code ec;
+    if (name == "samples" && fs::is_directory(root_dir / "src", ec)) return true;
+    return false;
+}
+
+static bool is_index_fresh(const fs::path &dir, const fs::path &marshal_path) {
+    std::error_code ec;
+    if (!fs::exists(marshal_path, ec) || fs::file_size(marshal_path, ec) < 2048) return false;
+    auto idx_time = fs::last_write_time(marshal_path, ec);
+    if (ec) return false;
+    for (auto it = fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied, ec);
+         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        if (it->is_directory(ec)) {
+            if (skip_scan_dir(dir, it->path().filename().string())) it.disable_recursion_pending();
+            continue;
+        }
+        if (it->is_regular_file(ec)) {
+            std::string ext = it->path().extension().string();
+            if (ext == ".c" || ext == ".cpp" || ext == ".cc" || ext == ".cxx" ||
+                ext == ".h" || ext == ".hpp" ||
+                ext == ".asm" || ext == ".inc" || ext == ".s" || ext == ".S" ||
+                ext == ".uasm" || ext == ".py") {
+                auto ft = it->last_write_time(ec);
+                if (!ec && ft > idx_time) return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool build_introspect_cmd(const char *argv0, const std::string &dir_str,
+                                 const std::string &out_marshal, std::string &out_cmd, int &out_total_tus) {
     fs::path dir = fs::weakly_canonical(fs::path(dir_str));
     fs::path exe_dir = fs::weakly_canonical(fs::path(argv0)).parent_path();
     fs::path introspect_bin = exe_dir / "introspect";
     if (!fs::exists(introspect_bin)) introspect_bin = "introspect";
 
-    out_marshal = (dir / "codebase_index.marshal").string();
-
-    /* Prefer compile_commands.json if present */
+    out_total_tus = 0;
     fs::path cc_json = dir / "compile_commands.json";
     if (!fs::exists(cc_json)) cc_json = dir / "build" / "compile_commands.json";
 
-    std::string cmd;
     if (fs::exists(cc_json)) {
-        cmd = shell_quote(introspect_bin.string()) + " " + shell_quote(cc_json.string())
-            + " " + shell_quote(out_marshal) + " --src-root " + shell_quote(dir.string());
-    } else {
-        std::vector<std::string> c_files;
-        auto skip_dir = [&](const std::string &name) {
-            if (name == ".git" || name == "build" || name == "bin" ||
-                name == "third_party" || name == "node_modules") return true;
-            if (name == "samples" && fs::is_directory(dir / "src")) return true;
-            return false;
-        };
-        for (auto it = fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied);
-             it != fs::recursive_directory_iterator(); ++it) {
-            if (it->is_directory()) {
-                if (skip_dir(it->path().filename().string())) it.disable_recursion_pending();
-                continue;
-            }
-            if (it->is_regular_file()) {
-                std::string ext = it->path().extension().string();
-                if (ext == ".c" || ext == ".cpp" || ext == ".cc") {
-                    c_files.push_back(it->path().string());
-                }
-            }
-        }
-        if (c_files.empty()) {
-            fprintf(stderr, "viewer: no C/C++ source files found in '%s'\n", dir.c_str());
-            return false;
-        }
-        cmd = shell_quote(introspect_bin.string()) + " --files";
-        for (const auto &f : c_files) cmd += " " + shell_quote(f);
-        cmd += " --out " + shell_quote(out_marshal);
-        cmd += " --src-root " + shell_quote(dir.string());
-        /* Auto-discover include directories (top-level subdirs + third_party subdirs) */
-        std::vector<std::string> inc_dirs;
-        auto add_inc = [&](const fs::path &p) {
-            if (fs::is_directory(p)) inc_dirs.push_back(p.string());
-        };
-        add_inc(dir);
-        for (const auto &ent : fs::directory_iterator(dir, fs::directory_options::skip_permission_denied)) {
-            if (!ent.is_directory()) continue;
-            std::string name = ent.path().filename().string();
-            if (name == ".git" || name == "build" || name == "bin" || name == "node_modules") continue;
-            add_inc(ent.path());
-            if (name == "third_party" || name == "src") {
-                for (const auto &sub : fs::directory_iterator(ent.path(), fs::directory_options::skip_permission_denied)) {
-                    if (sub.is_directory()) {
-                        add_inc(sub.path());
-                        if (fs::is_directory(sub.path() / "backends")) add_inc(sub.path() / "backends");
-                    }
-                }
-            }
-        }
-        for (const auto &id : inc_dirs) cmd += " " + shell_quote("-I" + id);
-        if (fs::is_directory("/usr/include/SDL2")) cmd += " -I/usr/include/SDL2";
+        out_cmd = shell_quote(introspect_bin.string()) + " " + shell_quote(cc_json.string())
+                + " " + shell_quote(out_marshal) + " --src-root " + shell_quote(dir.string());
+        return true;
     }
 
+    std::vector<std::string> src_files, h_files;
+    for (auto it = fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied);
+         it != fs::recursive_directory_iterator(); ++it) {
+        if (it->is_directory()) {
+            if (skip_scan_dir(dir, it->path().filename().string())) it.disable_recursion_pending();
+            continue;
+        }
+        if (it->is_regular_file()) {
+            std::string ext = it->path().extension().string();
+            if (ext == ".c" || ext == ".cpp" || ext == ".cc" || ext == ".cxx" ||
+                ext == ".asm" || ext == ".inc" || ext == ".s" || ext == ".S" ||
+                ext == ".uasm" || ext == ".py") {
+                src_files.push_back(it->path().string());
+            } else if (ext == ".h" || ext == ".hpp") {
+                h_files.push_back(it->path().string());
+            }
+        }
+    }
+    if (src_files.empty()) src_files = std::move(h_files);
+    if (src_files.empty()) {
+        fprintf(stderr, "viewer: no supported source files found in '%s'\n", dir.c_str());
+        return false;
+    }
+    out_total_tus = (int)src_files.size();
+    out_cmd = shell_quote(introspect_bin.string()) + " --files";
+    for (const auto &f : src_files) out_cmd += " " + shell_quote(f);
+    out_cmd += " --out " + shell_quote(out_marshal);
+    out_cmd += " --src-root " + shell_quote(dir.string());
+
+    std::vector<std::string> inc_dirs;
+    auto add_inc = [&](const fs::path &p) {
+        if (fs::is_directory(p)) inc_dirs.push_back(p.string());
+    };
+    add_inc(dir);
+    for (const auto &ent : fs::directory_iterator(dir, fs::directory_options::skip_permission_denied)) {
+        if (!ent.is_directory()) continue;
+        std::string name = ent.path().filename().string();
+        if (name == ".git" || name == "build" || name == "bin" || name == "node_modules") continue;
+        add_inc(ent.path());
+        if (name == "third_party" || name == "src") {
+            for (const auto &sub : fs::directory_iterator(ent.path(), fs::directory_options::skip_permission_denied)) {
+                if (sub.is_directory()) {
+                    add_inc(sub.path());
+                    if (fs::is_directory(sub.path() / "backends")) add_inc(sub.path() / "backends");
+                }
+            }
+        }
+    }
+    for (const auto &id : inc_dirs) out_cmd += " " + shell_quote("-I" + id);
+    if (fs::is_directory("/usr/include/SDL2")) out_cmd += " -I/usr/include/SDL2";
+    return true;
+}
+
+static bool index_directory_sync(const char *argv0, const std::string &dir_str, std::string &out_marshal) {
+    fs::path dir = fs::weakly_canonical(fs::path(dir_str));
+    out_marshal = (dir / "codebase_index.marshal").string();
+    std::string cmd;
+    int total_tus = 0;
+    if (!build_introspect_cmd(argv0, dir_str, out_marshal, cmd, total_tus)) return false;
     printf("viewer: indexing %s ...\n", dir.c_str());
     int rc = std::system(cmd.c_str());
     if (rc != 0) {
@@ -141,6 +185,90 @@ static bool index_directory(const char *argv0, const std::string &dir_str, std::
     }
     return true;
 }
+
+struct BgIndexer {
+    std::thread worker;
+    std::atomic<bool> running{false};
+    std::atomic<bool> finished{false};
+    std::atomic<bool> ok{false};
+    std::atomic<int> done{0};
+    std::atomic<int> total{0};
+    std::mutex mu;
+    std::string target_dir;
+    std::string final_marshal;
+    std::string err;
+
+    void join_if_needed() {
+        if (worker.joinable()) worker.join();
+    }
+
+    ~BgIndexer() { join_if_needed(); }
+
+    bool start(const char *argv0, const std::string &dir_str) {
+        if (running.load()) return false;
+        join_if_needed();
+        fs::path dir = fs::weakly_canonical(fs::path(dir_str));
+        std::string final_p = (dir / "codebase_index.marshal").string();
+        std::string tmp_p = final_p + ".tmp";
+        std::string cmd;
+        int total_tus = 0;
+        if (!build_introspect_cmd(argv0, dir_str, tmp_p, cmd, total_tus)) return false;
+
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            target_dir = dir.string();
+            final_marshal = final_p;
+            err.clear();
+        }
+        done.store(0);
+        total.store(total_tus);
+        ok.store(false);
+        finished.store(false);
+        running.store(true);
+
+        worker = std::thread([this, cmd, tmp_p, final_p]() {
+            std::string full_cmd = cmd + " 2>/dev/null";
+            FILE *fp = popen(full_cmd.c_str(), "r");
+            if (!fp) {
+                std::lock_guard<std::mutex> lk(mu);
+                err = "Failed to spawn introspect";
+                ok.store(false);
+                running.store(false);
+                finished.store(true);
+                return;
+            }
+            char line[512];
+            while (fgets(line, sizeof(line), fp)) {
+                int d = 0, t = 0;
+                if (sscanf(line, "introspect: progress %d/%d", &d, &t) == 2) {
+                    done.store(d);
+                    total.store(t);
+                }
+            }
+            int rc = pclose(fp);
+            if (rc == 0) {
+                std::error_code ec;
+                fs::rename(tmp_p, final_p, ec);
+                if (ec) {
+                    std::lock_guard<std::mutex> lk(mu);
+                    err = "Failed to install index: " + ec.message();
+                    ok.store(false);
+                } else {
+                    ok.store(true);
+                }
+            } else {
+                std::error_code ec;
+                fs::remove(tmp_p, ec);
+                std::lock_guard<std::mutex> lk(mu);
+                err = "introspect failed (exit " + std::to_string(rc) + ")";
+                ok.store(false);
+            }
+            running.store(false);
+            finished.store(true);
+        });
+        return true;
+    }
+};
 
 static int run_headless_check(ViewerState &st) {
     viewer_build_layout(st);
@@ -154,6 +282,7 @@ static int run_headless_check(ViewerState &st) {
     an.fn_idx = st.idx.function_count > 0 ? 0 : INDEX_INVALID_IDX;
     an.struct_idx = INDEX_INVALID_IDX;
     an.field_idx = INDEX_INVALID_IDX;
+    an.file_idx = INDEX_INVALID_IDX;
     an.edge_idx = -1;
     an.level = 1;
     snprintf(an.note, sizeof(an.note), "check prompt packing");
@@ -184,20 +313,10 @@ static void update_window_title(SDL_Window *window, const ViewerState &st) {
     SDL_SetWindowTitle(window, title.c_str());
 }
 
-static bool open_project_or_index(ViewerState &st, const char *argv0, const std::string &target_path,
+static bool load_index_into_state(ViewerState &st, const std::string &index_path,
+                                  const std::string &recent_entry,
                                   SDL_Window *window, float canvas_w, float canvas_h,
                                   bool record_recent, std::string &out_err) {
-    std::error_code ec;
-    std::string index_path = target_path;
-    if (fs::is_directory(target_path, ec)) {
-        std::string generated;
-        if (!index_directory(argv0, target_path, generated)) {
-            out_err = "Failed to index directory: " + target_path;
-            return false;
-        }
-        index_path = generated;
-    }
-
     CodebaseIndex next_idx = {};
     char err[256] = {};
     if (!core_load_index(index_path.c_str(), &next_idx, err, sizeof(err))) {
@@ -208,12 +327,14 @@ static bool open_project_or_index(ViewerState &st, const char *argv0, const std:
     core_free(&st.idx);
     st.idx = next_idx;
     st.index_path = index_path;
+    st.file_includes.clear();
 
     /* Reset transient per-codebase UI state */
     st.selected_node = -1;
     st.focused_node = -1;
     st.selected_edge = -1;
     st.selected_sid.clear();
+    st.recent_sids.clear();
     st.breadcrumbs.clear();
     st.pinned_nodes.clear();
     st.orphaned_pins = 0;
@@ -226,6 +347,7 @@ static bool open_project_or_index(ViewerState &st, const char *argv0, const std:
     st.prompt_tokens = 0;
     st.active_target = -1;
     st.hide_out_of_target = false;
+    st.codepath_root_fn = INDEX_INVALID_IDX;
     st.note_buf[0] = '\0';
     st.note_field_idx = INDEX_INVALID_IDX;
 
@@ -235,8 +357,61 @@ static bool open_project_or_index(ViewerState &st, const char *argv0, const std:
         viewer_fit_view(st, canvas_w, canvas_h);
     }
     update_window_title(window, st);
-    if (record_recent) viewer_add_recent(st, target_path);
+    if (record_recent && !recent_entry.empty()) viewer_add_recent(st, recent_entry);
     return true;
+}
+
+static bool open_project_or_index(ViewerState &st, const char *argv0, const std::string &target_path,
+                                  BgIndexer *bg, bool force_reindex,
+                                  SDL_Window *window, float canvas_w, float canvas_h,
+                                  bool record_recent, std::string &out_err) {
+    std::error_code ec;
+    if (fs::is_directory(target_path, ec)) {
+        fs::path dir = fs::weakly_canonical(fs::path(target_path), ec);
+        if (ec) dir = fs::path(target_path);
+        st.project_dir = dir.string();
+        fs::path cached_marshal = dir / "codebase_index.marshal";
+
+        /* Fast path: if index exists and is newer than all source/header files, load in <30ms! */
+        if (!force_reindex && is_index_fresh(dir, cached_marshal)) {
+            return load_index_into_state(st, cached_marshal.string(), dir.string(),
+                                         window, canvas_w, canvas_h, record_recent, out_err);
+        }
+
+        /* Interactive async path: never freeze the UI! */
+        if (bg) {
+            bool had_cached = fs::exists(cached_marshal, ec) && fs::file_size(cached_marshal, ec) >= 64;
+            if (had_cached) {
+                std::string ignore_err;
+                load_index_into_state(st, cached_marshal.string(), dir.string(),
+                                      window, canvas_w, canvas_h, record_recent, ignore_err);
+            } else if (record_recent) {
+                viewer_add_recent(st, dir.string());
+            }
+            if (!bg->start(argv0, dir.string())) {
+                out_err = "No C/C++ source files found in " + dir.string();
+                return had_cached;
+            }
+            st.bg_indexing = true;
+            st.bg_index_done = 0;
+            st.bg_index_total = bg->total.load();
+            st.bg_index_label = dir.filename().string();
+            return true;
+        }
+
+        /* Synchronous path (--headless-check / --script) */
+        std::string generated;
+        if (!index_directory_sync(argv0, dir.string(), generated)) {
+            out_err = "Failed to index directory: " + dir.string();
+            return false;
+        }
+        return load_index_into_state(st, generated, dir.string(),
+                                     window, canvas_w, canvas_h, record_recent, out_err);
+    }
+
+    st.project_dir = fs::path(target_path).parent_path().string();
+    return load_index_into_state(st, target_path, target_path,
+                                 window, canvas_w, canvas_h, record_recent, out_err);
 }
 
 int main(int argc, char **argv) {
@@ -258,6 +433,7 @@ int main(int argc, char **argv) {
     }
 
     ViewerState st;
+    BgIndexer bg_indexer;
     viewer_load_recents(st);
 
     bool loaded_initial = false;
@@ -273,7 +449,8 @@ int main(int argc, char **argv) {
 
     if (!initial_target.empty()) {
         std::string load_err;
-        if (!open_project_or_index(st, argv[0], initial_target, nullptr, 0.0f, 0.0f,
+        BgIndexer *use_bg = (!headless_check && !script_path) ? &bg_indexer : nullptr;
+        if (!open_project_or_index(st, argv[0], initial_target, use_bg, false, nullptr, 0.0f, 0.0f,
                                    !headless_check && !script_path, load_err)) {
             fprintf(stderr, "viewer: %s\n", load_err.c_str());
             return 1;
@@ -326,7 +503,7 @@ int main(int argc, char **argv) {
     ImGui::CreateContext();
     ImGuiIO &io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-    ImGui::StyleColorsDark();
+    viewer_apply_prospero_theme();
 
     /* Bake 4 discrete crisp UI font sizes (11, 14, 18, 24px) + crisp monospace code font */
     const char *ui_fonts[] = {
@@ -365,6 +542,8 @@ int main(int argc, char **argv) {
 
     bool first_frame = true;
     bool running = true;
+    double last_watch_poll = 0.0;
+    bool watch_paused_on_err = false;
     while (running) {
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
@@ -373,9 +552,15 @@ int main(int argc, char **argv) {
             if (ev.type == SDL_KEYDOWN) {
                 SDL_Keycode k = ev.key.keysym.sym;
                 bool ctrl = (ev.key.keysym.mod & KMOD_CTRL) != 0;
-                if (k == SDLK_o && ctrl) {
+                bool shift = (ev.key.keysym.mod & KMOD_SHIFT) != 0;
+                if ((k == SDLK_k && ctrl) || (k == SDLK_p && ctrl && shift)) {
+                    viewer_request_command_palette(st);
+                } else if (k == SDLK_o && ctrl) {
                     viewer_request_open_dialog(st);
-                } else if (!io.WantTextInput && !st.open_dialog_shown) {
+                } else if (k == SDLK_r && ctrl) {
+                    st.reindex_requested = true;
+                } else if (!io.WantTextInput && !st.open_dialog_shown && !st.cmd_palette_shown &&
+                           !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
                     if (k == SDLK_ESCAPE) {
                         if (st.focused_node >= 0 || st.selected_node >= 0) {
                             st.focused_node = -1;
@@ -392,6 +577,11 @@ int main(int argc, char **argv) {
                         viewer_fit_view(st, (float)w - 440.0f, (float)h - 60.0f);
                     } else if (k == SDLK_2) {
                         st.view_mode = ViewMode::StructPrimacy;
+                        viewer_build_layout(st);
+                        int w, h; SDL_GetWindowSize(window, &w, &h);
+                        viewer_fit_view(st, (float)w - 440.0f, (float)h - 60.0f);
+                    } else if (k == SDLK_3) {
+                        st.view_mode = ViewMode::Codepath;
                         viewer_build_layout(st);
                         int w, h; SDL_GetWindowSize(window, &w, &h);
                         viewer_fit_view(st, (float)w - 440.0f, (float)h - 60.0f);
@@ -446,16 +636,92 @@ int main(int argc, char **argv) {
         ImGui::EndChild();
 
         viewer_draw_open_dialog(st);
+        viewer_draw_command_palette(st, canvas_w, canvas_h);
+        viewer_draw_note_popup(st);
+
+        /* Non-blocking background indexing progress overlay */
+        if (st.bg_indexing) {
+            st.bg_index_done = bg_indexer.done.load();
+            st.bg_index_total = bg_indexer.total.load();
+            ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + canvas_w * 0.5f, vp->Pos.y + 62.0f),
+                                    ImGuiCond_Always, ImVec2(0.5f, 0.0f));
+            ImGui::Begin("##bg_idx_banner", nullptr,
+                         ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                         ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav |
+                         ImGuiWindowFlags_NoSavedSettings);
+            float frac = (st.bg_index_total > 0)
+                       ? std::min(1.0f, (float)st.bg_index_done / (float)st.bg_index_total)
+                       : 0.0f;
+            char pbuf[128];
+            if (st.bg_index_total > 0)
+                snprintf(pbuf, sizeof(pbuf), "Indexing %s... (%d / %d TUs)", st.bg_index_label.c_str(), st.bg_index_done, st.bg_index_total);
+            else
+                snprintf(pbuf, sizeof(pbuf), "Indexing %s...", st.bg_index_label.c_str());
+            ImGui::TextUnformatted(pbuf);
+            ImGui::ProgressBar(frac, ImVec2(260.0f, 8.0f), "");
+            ImGui::End();
+        }
 
         ImGui::End();
         ImGui::PopStyleVar(2);
+
+        /* Check if background indexer finished and hot-swap cleanly */
+        if (st.bg_indexing && bg_indexer.finished.load()) {
+            bg_indexer.join_if_needed();
+            st.bg_indexing = false;
+            if (bg_indexer.ok.load()) {
+                std::string final_m, tdir;
+                {
+                    std::lock_guard<std::mutex> lk(bg_indexer.mu);
+                    final_m = bg_indexer.final_marshal;
+                    tdir = bg_indexer.target_dir;
+                }
+                std::string load_err;
+                if (load_index_into_state(st, final_m, tdir, window, canvas_w, canvas_h, !script_path, load_err)) {
+                    st.status_msg = "Indexed " + st.bg_index_label;
+                    st.status_time = ImGui::GetTime();
+                    watch_paused_on_err = false;
+                } else {
+                    st.status_msg = load_err;
+                    st.status_time = ImGui::GetTime();
+                    watch_paused_on_err = true;
+                }
+            } else {
+                std::lock_guard<std::mutex> lk(bg_indexer.mu);
+                st.status_msg = bg_indexer.err.empty() ? "Indexing failed" : bg_indexer.err;
+                st.status_time = ImGui::GetTime();
+                watch_paused_on_err = true;
+            }
+        }
+
+        if (st.reindex_requested && !st.bg_indexing && !st.project_dir.empty()) {
+            st.reindex_requested = false;
+            watch_paused_on_err = false;
+            std::string load_err;
+            open_project_or_index(st, argv[0], st.project_dir, script_path ? nullptr : &bg_indexer, true,
+                                  window, canvas_w, canvas_h, false, load_err);
+        }
+
+        /* Lightweight non-blocking file watcher: auto-reindex + refresh git diff when files change on disk */
+        if (st.auto_watch && !watch_paused_on_err && !script_path && !st.bg_indexing && !st.project_dir.empty() && !st.index_path.empty()) {
+            double now = ImGui::GetTime();
+            if (now - last_watch_poll > 1.5) {
+                last_watch_poll = now;
+                if (!is_index_fresh(fs::path(st.project_dir), fs::path(st.index_path))) {
+                    std::string load_err;
+                    open_project_or_index(st, argv[0], st.project_dir, &bg_indexer, true,
+                                          window, canvas_w, canvas_h, false, load_err);
+                }
+            }
+        }
 
         if (!st.pending_open_path.empty()) {
             std::string req = st.pending_open_path;
             st.pending_open_path.clear();
             std::string load_err;
-            if (open_project_or_index(st, argv[0], req, window, canvas_w, canvas_h, !script_path, load_err)) {
-                st.status_msg = "Opened " + req;
+            if (open_project_or_index(st, argv[0], req, script_path ? nullptr : &bg_indexer, false,
+                                      window, canvas_w, canvas_h, !script_path, load_err)) {
+                st.status_msg = st.bg_indexing ? ("Indexing " + st.bg_index_label + "...") : ("Opened " + req);
                 st.status_time = ImGui::GetTime();
             } else {
                 st.status_msg = load_err;
@@ -491,7 +757,9 @@ int main(int argc, char **argv) {
                         fprintf(stderr, "viewer: failed to save screenshot %s\n", out_png.c_str());
                 } else if (cmd == "mode") {
                     std::string m; iss >> m;
-                    st.view_mode = (m == "struct") ? ViewMode::StructPrimacy : ViewMode::FileTU;
+                    if (m == "struct") st.view_mode = ViewMode::StructPrimacy;
+                    else if (m == "codepath") st.view_mode = ViewMode::Codepath;
+                    else st.view_mode = ViewMode::FileTU;
                     viewer_build_layout(st);
                     viewer_fit_view(st, canvas_w, canvas_h);
                 } else if (cmd == "target") {
@@ -510,7 +778,7 @@ int main(int argc, char **argv) {
                     viewer_fit_view(st, canvas_w, canvas_h);
                 } else if (cmd == "zoom") {
                     float z = 1.0f; iss >> z;
-                    z = std::max(0.12f, std::min(2.5f, z));
+                    z = std::max(0.015f, std::min(3.0f, z));
                     st.cam.zoom = st.cam.target_zoom = z;
                     st.cam.easing = false;
                     if (st.selected_node >= 0 && st.selected_node < (int)st.nodes.size()) {
@@ -526,6 +794,26 @@ int main(int argc, char **argv) {
                             break;
                         }
                     }
+                } else if (cmd == "cmd_palette") {
+                    std::string rest;
+                    std::getline(iss, rest);
+                    size_t s = rest.find_first_not_of(" \t");
+                    viewer_request_command_palette(st, (s == std::string::npos) ? "" : rest.substr(s).c_str());
+                } else if (cmd == "add_note") {
+                    std::string sym, rest;
+                    iss >> sym;
+                    std::getline(iss, rest);
+                    size_t s = rest.find_first_not_of(" \t");
+                    std::string txt = (s == std::string::npos) ? "Explain" : rest.substr(s);
+                    for (size_t ni = 0; ni < st.nodes.size(); ni++) {
+                        if (sym == viewer_node_name(st, (int)ni)) {
+                            viewer_add_note(st, (int)ni, -1, INDEX_INVALID_IDX, txt.c_str());
+                            break;
+                        }
+                    }
+                } else if (cmd == "hover") {
+                    float cx = 0, cy = 0; iss >> cx >> cy;
+                    io.AddMousePosEvent(cx, cy);
                 } else if (cmd == "click") {
                     float cx = 0, cy = 0; iss >> cx >> cy;
                     io.AddMousePosEvent(cx, cy);
