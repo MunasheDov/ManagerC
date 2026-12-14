@@ -12,7 +12,10 @@
 2. **Low Coupling & Single-Source Retention:** One source of truth per concept (no mirrored scene graphs, no duplicate note stores; Unity `.asmdef` & `UnityEvent` map onto existing `ClusterHull` and `EDGE_CALLBACK` primitives with zero Unity-specific branches in `canvas.cpp`).
 3. **Caller-Owned Flow Control & Zero UI-Thread Blocking:** `SDL_WaitEventTimeout` owns the loop; zero `popen()`, `system()`, `.join()`, or synchronous `git`/filesystem scans on the UI thread.
 4. **Zero Compiler Warnings** (`-Wall -Wextra -Wno-unused-parameter -fno-exceptions -fno-rtti -fno-threadsafe-statics`) and **Refterm Cache Rule** (cache only at slow external API boundaries like `libclang`/`git`).
-5. **Milestone Gate:** Run `make -j$(nproc) && make test`, benchmark ManagerC + Ramshackle (wall time + peak RSS + Spall trace check), append to [perf_history.txt](perf_history.txt) with regression verdict, and commit.
+5. **Milestone Gate (Emery Berger *"Performance Matters"* Rigor):**
+   - Run `make -j$(nproc) && make test`.
+   - Run **`scripts/bench_gate.py` / `make bench`** (1 warmup + 5 measured runs) on ManagerC + Ramshackle, recording **median + IQR spread**, **peak RSS**, and **`perf stat` retired instructions** (immune to CPU turbo/cache-aliasing noise) into [perf_history.txt](perf_history.txt) with a regression verdict.
+   - Keep **Spall** (`make prof` / `mc_prof_dump`) for always-on UI frame-spike inspection, and use optional **`make prof-coz`** (`coz` causal profiler with `COZ_PROGRESS` points per TU in `introspect.c` and per frame/layout in `viewer`) when optimizing multi-threaded critical paths. Stay on `-O2` (optimize data layout & algorithms, not `-O3` noise). Commit after each milestone.
 
 ---
 
@@ -21,8 +24,11 @@
 **Objective:** Pay down accumulated complexity, shrink the codebase, and lock in multi-frontend test coverage *before* building new features on top of it.
 
 ### Key Deliverables
-1. **Multi-Frontend & `diff_contracts` Test Fixtures (`tests/`, `Makefile`):**
+1. **Multi-Frontend Test Fixtures & Agent Observability Sensors (`tests/`, `src/mc_dump.c`, `src/viewer/`):**
    - Expand `make test` beyond `packet_demo` with tiny, fast fixtures (~1 s total) for C++ methods, C#/Unity YAML, Python, ASM, and `diff_contracts` so Phases 0–5 are continuously guarded against regressions.
+   - **Deterministic Visual Collision & Readability Checker (`--audit-visual`, ~80 LOC):** Sweep screen-space AABBs emitted into `McDrawBucket` / `SdfRectInstance` + text calls across zoom levels (`0.05x`, `0.15x`, `0.35x`, `0.85x`) and views, reporting card-on-card overlaps, text-on-text collisions, text-outside-card overflows, and hidden/truncated title ratios in ~10 lines (catching visual regressions in ~200 tokens with zero screenshot parsing).
+   - **Auto-Logged Frame-Spike Watchdog (`~/.local/state/managerc/last_spikes.txt`):** Automatically log any interactive frame > `50 ms` (`timestamp, frame_ms, top_MC_PROF_SCOPE, view, lens, zoom, visible_cards, visible_edges`) alongside `last_run.spall`.
+   - **Indexer Fidelity Auditor (`bin/mc_dump --audit`):** Print top `unused` structs/funcs, all `MT` hazards + threads, parse-error counts, and zero-edge files in one command after every `introspect` change.
 2. **Remove `Codepath` & Unify `Structs` + `Classes` into `Types` (3 Main Views):**
    - Delete `ViewMode::Codepath`, `codepath_root_fn`/`codepath_max_depth`/`codepath_show_static`, `layout_mode_codepath`, and all `is_codepath` branches across `viewer_state.h`, `graph_layout.cpp`, `canvas.cpp`, `panels.cpp`, `command_palette.cpp`, and `main.cpp`.
    - Merge `ViewMode::StructPrimacy` and `ViewMode::Classes` into a single adaptive **`Types`** view (`ViewMode::Types`):
@@ -56,9 +62,13 @@
    - Persist per-project last camera position/zoom/view/lens + **atomic auto-save** for spatial notes/pins in `pins.marshal` (wired directly to Phase 0's `mc_undo` / `mc_redo`, removing the manual `Save Pins` button).
 3. **Clear, Human-Readable Lens Names:**
    - `Role` → **`Structure`**, `DiffStatus` → **`Changes`**, `ActivityHeat` → **`Hotspots`**, `AgeSediment` → **`Recency`**, `BlameAuthor` → **`Author`**, `Language` → **`Language`**.
-4. **Single Declarative Command Table (`McCmdSpec`, `raddbg` pattern) + Kill the Checkbox Mess:**
-   - Declare every user action (`Open`, `Re-index`, `Architecture`/`Types`/`Activity`, `Toggle Timeline`, `Pack & Copy`, `Open Diff`, `Open in Editor`, `Fit View`, filters, settings) **once** in a flat `McCmdSpec[]` table `(id, label, menu_path, hotkey, description, flags)` that drives the **Main Menu Bar**, **Global Keyboard Shortcuts** (eliminating the duplicated `SDLK_*` switch in `main.cpp`), **Command Palette (`Ctrl+K`)**, and right-aligned shortcut hints.
-   - Move low-frequency toggles (`Hide Static`, `Hide Unused`, `Show All Edges`, `Hover Edges`, `SDF Renderer`, `+/- Toasts`, `Re-index`, `Theme`) into the **Main Menu Bar** (`File | View | Lens | Filters | Tools`) and a tidy **`View → Settings...`** modal generated directly from the config schema table.
+4. **Single Declarative Command Table (`McCmdSpec`, `raddbg` pattern) + `--stdio` Control REPL + Kill the Checkbox Mess:**
+   - Declare every user action (`Open`, `Re-index`, `Architecture`/`Types`/`Activity`, `Toggle Timeline`, `Pack & Copy`, `Open Diff`, `Open in Editor`, `Fit View`, `Audit Visual`, filters, settings) **once** in a flat `McCmdSpec[]` table `(id, name, menu_path, hotkey, description, flags)` that drives **4 surfaces from one dispatcher**:
+     1. The **Main Menu Bar** (`File | View | Lens | Filters | Tools`)
+     2. **Global Keyboard Shortcuts** (eliminating the duplicated `SDLK_*` switch in `main.cpp`)
+     3. The **Command Palette (`Ctrl+K`)**
+     4. **`--stdio` Command REPL (~60 LOC):** Line-oriented `stdin`/`stdout` interface (`view types`, `lens changes`, `timeline step 3`, `zoom 0.15`, `hover 420 310`, `audit_visual`, `stats`, `quit` → 1-line `OK`/`ERR` replies), replacing ad-hoc `--script` parsing and letting agents drive, test, and audit the live/headless viewer directly with zero screenshot overhead.
+   - Move low-frequency toggles (`Hide Static`, `Hide Unused`, `Show All Edges`, `Hover Edges`, `SDF Renderer`, `+/- Toasts`, `Re-index`, `Theme`) into the **Main Menu Bar** and a tidy **`View → Settings...`** modal generated directly from the config schema table.
    - Keep the primary header strip calm: **3 View Tabs** (`Architecture`, `Types`, `Activity`), **Lens** selector, **Active Filter Chips** (only shown when active, with `×` to clear + `+ Filter` popover), **`Timeline`** toggle, **`Pack & Copy`** primary button, and **`Inspector`** collapse toggle.
    - **Embedded Portable Fonts + Icon Glyph Font (`raddbg.mdesk` pattern):** Embed 1 compressed UI TTF, 1 mono TTF (`JetBrainsMono`), and 1 tiny vector **icon font** (pins, arrows, warnings, threads, files, search) via `AddFontFromMemoryCompressedTTF` so Linux and Windows share crisp, DPI-independent typography and icons with zero `/usr/share/fonts/...` probing or manual vector icon hacks.
 5. **Unify Timeline & `Changes` Lens Semantics + Live Spatial Search (`/`):**
