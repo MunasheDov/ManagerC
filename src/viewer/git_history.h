@@ -93,6 +93,9 @@ void viewer_stop_git_history();
 /* Recompute recency/heat/fossil scores when tau_days changes (O(F + C), <1ms) */
 void viewer_recompute_history_metrics(ViewerState &st);
 
+/* Compute time-sliced FileHistoryStats as of commits[cursor] (commits[cursor..N-1]) */
+void viewer_compute_timeline_stats(const ViewerState &st, int cursor, std::vector<FileHistoryStats> &out_stats);
+
 /* Per-file lazy git blame --porcelain loader (Phase 4) */
 const FileBlameCache *viewer_get_file_blame(ViewerState &st, uint32_t file_idx);
 

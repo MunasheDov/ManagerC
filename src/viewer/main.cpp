@@ -869,7 +869,7 @@ int main(int argc, char **argv) {
                            st.cam.easing || st.bg_indexing || st.git_history.loading ||
                            st.async_relayout_needed || st.reindex_requested ||
                            !st.pending_open_path.empty() ||
-                           (st.timeline.open && st.timeline.playing) ||
+                           (st.timeline.open && (st.timeline.playing || st.timeline.animating)) ||
                            (st.status_time > 0.0 && ImGui::GetTime() - st.status_time < 4.5) ||
                            idle_frames < 4;
 
@@ -1345,7 +1345,7 @@ int main(int argc, char **argv) {
         }
 
         if (ev_count > 0 || st.cam.easing || st.bg_indexing || st.git_history.loading ||
-            (st.timeline.open && st.timeline.playing)) {
+            (st.timeline.open && (st.timeline.playing || st.timeline.animating))) {
             idle_frames = 0;
         } else {
             idle_frames++;

@@ -370,6 +370,75 @@ void viewer_recompute_history_metrics(ViewerState &st) {
     recompute_metrics_impl(st.git_history, file_loc, file_in_deg);
 }
 
+void viewer_compute_timeline_stats(const ViewerState &st, int cursor, std::vector<FileHistoryStats> &out_stats) {
+    const GitHistoryState &gh = st.git_history;
+    size_t nf = st.idx.file_count;
+    out_stats.assign(nf, FileHistoryStats{});
+    if (!gh.ready || gh.commits.empty() || nf == 0) return;
+    if (cursor < 0) cursor = 0;
+    if (cursor >= (int)gh.commits.size()) cursor = (int)gh.commits.size() - 1;
+
+    int64_t ref_ts = gh.commits[cursor].timestamp;
+    float tau = std::max(1.0f, gh.tau_days);
+    std::vector<double> raw_heat(nf, 0.0);
+    std::vector<std::unordered_map<int, int>> author_lines(nf);
+
+    /* commits are newest-first: commits[cursor .. N-1] are all commits at or before ref_ts */
+    for (size_t ci = (size_t)cursor; ci < gh.commits.size(); ci++) {
+        const auto &cm = gh.commits[ci];
+        double age_d = std::max(0.0, (double)(ref_ts - cm.timestamp) / 86400.0);
+        double w_decay = std::exp(-age_d / (double)tau);
+        for (const auto &d : cm.deltas) {
+            if (d.file_idx < 0 || (size_t)d.file_idx >= nf) continue;
+            FileHistoryStats &fs_st = out_stats[d.file_idx];
+            fs_st.commit_count++;
+            if (age_d <= 7.0)  fs_st.commits_7d++;
+            if (age_d <= 30.0) fs_st.commits_30d++;
+            fs_st.lines_added += d.added;
+            fs_st.lines_deleted += d.deleted;
+            if (fs_st.last_touch_ts == 0 || cm.timestamp > fs_st.last_touch_ts)
+                fs_st.last_touch_ts = cm.timestamp;
+            if (fs_st.first_touch_ts == 0 || cm.timestamp < fs_st.first_touch_ts)
+                fs_st.first_touch_ts = cm.timestamp;
+            double churn = std::log2(1.0 + (double)(d.added + d.deleted));
+            raw_heat[d.file_idx] += w_decay * (0.5 + churn);
+            if (cm.author_idx >= 0) {
+                author_lines[d.file_idx][cm.author_idx] += std::max(1, d.added + d.deleted);
+            }
+        }
+    }
+
+    double max_heat = 1e-6;
+    for (size_t i = 0; i < nf; i++) if (raw_heat[i] > max_heat) max_heat = raw_heat[i];
+
+    for (size_t i = 0; i < nf; i++) {
+        FileHistoryStats &fs_st = out_stats[i];
+        if (fs_st.last_touch_ts > 0) {
+            fs_st.age_days = (float)std::max(0.0, (double)(ref_ts - fs_st.last_touch_ts) / 86400.0);
+            fs_st.recency_score = (float)std::exp(-(double)fs_st.age_days / (double)tau);
+        } else {
+            fs_st.age_days = 9999.0f;
+            fs_st.recency_score = 0.0f;
+        }
+        fs_st.heat_score = (float)std::min(1.0, std::log1p(raw_heat[i]) / std::log1p(max_heat));
+
+        int best_a = -1, best_v = 0, total_v = 0;
+        for (const auto &kv : author_lines[i]) {
+            total_v += kv.second;
+            if (kv.second > best_v) { best_v = kv.second; best_a = kv.first; }
+        }
+        fs_st.dominant_author = best_a;
+        if (total_v > 0) {
+            fs_st.author_shares.reserve(author_lines[i].size());
+            for (const auto &kv : author_lines[i]) {
+                fs_st.author_shares.push_back({ kv.first, (float)kv.second / (float)total_v });
+            }
+            std::sort(fs_st.author_shares.begin(), fs_st.author_shares.end(),
+                      [](const auto &a, const auto &b) { return a.second > b.second; });
+        }
+    }
+}
+
 void viewer_start_git_history(ViewerState &st, int max_commits) {
     /* Non-blocking cancel of any prior history/blame job (zero .join() on UI thread!) */
     reset_blame_queue_nonblocking();

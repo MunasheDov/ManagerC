@@ -3150,7 +3150,7 @@ void viewer_fit_view(ViewerState &st, float canvas_w, float canvas_h) {
     float gh = std::max(1.0f, max_y - min_y);
     float pad = 48.0f;
     float z = std::min((canvas_w - pad * 2) / gw, (canvas_h - pad * 2) / gh);
-    z = std::max(0.015f, std::min(1.4f, z));
+    z = std::max(0.002f, std::min(1.4f, z));
     st.cam.zoom = st.cam.target_zoom = z;
     st.cam.easing = false;
     st.cam.pan_x = canvas_w * 0.5f - (min_x + max_x) * 0.5f * z;

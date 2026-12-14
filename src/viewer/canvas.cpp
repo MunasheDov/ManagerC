@@ -268,7 +268,7 @@ void viewer_draw_canvas(ViewerState &st) {
     /* Smooth cursor-anchored zoom (wide range 1.5% .. 300% for mega-repos) */
     if (hovered && io.MouseWheel != 0.0f) {
         float factor = std::pow(1.16f, io.MouseWheel);
-        st.cam.target_zoom = std::max(0.015f, std::min(3.0f, st.cam.target_zoom * factor));
+        st.cam.target_zoom = std::max(0.002f, std::min(3.0f, st.cam.target_zoom * factor));
         st.cam.anchor_sx = io.MousePos.x - origin.x;
         st.cam.anchor_sy = io.MousePos.y - origin.y;
         st.cam.easing = true;
@@ -276,7 +276,7 @@ void viewer_draw_canvas(ViewerState &st) {
     if (st.cam.easing) {
         float old_z = st.cam.zoom;
         float new_z = old_z + (st.cam.target_zoom - old_z) * std::min(1.0f, io.DeltaTime * 18.0f);
-        if (std::fabs(new_z - st.cam.target_zoom) < 0.002f) {
+        if (std::fabs(new_z - st.cam.target_zoom) < 0.0002f) {
             new_z = st.cam.target_zoom;
             st.cam.easing = false;
         }
@@ -613,14 +613,26 @@ void viewer_draw_canvas(ViewerState &st) {
         ImGui::EndTooltip();
     };
 
-    /* Helper: compute container fill & border color for the active ColorLens */
+    bool tl_active = st.timeline.open && st.git_history.ready && !st.git_history.commits.empty();
+
+    auto container_file_idx = [&](const ContainerBox &c) -> uint32_t {
+        if (!c.is_struct_container && c.id < st.idx.file_count) return c.id;
+        if (c.is_struct_container && c.id < st.idx.struct_count) return st.idx.structs[c.id].file_idx;
+        return INDEX_INVALID_IDX;
+    };
+    auto active_file_stats = [&](uint32_t fid) -> const FileHistoryStats * {
+        if (!st.git_history.ready || fid >= st.idx.file_count) return nullptr;
+        if (tl_active && fid < st.timeline.file_stats.size()) return &st.timeline.file_stats[fid];
+        if (fid < st.git_history.file_stats.size()) return &st.git_history.file_stats[fid];
+        return nullptr;
+    };
+
+    /* Helper: compute container fill & border color for the active ColorLens (respects timeline time!) */
     auto compute_container_lens_colors = [&](const ContainerBox &c, bool is_hov, bool c_mod, int alpha,
                                              ImU32 &out_fill, ImU32 &out_border) {
         LangKind clk = viewer_container_lang(st, c);
-        uint32_t fid = (!c.is_struct_container && c.id < st.idx.file_count) ? c.id
-                     : (c.is_struct_container && c.id < st.idx.struct_count ? st.idx.structs[c.id].file_idx : INDEX_INVALID_IDX);
-        const FileHistoryStats *hs = (st.git_history.ready && fid < st.git_history.file_stats.size())
-                                   ? &st.git_history.file_stats[fid] : nullptr;
+        uint32_t fid = container_file_idx(c);
+        const FileHistoryStats *hs = active_file_stats(fid);
 
         if (st.color_lens == ColorLens::ActivityHeat && hs) {
             out_fill   = viewer_heat_fill_col(hs->heat_score, alpha);
@@ -712,8 +724,8 @@ void viewer_draw_canvas(ViewerState &st) {
         }
     };
 
-    /* Phase 3: Tick anchored timeline scrubber state & smooth birth/death/touch lerp */
-    bool tl_active = st.timeline.open && st.git_history.ready && !st.git_history.commits.empty();
+    /* Phase 3: Tick anchored timeline scrubber state, time-sliced stats & floating +/- HP markers */
+    st.timeline.animating = false;
     if (tl_active) {
         int nc = (int)st.git_history.commits.size();
         st.timeline.cursor = std::max(0, std::min(nc - 1, st.timeline.cursor));
@@ -732,43 +744,178 @@ void viewer_draw_canvas(ViewerState &st) {
             st.timeline.file_alive.assign(nf, 1);
             st.timeline.file_touched.assign(nf, 0);
             st.timeline.last_cursor = -1;
+            st.timeline.floaters.clear();
         }
         if (st.timeline.cursor != st.timeline.last_cursor) {
+            bool had_prev = (st.timeline.last_cursor >= 0);
             st.timeline.last_cursor = st.timeline.cursor;
             const auto &cm = st.git_history.commits[st.timeline.cursor];
+            viewer_compute_timeline_stats(st, st.timeline.cursor, st.timeline.file_stats);
             st.timeline.file_touched.assign(nf, 0);
             for (size_t fi = 0; fi < nf; fi++) {
                 int64_t ft = (fi < st.git_history.file_stats.size()) ? st.git_history.file_stats[fi].first_touch_ts : 0;
                 st.timeline.file_alive[fi] = (ft == 0) ? (st.timeline.cursor == 0 ? 1 : 0)
                                                        : (ft <= cm.timestamp ? 1 : 0);
             }
+            const char *anm = (cm.author_idx >= 0 && cm.author_idx < (int)st.git_history.authors.size())
+                            ? st.git_history.authors[cm.author_idx].name.c_str() : "";
+            uint32_t acol = viewer_author_border_col(cm.author_idx, st.git_history, 245);
+            int spawned = 0;
             for (const auto &d : cm.deltas) {
                 if (d.file_idx >= 0 && (size_t)d.file_idx < nf) {
                     st.timeline.file_alive[d.file_idx] = 1;
                     st.timeline.file_touched[d.file_idx] = 1;
                     st.timeline.file_flash[d.file_idx] = 1.0f;
+
+                    /* Spawn RPG-style floating +/- line & author marker above affected card */
+                    if (had_prev && st.timeline.show_floaters && spawned < 48) {
+                        float wx = 0.0f, wy = 0.0f;
+                        bool found_pos = false;
+                        for (const auto &c : st.containers) {
+                            if (container_file_idx(c) == (uint32_t)d.file_idx) {
+                                wx = (c.x0 + c.x1) * 0.5f;
+                                wy = c.y0;
+                                found_pos = true;
+                                break;
+                            }
+                        }
+                        if (!found_pos) {
+                            for (const auto &n : st.nodes) {
+                                uint32_t nfid = n.is_struct ? st.idx.structs[n.row_idx].file_idx
+                                                            : st.idx.funcs[n.row_idx].file_idx;
+                                if (nfid == (uint32_t)d.file_idx) {
+                                    wx = n.x;
+                                    wy = n.y - n.h * 0.5f;
+                                    found_pos = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (found_pos) {
+                            FloatingMarker fm = {};
+                            fm.wx = wx;
+                            fm.wy = wy;
+                            fm.added = d.added;
+                            fm.deleted = d.deleted;
+                            fm.status = d.status;
+                            snprintf(fm.author, sizeof(fm.author), "%.*s", (int)sizeof(fm.author) - 1, anm);
+                            fm.author_col = acol;
+                            fm.age = 0.0f;
+                            fm.lifetime = (st.timeline.play_speed >= 8.0f) ? 0.95f : 1.55f;
+                            st.timeline.floaters.push_back(fm);
+                            spawned++;
+                        }
+                    }
                 }
             }
         }
         float lerp_k = std::min(1.0f, io.DeltaTime * 10.0f);
         for (size_t fi = 0; fi < nf; fi++) {
             float target_a = st.timeline.file_alive[fi] ? 1.0f : 0.0f;
-            st.timeline.file_alpha[fi] += (target_a - st.timeline.file_alpha[fi]) * lerp_k;
-            st.timeline.file_flash[fi] = std::max(0.0f, st.timeline.file_flash[fi] - io.DeltaTime * 2.2f);
+            float diff_a = target_a - st.timeline.file_alpha[fi];
+            if (std::fabs(diff_a) > 0.005f) {
+                st.timeline.file_alpha[fi] += diff_a * lerp_k;
+                st.timeline.animating = true;
+            } else {
+                st.timeline.file_alpha[fi] = target_a;
+            }
+            if (st.timeline.file_flash[fi] > 0.005f) {
+                st.timeline.file_flash[fi] = std::max(0.0f, st.timeline.file_flash[fi] - io.DeltaTime * 2.2f);
+                st.timeline.animating = true;
+            } else {
+                st.timeline.file_flash[fi] = 0.0f;
+            }
         }
+        /* Advance & prune floating markers */
+        for (size_t fi = 0; fi < st.timeline.floaters.size(); ) {
+            st.timeline.floaters[fi].age += io.DeltaTime;
+            if (st.timeline.floaters[fi].age >= st.timeline.floaters[fi].lifetime) {
+                st.timeline.floaters.erase(st.timeline.floaters.begin() + (ptrdiff_t)fi);
+            } else {
+                fi++;
+            }
+        }
+        if (!st.timeline.floaters.empty() || st.timeline.playing) st.timeline.animating = true;
     }
 
-    /* Helper: draw bottom commit timeline scrubber bar when open */
+    /* Helper: draw floating RPG-style +/- line & author markers above affected cards */
+    auto draw_floating_markers = [&]() {
+        if (!tl_active || !st.timeline.show_floaters || st.timeline.floaters.empty()) return;
+        ImFont *ff = pick_font(st, 11.5f);
+        for (const auto &fm : st.timeline.floaters) {
+            ImVec2 sp = w2s(st, origin, fm.wx, fm.wy);
+            if (sp.x < origin.x - 120.0f || sp.x > clip_max.x + 120.0f ||
+                sp.y < origin.y - 60.0f  || sp.y > clip_max.y + 40.0f) continue;
+
+            float u = std::max(0.0f, std::min(1.0f, fm.age / std::max(0.1f, fm.lifetime)));
+            float ease = 1.0f - (1.0f - u) * (1.0f - u);
+            float dy = 52.0f * ease;
+            float fade = (u < 0.55f) ? 1.0f : std::max(0.0f, 1.0f - (u - 0.55f) / 0.45f);
+            int a_bg  = (int)(225.0f * fade);
+            int a_txt = (int)(255.0f * fade);
+            if (a_txt < 8) continue;
+
+            char add_s[24] = {}, del_s[24] = {};
+            if (fm.added > 0 || fm.deleted > 0) {
+                if (fm.added > 0)   snprintf(add_s, sizeof(add_s), "+%d", fm.added);
+                if (fm.deleted > 0) snprintf(del_s, sizeof(del_s), "-%d", fm.deleted);
+            } else {
+                if (fm.status == 'A') snprintf(add_s, sizeof(add_s), "+NEW");
+                else if (fm.status == 'D') snprintf(del_s, sizeof(del_s), "-DEL");
+                else snprintf(add_s, sizeof(add_s), "~MOD");
+            }
+
+            float fsz = 11.5f;
+            float w_add = add_s[0] ? ff->CalcTextSizeA(fsz, FLT_MAX, 0.0f, add_s).x : 0.0f;
+            float w_del = del_s[0] ? ff->CalcTextSizeA(fsz, FLT_MAX, 0.0f, del_s).x : 0.0f;
+            bool show_auth = st.timeline.show_floater_author && fm.author[0] != '\0';
+            float w_auth = show_auth ? ff->CalcTextSizeA(10.5f, FLT_MAX, 0.0f, fm.author).x : 0.0f;
+
+            float pad_x = 6.0f, gap = 5.0f;
+            float total_w = pad_x * 2.0f + w_add + (w_add > 0 && w_del > 0 ? gap : 0.0f) + w_del
+                          + (show_auth ? (gap + 3.0f + w_auth) : 0.0f);
+            float pill_h = 19.0f;
+            float px0 = sp.x - total_w * 0.5f;
+            float py0 = sp.y - pill_h - 6.0f - dy;
+
+            dl->AddRectFilled(ImVec2(px0, py0), ImVec2(px0 + total_w, py0 + pill_h),
+                              IM_COL32(14, 17, 24, a_bg), 4.0f);
+            dl->AddRect(ImVec2(px0, py0), ImVec2(px0 + total_w, py0 + pill_h),
+                        IM_COL32(84, 102, 134, (int)(185.0f * fade)), 4.0f, 0, 1.0f);
+
+            float cx = px0 + pad_x;
+            if (add_s[0]) {
+                ImU32 c_add = (fm.status == 'M' && fm.added == 0 && fm.deleted == 0)
+                            ? IM_COL32(245, 200, 88, a_txt)
+                            : IM_COL32(82, 238, 140, a_txt);
+                dl->AddText(ff, fsz, ImVec2(cx, py0 + 3.0f), c_add, add_s);
+                cx += w_add + gap;
+            }
+            if (del_s[0]) {
+                dl->AddText(ff, fsz, ImVec2(cx, py0 + 3.0f), IM_COL32(252, 106, 106, a_txt), del_s);
+                cx += w_del + gap;
+            }
+            if (show_auth) {
+                int ar = (fm.author_col >> IM_COL32_R_SHIFT) & 0xFF;
+                int ag = (fm.author_col >> IM_COL32_G_SHIFT) & 0xFF;
+                int ab = (fm.author_col >> IM_COL32_B_SHIFT) & 0xFF;
+                dl->AddText(ff, 10.5f, ImVec2(cx + 2.0f, py0 + 3.5f), IM_COL32(ar, ag, ab, a_txt), fm.author);
+            }
+        }
+    };
+
+    /* Helper: draw bottom commit timeline scrubber bar with speed & floater controls */
     auto draw_timeline_bar = [&]() {
         if (!tl_active) return;
+        draw_floating_markers();
         int nc = (int)st.git_history.commits.size();
-        float bar_h = 64.0f;
+        float bar_h = 70.0f;
         float bx0 = origin.x + 12.0f, bx1 = clip_max.x - 12.0f;
         float by1 = clip_max.y - 10.0f, by0 = by1 - bar_h;
-        if (bx1 - bx0 < 240.0f) return;
+        if (bx1 - bx0 < 280.0f) return;
 
-        dl->AddRectFilled(ImVec2(bx0, by0), ImVec2(bx1, by1), IM_COL32(14, 16, 22, 242), 6.0f);
-        dl->AddRect(ImVec2(bx0, by0), ImVec2(bx1, by1), IM_COL32(68, 86, 120, 210), 6.0f, 0, 1.2f);
+        dl->AddRectFilled(ImVec2(bx0, by0), ImVec2(bx1, by1), IM_COL32(14, 16, 22, 244), 6.0f);
+        dl->AddRect(ImVec2(bx0, by0), ImVec2(bx1, by1), IM_COL32(68, 86, 120, 215), 6.0f, 0, 1.2f);
 
         const auto &cm = st.git_history.commits[st.timeline.cursor];
         const char *anm = (cm.author_idx >= 0 && cm.author_idx < (int)st.git_history.authors.size())
@@ -780,16 +927,55 @@ void viewer_draw_canvas(ViewerState &st) {
                  nc - st.timeline.cursor, nc, cm.short_hash.c_str(), anm, age_s,
                  cm.files_changed, cm.lines_added, cm.lines_deleted, cm.subject.c_str());
         ImFont *tf = pick_font(st, 11.0f);
-        elide_text_exact(tf, 11.0f, buf, sizeof(buf), hdr, (bx1 - bx0) - 180.0f);
-        dl->AddText(tf, 11.0f, ImVec2(bx0 + 10.0f, by0 + 6.0f), IM_COL32(230, 236, 246, 250), buf);
 
-        const char *ctrl_s = st.timeline.playing ? "[Space: Pause]  [ [ / ] Step ]  [T: Close]"
-                                                 : "[Space: Play]   [ [ / ] Step ]  [T: Close]";
-        ImVec2 cs = tf->CalcTextSizeA(10.0f, FLT_MAX, 0.0f, ctrl_s);
-        dl->AddText(tf, 10.0f, ImVec2(bx1 - cs.x - 10.0f, by0 + 7.0f), IM_COL32(142, 166, 198, 220), ctrl_s);
+        /* Right-aligned interactive control pills: [Play/Pause] [0.25x..16x] [+/-] [Author] */
+        auto draw_pill_btn = [&](float &rx, float py, const char *label, bool active_pill, ImU32 active_bg) -> bool {
+            ImVec2 ts = tf->CalcTextSizeA(10.0f, FLT_MAX, 0.0f, label);
+            float pw = ts.x + 10.0f, ph = 17.0f;
+            rx -= pw + 4.0f;
+            ImVec2 p0(rx, py), p1(rx + pw, py + ph);
+            bool hov_p = io.MousePos.x >= p0.x && io.MousePos.x <= p1.x &&
+                         io.MousePos.y >= p0.y && io.MousePos.y <= p1.y;
+            ImU32 bg = active_pill ? active_bg : (hov_p ? IM_COL32(46, 56, 76, 235) : IM_COL32(28, 34, 48, 220));
+            ImU32 fg = active_pill ? IM_COL32(252, 252, 255, 255) : IM_COL32(170, 186, 212, 235);
+            dl->AddRectFilled(p0, p1, bg, 3.0f);
+            dl->AddRect(p0, p1, hov_p ? IM_COL32(145, 185, 240, 230) : IM_COL32(62, 74, 98, 175), 3.0f, 0, 1.0f);
+            dl->AddText(tf, 10.0f, ImVec2(p0.x + 5.0f, p0.y + 2.5f), fg, label);
+            if (hov_p) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            return hov_p && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
+        };
+
+        float rx = bx1 - 6.0f;
+        float ctrl_y = by0 + 5.0f;
+        if (draw_pill_btn(rx, ctrl_y, "Author", st.timeline.show_floater_author, IM_COL32(46, 98, 158, 240))) {
+            st.timeline.show_floater_author = !st.timeline.show_floater_author;
+        }
+        if (draw_pill_btn(rx, ctrl_y, "+/-", st.timeline.show_floaters, IM_COL32(36, 134, 82, 240))) {
+            st.timeline.show_floaters = !st.timeline.show_floaters;
+            if (!st.timeline.show_floaters) st.timeline.floaters.clear();
+        }
+        static const float kSpeeds[] = { 16.0f, 8.0f, 4.0f, 2.0f, 1.0f, 0.5f, 0.25f };
+        static const char *kSpeedLbls[] = { "16x", "8x", "4x", "2x", "1x", "0.5x", "0.25x" };
+        rx -= 4.0f;
+        for (int si = 0; si < 7; si++) {
+            bool is_sp = (std::fabs(st.timeline.play_speed - kSpeeds[si]) < 0.05f);
+            if (draw_pill_btn(rx, ctrl_y, kSpeedLbls[si], is_sp, IM_COL32(162, 118, 34, 240))) {
+                st.timeline.play_speed = kSpeeds[si];
+            }
+        }
+        rx -= 4.0f;
+        if (draw_pill_btn(rx, ctrl_y, st.timeline.playing ? "Pause" : "Play", st.timeline.playing, IM_COL32(52, 118, 185, 240))) {
+            if (st.timeline.cursor == 0 && !st.timeline.playing)
+                st.timeline.cursor = nc - 1;
+            st.timeline.playing = !st.timeline.playing;
+        }
+
+        float hdr_max_w = std::max(80.0f, (rx - 10.0f) - (bx0 + 10.0f));
+        elide_text_exact(tf, 11.0f, buf, sizeof(buf), hdr, hdr_max_w);
+        dl->AddText(tf, 11.0f, ImVec2(bx0 + 10.0f, by0 + 7.0f), IM_COL32(230, 236, 246, 250), buf);
 
         float tx0 = bx0 + 10.0f, tx1 = bx1 - 10.0f;
-        float ty0 = by0 + 24.0f, ty1 = by1 - 7.0f;
+        float ty0 = by0 + 27.0f, ty1 = by1 - 7.0f;
         float tw = tx1 - tx0, th = ty1 - ty0;
         dl->AddRectFilled(ImVec2(tx0, ty0), ImVec2(tx1, ty1), IM_COL32(22, 26, 36, 220), 3.0f);
 
@@ -1043,7 +1229,7 @@ void viewer_draw_canvas(ViewerState &st) {
                 ImVec2 p1 = w2s(st, origin, c.x1, c.y1);
                 if (p1.x < origin.x || p0.x > clip_max.x || p1.y < origin.y || p0.y > clip_max.y) continue;
                 float cw = p1.x - p0.x, ch = p1.y - p0.y;
-                if (cw < 1.2f && ch < 1.2f) continue;
+                if (cw < 0.5f && ch < 0.5f) continue;
 
                 bool is_hov = ((int)ci == hit_container);
                 bool c_mod = false;
@@ -1055,11 +1241,12 @@ void viewer_draw_canvas(ViewerState &st) {
                 if (!passes && st.filters.hide_filtered) continue;
                 int alpha = (!in_tgt || !passes) ? 32 : 240;
                 float tl_flash = 0.0f;
-                if (tl_active && !c.is_struct_container && c.id < st.timeline.file_alpha.size()) {
-                    float fa = st.timeline.file_alpha[c.id];
+                uint32_t cfid = container_file_idx(c);
+                if (tl_active && cfid < st.timeline.file_alpha.size()) {
+                    float fa = st.timeline.file_alpha[cfid];
                     if (fa < 0.03f) continue;
                     alpha = (int)(alpha * fa);
-                    tl_flash = st.timeline.file_flash[c.id];
+                    tl_flash = st.timeline.file_flash[cfid];
                     if (fa < 0.99f) {
                         float sc = 0.88f + 0.12f * fa;
                         float mx = (p0.x + p1.x) * 0.5f, my = (p0.y + p1.y) * 0.5f;
@@ -1102,7 +1289,7 @@ void viewer_draw_canvas(ViewerState &st) {
             ImVec2 p1 = w2s(st, origin, c.x1, c.y1);
             if (p1.x < origin.x || p0.x > clip_max.x || p1.y < origin.y || p0.y > clip_max.y) continue;
             float cw = p1.x - p0.x, ch = p1.y - p0.y;
-            if (cw < 1.5f && ch < 1.5f) continue;
+            if (cw < 0.5f && ch < 0.5f) continue;
 
             bool is_hov = ((int)ci == hit_container);
             bool c_mod = false;
@@ -1113,8 +1300,9 @@ void viewer_draw_canvas(ViewerState &st) {
             bool passes = viewer_container_passes_filter(st, c);
             if (!passes && st.filters.hide_filtered) continue;
             int alpha = (!in_tgt || !passes) ? 32 : 240;
-            if (tl_active && !c.is_struct_container && c.id < st.timeline.file_alpha.size()) {
-                float fa = st.timeline.file_alpha[c.id];
+            uint32_t cfid = container_file_idx(c);
+            if (tl_active && cfid < st.timeline.file_alpha.size()) {
+                float fa = st.timeline.file_alpha[cfid];
                 if (fa < 0.03f) continue;
                 alpha = (int)(alpha * fa);
             }
@@ -1221,10 +1409,8 @@ void viewer_draw_canvas(ViewerState &st) {
 
                 if (show_stats && text_w > 16.0f) {
                     char stats[128];
-                    uint32_t hfid = (!c.is_struct_container && c.id < st.idx.file_count) ? c.id
-                                  : (c.is_struct_container && c.id < st.idx.struct_count ? st.idx.structs[c.id].file_idx : INDEX_INVALID_IDX);
-                    const FileHistoryStats *hs = (st.git_history.ready && hfid < st.git_history.file_stats.size())
-                                               ? &st.git_history.file_stats[hfid] : nullptr;
+                    uint32_t hfid = container_file_idx(c);
+                    const FileHistoryStats *hs = active_file_stats(hfid);
                     bool show_git_info = (hs && hs->commit_count > 0) &&
                                          (st.view_mode == ViewMode::Buoyancy ||
                                           st.color_lens == ColorLens::ActivityHeat ||
@@ -1321,10 +1507,11 @@ void viewer_draw_canvas(ViewerState &st) {
                 dl->AddText(sf, 10.0f, ImVec2(mb0.x + 3.0f, mb0.y + 1.0f), IM_COL32(250, 252, 246, 255), badge);
             }
 
-            /* Stacked author-ownership bar along bottom edge in BlameAuthor lens */
-            if (st.color_lens == ColorLens::BlameAuthor && !c.is_struct_container &&
-                st.git_history.ready && c.id < st.git_history.file_stats.size() && cw >= 24.0f && ch >= 16.0f) {
-                const auto &shares = st.git_history.file_stats[c.id].author_shares;
+            /* Stacked author-ownership bar along bottom edge in BlameAuthor lens (respects timeline!) */
+            const FileHistoryStats *bl_hs = (st.color_lens == ColorLens::BlameAuthor && cw >= 24.0f && ch >= 16.0f)
+                                          ? active_file_stats(container_file_idx(c)) : nullptr;
+            if (bl_hs && !bl_hs->author_shares.empty()) {
+                const auto &shares = bl_hs->author_shares;
                 float bx = p0.x + 3.0f, bw_bar = cw - 6.0f;
                 for (size_t ai = 0; ai < shares.size() && ai < 5; ai++) {
                     float sw = bw_bar * shares[ai].second;
@@ -1397,8 +1584,8 @@ void viewer_draw_canvas(ViewerState &st) {
                 ImGui::Text("%s | %d fields | %d funcs (click to zoom in)", bstr, c.struct_count, c.func_count);
             } else {
                 ImGui::Text("%d LOC | %d funcs | %d structs (click to zoom in)", c.total_loc, c.func_count, c.struct_count);
-                if (st.git_history.ready && c.id < st.git_history.file_stats.size()) {
-                    const auto &hs = st.git_history.file_stats[c.id];
+                if (const FileHistoryStats *ths = active_file_stats(c.id)) {
+                    const auto &hs = *ths;
                     if (hs.commit_count > 0) {
                         char age_s[32]; viewer_format_age(hs.age_days, age_s, sizeof(age_s));
                         const char *anm = (hs.dominant_author >= 0 && hs.dominant_author < (int)st.git_history.authors.size())
@@ -1512,12 +1699,28 @@ void viewer_draw_canvas(ViewerState &st) {
                 if (c.solo_struct) continue;
 
                 int ca = in_tgt ? 190 : 35;
-                ImU32 fill = c.is_header ? IM_COL32(24, 30, 44, ca)
-                           : c.is_struct_container ? IM_COL32(22, 27, 38, ca)
-                           : IM_COL32(21, 24, 32, ca);
-                ImU32 border = c.is_header ? IM_COL32(75, 115, 175, ca)
-                             : c.is_class_container ? IM_COL32(82, 118, 172, ca)
-                             : IM_COL32(55, 65, 85, ca);
+                float tl_flash = 0.0f;
+                uint32_t cfid = container_file_idx(c);
+                if (tl_active && cfid < st.timeline.file_alpha.size()) {
+                    float fa = st.timeline.file_alpha[cfid];
+                    if (fa < 0.03f) continue;
+                    ca = (int)(ca * fa);
+                    tl_flash = st.timeline.file_flash[cfid];
+                }
+                ImU32 fill = 0, border = 0;
+                if (st.color_lens != ColorLens::Role) {
+                    compute_container_lens_colors(c, false, false, ca, fill, border);
+                } else {
+                    fill = c.is_header ? IM_COL32(24, 30, 44, ca)
+                         : c.is_struct_container ? IM_COL32(22, 27, 38, ca)
+                         : IM_COL32(21, 24, 32, ca);
+                    border = c.is_header ? IM_COL32(75, 115, 175, ca)
+                           : c.is_class_container ? IM_COL32(82, 118, 172, ca)
+                           : IM_COL32(55, 65, 85, ca);
+                }
+                if (tl_flash > 0.05f) {
+                    border = IM_COL32(255, 224, 96, (int)(255 * std::min(1.0f, 0.5f + tl_flash)));
+                }
                 LangKind dlk = viewer_container_lang(st, c);
 
                 SdfRectInstance ri = {};
@@ -1904,6 +2107,15 @@ void viewer_draw_canvas(ViewerState &st) {
         if (!passes && st.filters.hide_filtered && !is_sel && !is_foc) return;
         bool is_mod = (i < st.node_changed.size() && st.node_changed[i] != 0);
         int alpha = (!in_tgt || (!passes && !is_sel && !is_foc)) ? 34 : (n.is_unused ? (active ? 115 : 45) : (active ? 245 : 80));
+        float node_tl_flash = 0.0f;
+        uint32_t nfid = n.is_struct ? st.idx.structs[n.row_idx].file_idx : st.idx.funcs[n.row_idx].file_idx;
+        if (tl_active && nfid < st.timeline.file_alpha.size()) {
+            float fa = st.timeline.file_alpha[nfid];
+            if (fa < 0.03f && !is_sel && !is_foc) return;
+            alpha = (int)(alpha * fa);
+            node_tl_flash = st.timeline.file_flash[nfid];
+        }
+        (void)node_tl_flash;
         float bw = p1.x - p0.x, bh = p1.y - p0.y;
         bool show_node_mod_pill = is_mod && bw > 68.0f && bh >= 34.0f;
 
