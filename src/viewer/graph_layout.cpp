@@ -815,6 +815,10 @@ static std::mutex     s_layout_cache_mu;
 static std::thread    s_prewarm_thread;
 static std::atomic<bool> s_prewarm_cancel{false};
 
+void viewer_cancel_prewarm() {
+    s_prewarm_cancel.store(true);
+}
+
 void viewer_stop_prewarm() {
     s_prewarm_cancel.store(true);
     if (s_prewarm_thread.joinable()) s_prewarm_thread.join();

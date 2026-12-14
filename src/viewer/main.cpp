@@ -13,6 +13,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -212,7 +213,10 @@ struct BgIndexer {
     std::mutex mu;
     std::string target_dir;
     std::string final_marshal;
+    std::string stage;
     std::string err;
+    bool is_relayout_only = false;
+    std::unique_ptr<ViewerState> staged;
 
     void join_if_needed() {
         if (worker.joinable()) worker.join();
@@ -220,69 +224,212 @@ struct BgIndexer {
 
     ~BgIndexer() { join_if_needed(); }
 
-    bool start(const char *argv0, const std::string &dir_str) {
+    bool start(const char *argv0, const std::string &dir_str,
+               ViewMode vm, DiffScope dscope, bool buoyancy_heat,
+               const GitHistoryState &gh_snap, bool run_introspect = true) {
         if (running.load()) return false;
         join_if_needed();
-        fs::path dir = fs::weakly_canonical(fs::path(dir_str));
+        viewer_cancel_prewarm();
+
+        std::error_code ec;
+        fs::path dir = fs::weakly_canonical(fs::path(dir_str), ec);
+        if (ec) dir = fs::path(dir_str);
         std::string final_p = (dir / "codebase_index.marshal").string();
         std::string tmp_p = final_p + ".tmp";
-        std::string cmd;
-        int total_tus = 0;
-        if (!build_introspect_cmd(argv0, dir_str, tmp_p, cmd, total_tus)) return false;
+        std::string argv0_s = argv0 ? argv0 : "viewer";
 
         {
             std::lock_guard<std::mutex> lk(mu);
             target_dir = dir.string();
             final_marshal = final_p;
+            stage = run_introspect ? "Scanning files..." : "Loading index...";
             err.clear();
+            staged.reset();
         }
+        is_relayout_only = false;
         done.store(0);
-        total.store(total_tus);
+        total.store(0);
         ok.store(false);
         finished.store(false);
         running.store(true);
 
-        worker = std::thread([this, cmd, tmp_p, final_p]() {
-            std::string full_cmd = cmd + " 2>/dev/null";
-            FILE *fp = popen(full_cmd.c_str(), "r");
-            if (!fp) {
+        /* Copy lightweight git history stats so Activity view lays out accurately off-thread */
+        GitHistoryState gh_copy;
+        gh_copy.is_git_repo = gh_snap.is_git_repo;
+        gh_copy.is_partial_clone = gh_snap.is_partial_clone;
+        gh_copy.ready = gh_snap.ready;
+        gh_copy.file_stats = gh_snap.file_stats;
+
+        worker = std::thread([this, argv0_s, dir_str = dir.string(), tmp_p, final_p,
+                              vm, dscope, buoyancy_heat, gh_copy, run_introspect]() {
+            std::error_code f_ec;
+            bool has_cached = fs::exists(final_p, f_ec) && fs::file_size(final_p, f_ec) >= 64;
+            bool do_introspect = run_introspect || !has_cached || !is_index_fresh(fs::path(dir_str), fs::path(final_p));
+            if (do_introspect) {
+                std::string cmd;
+                int total_tus = 0;
+                if (!build_introspect_cmd(argv0_s.c_str(), dir_str, tmp_p, cmd, total_tus)) {
+                    std::lock_guard<std::mutex> lk(mu);
+                    err = "No supported source files found in " + dir_str;
+                    ok.store(false);
+                    running.store(false);
+                    finished.store(true);
+                    return;
+                }
+                total.store(total_tus);
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    stage = "Indexing";
+                }
+                std::string full_cmd = cmd + " 2>/dev/null";
+                FILE *fp = popen(full_cmd.c_str(), "r");
+                if (!fp) {
+                    std::lock_guard<std::mutex> lk(mu);
+                    err = "Failed to spawn introspect";
+                    ok.store(false);
+                    running.store(false);
+                    finished.store(true);
+                    return;
+                }
+                char line[512];
+                while (fgets(line, sizeof(line), fp)) {
+                    int d = 0, t = 0;
+                    if (sscanf(line, "introspect: progress %d/%d", &d, &t) == 2) {
+                        done.store(d);
+                        total.store(t);
+                    }
+                }
+                int rc = pclose(fp);
+                if (rc != 0) {
+                    std::error_code rm_ec;
+                    fs::remove(tmp_p, rm_ec);
+                    std::lock_guard<std::mutex> lk(mu);
+                    err = "introspect failed (exit " + std::to_string(rc) + ")";
+                    ok.store(false);
+                    running.store(false);
+                    finished.store(true);
+                    return;
+                }
+                std::error_code rn_ec;
+                fs::rename(tmp_p, final_p, rn_ec);
+                if (rn_ec) {
+                    std::lock_guard<std::mutex> lk(mu);
+                    err = "Failed to install index: " + rn_ec.message();
+                    ok.store(false);
+                    running.store(false);
+                    finished.store(true);
+                    return;
+                }
+            }
+
+            {
                 std::lock_guard<std::mutex> lk(mu);
-                err = "Failed to spawn introspect";
+                stage = "Building layout...";
+            }
+            auto stg = std::make_unique<ViewerState>();
+            char lerr[256] = {};
+            if (!core_load_index(final_p.c_str(), &stg->idx, lerr, sizeof(lerr))) {
+                std::lock_guard<std::mutex> lk(mu);
+                err = std::string("Failed to load index: ") + lerr;
                 ok.store(false);
                 running.store(false);
                 finished.store(true);
                 return;
             }
-            char line[512];
-            while (fgets(line, sizeof(line), fp)) {
-                int d = 0, t = 0;
-                if (sscanf(line, "introspect: progress %d/%d", &d, &t) == 2) {
-                    done.store(d);
-                    total.store(t);
-                }
-            }
-            int rc = pclose(fp);
-            if (rc == 0) {
-                std::error_code ec;
-                fs::rename(tmp_p, final_p, ec);
-                if (ec) {
-                    std::lock_guard<std::mutex> lk(mu);
-                    err = "Failed to install index: " + ec.message();
-                    ok.store(false);
-                } else {
-                    ok.store(true);
-                }
-            } else {
-                std::error_code ec;
-                fs::remove(tmp_p, ec);
+            stg->index_path = final_p;
+            stg->project_dir = dir_str;
+            stg->view_mode = vm;
+            stg->diff_scope = dscope;
+            stg->buoyancy_by_heat = buoyancy_heat;
+            stg->git_history = gh_copy;
+            viewer_build_layout(*stg);
+            viewer_load_pins(*stg, viewer_pins_path(*stg));
+
+            {
                 std::lock_guard<std::mutex> lk(mu);
-                err = "introspect failed (exit " + std::to_string(rc) + ")";
-                ok.store(false);
+                staged = std::move(stg);
             }
+            ok.store(true);
             running.store(false);
             finished.store(true);
         });
         return true;
+    }
+
+    bool start_relayout(const ViewerState &st) {
+        if (running.load() || st.idx.file_count == 0) return false;
+        join_if_needed();
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            stage = "Updating layout...";
+            err.clear();
+            staged.reset();
+        }
+        is_relayout_only = true;
+        done.store(0);
+        total.store(0);
+        ok.store(false);
+        finished.store(false);
+        running.store(true);
+
+        /* Borrow read-only idx (guaranteed alive while running == true) */
+        CodebaseIndex idx_copy = st.idx;
+        std::string idx_path = st.index_path;
+        std::string proj_dir = st.project_dir;
+        auto incs = st.file_includes;
+        ViewMode vm = st.view_mode;
+        DiffScope dscope = st.diff_scope;
+        bool bheat = st.buoyancy_by_heat;
+        GitHistoryState gh_copy;
+        gh_copy.is_git_repo = st.git_history.is_git_repo;
+        gh_copy.is_partial_clone = st.git_history.is_partial_clone;
+        gh_copy.ready = st.git_history.ready;
+        gh_copy.file_stats = st.git_history.file_stats;
+
+        worker = std::thread([this, idx_copy, idx_path, proj_dir, incs, vm, dscope, bheat, gh_copy]() {
+            auto stg = std::make_unique<ViewerState>();
+            stg->idx = idx_copy;
+            stg->index_path = idx_path;
+            stg->project_dir = proj_dir;
+            stg->file_includes = incs;
+            stg->view_mode = vm;
+            stg->diff_scope = dscope;
+            stg->buoyancy_by_heat = bheat;
+            stg->git_history = gh_copy;
+            viewer_build_layout(*stg);
+            /* Zero borrowed idx before returning so destructor never touches it */
+            memset(&stg->idx, 0, sizeof(stg->idx));
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                staged = std::move(stg);
+            }
+            ok.store(true);
+            running.store(false);
+            finished.store(true);
+        });
+        return true;
+    }
+};
+
+/* Non-blocking background file watcher (never walks directories on the UI thread!) */
+struct BgWatcher {
+    std::thread worker;
+    std::atomic<bool> checking{false};
+    std::atomic<bool> dirty{false};
+
+    void join_if_needed() { if (worker.joinable()) worker.join(); }
+    ~BgWatcher() { join_if_needed(); }
+
+    void check_async(const std::string &dir, const std::string &marshal_path) {
+        if (checking.load()) return;
+        join_if_needed();
+        checking.store(true);
+        worker = std::thread([this, dir, marshal_path]() {
+            if (!is_index_fresh(fs::path(dir), fs::path(marshal_path))) {
+                dirty.store(true);
+            }
+            checking.store(false);
+        });
     }
 };
 
@@ -395,32 +542,29 @@ static bool open_project_or_index(ViewerState &st, const char *argv0, const std:
         st.project_dir = dir.string();
         fs::path cached_marshal = dir / "codebase_index.marshal";
 
-        /* Fast path: if index exists and is newer than all source/header files, load in <30ms! */
-        if (!force_reindex && is_index_fresh(dir, cached_marshal)) {
-            return load_index_into_state(st, cached_marshal.string(), dir.string(),
-                                         window, canvas_w, canvas_h, record_recent, out_err);
-        }
-
-        /* Interactive async path: never freeze the UI! */
+        /* Interactive async path: NEVER block the UI thread (directory scan, introspect, load, layout all off-thread)! */
         if (bg) {
             bool already_loaded = (st.index_path == cached_marshal.string() && st.idx.file_count > 0);
-            bool had_cached = fs::exists(cached_marshal, ec) && fs::file_size(cached_marshal, ec) >= 64;
-            if (had_cached && !(force_reindex && already_loaded)) {
-                std::string ignore_err;
-                load_index_into_state(st, cached_marshal.string(), dir.string(),
-                                      window, canvas_w, canvas_h, record_recent, ignore_err);
-            } else if (record_recent) {
+            if (!already_loaded && record_recent) {
                 viewer_add_recent(st, dir.string());
             }
-            if (!bg->start(argv0, dir.string())) {
-                out_err = "No C/C++ source files found in " + dir.string();
-                return had_cached;
+            if (!bg->start(argv0, dir.string(), st.view_mode, st.diff_scope, st.buoyancy_by_heat,
+                           st.git_history, force_reindex)) {
+                out_err = "Background worker busy";
+                return already_loaded;
             }
             st.bg_indexing = true;
             st.bg_index_done = 0;
-            st.bg_index_total = bg->total.load();
+            st.bg_index_total = 0;
             st.bg_index_label = dir.filename().string();
+            st.bg_index_stage = force_reindex ? "Scanning files..." : "Loading...";
             return true;
+        }
+
+        /* Synchronous fallback (headless/script mode only) */
+        if (!force_reindex && is_index_fresh(dir, cached_marshal)) {
+            return load_index_into_state(st, cached_marshal.string(), dir.string(),
+                                         window, canvas_w, canvas_h, record_recent, out_err);
         }
 
         /* Synchronous path (--headless-check / --script) */
@@ -536,6 +680,7 @@ int main(int argc, char **argv) {
 
     ViewerState st;
     BgIndexer bg_indexer;
+    BgWatcher bg_watcher;
     viewer_load_recents(st);
 
     bool loaded_initial = false;
@@ -796,10 +941,14 @@ int main(int argc, char **argv) {
         viewer_draw_command_palette(st, canvas_w, canvas_h);
         viewer_draw_note_popup(st);
 
-        /* Non-blocking background indexing progress overlay */
+        /* Non-blocking background indexing & layout progress overlay */
         if (st.bg_indexing) {
             st.bg_index_done = bg_indexer.done.load();
             st.bg_index_total = bg_indexer.total.load();
+            {
+                std::lock_guard<std::mutex> lk(bg_indexer.mu);
+                st.bg_index_stage = bg_indexer.stage;
+            }
             ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + canvas_w * 0.5f, vp->Pos.y + 62.0f),
                                     ImGuiCond_Always, ImVec2(0.5f, 0.0f));
             ImGui::Begin("##bg_idx_banner", nullptr,
@@ -808,12 +957,12 @@ int main(int argc, char **argv) {
                          ImGuiWindowFlags_NoSavedSettings);
             float frac = (st.bg_index_total > 0)
                        ? std::min(1.0f, (float)st.bg_index_done / (float)st.bg_index_total)
-                       : 0.0f;
-            char pbuf[128];
-            if (st.bg_index_total > 0)
+                       : -1.0f * (float)ImGui::GetTime();
+            char pbuf[192];
+            if (st.bg_index_stage == "Indexing" && st.bg_index_total > 0)
                 snprintf(pbuf, sizeof(pbuf), "Indexing %s... (%d / %d TUs)", st.bg_index_label.c_str(), st.bg_index_done, st.bg_index_total);
             else
-                snprintf(pbuf, sizeof(pbuf), "Indexing %s...", st.bg_index_label.c_str());
+                snprintf(pbuf, sizeof(pbuf), "%s %s", st.bg_index_stage.c_str(), st.bg_index_label.c_str());
             ImGui::TextUnformatted(pbuf);
             ImGui::ProgressBar(frac, ImVec2(260.0f, 8.0f), "");
             ImGui::End();
@@ -824,32 +973,95 @@ int main(int argc, char **argv) {
 
         draw_profiler_hud(st, canvas_w);
 
-        /* Check if background indexer finished and hot-swap cleanly */
+        /* Check if background indexer/relayout finished and hot-swap in O(1) on UI thread! */
         if (st.bg_indexing && bg_indexer.finished.load()) {
             bg_indexer.join_if_needed();
             st.bg_indexing = false;
             if (bg_indexer.ok.load()) {
-                std::string final_m, tdir;
+                std::unique_ptr<ViewerState> stg;
+                bool relayout_only = bg_indexer.is_relayout_only;
                 {
                     std::lock_guard<std::mutex> lk(bg_indexer.mu);
-                    final_m = bg_indexer.final_marshal;
-                    tdir = bg_indexer.target_dir;
+                    stg = std::move(bg_indexer.staged);
                 }
-                std::string load_err;
-                if (load_index_into_state(st, final_m, tdir, window, canvas_w, canvas_h, !script_path, load_err)) {
-                    st.status_msg = "Indexed " + st.bg_index_label;
-                    st.status_time = ImGui::GetTime();
+                if (stg) {
+                    if (!relayout_only) {
+                        viewer_stop_prewarm();
+                        CodebaseIndex old_idx = st.idx;
+                        st.idx = stg->idx;
+                        memset(&stg->idx, 0, sizeof(stg->idx));
+                        core_free(&old_idx);
+                        st.index_path = std::move(stg->index_path);
+                        st.project_dir = std::move(stg->project_dir);
+                        st.selected_node = -1;
+                        st.focused_node = -1;
+                        st.selected_edge = -1;
+                        st.selected_sid.clear();
+                        st.breadcrumbs.clear();
+                        st.nav_history.clear();
+                        st.nav_pos = -1;
+                        st.pinned_nodes = std::move(stg->pinned_nodes);
+                        st.orphaned_pins = stg->orphaned_pins;
+                        st.annotations.clear();
+                        st.packed_prompt.clear();
+                        st.prompt_tokens = 0;
+                        st.active_target = -1;
+                    }
+                    /* Instant O(1) swap of prebuilt layout & diff vectors */
+                    st.nodes              = std::move(stg->nodes);
+                    st.struct_to_node     = std::move(stg->struct_to_node);
+                    st.func_to_node       = std::move(stg->func_to_node);
+                    st.agg_edges          = std::move(stg->agg_edges);
+                    st.node_adj_edges     = std::move(stg->node_adj_edges);
+                    st.containers         = std::move(stg->containers);
+                    st.orphan_nodes       = std::move(stg->orphan_nodes);
+                    st.file_agg_edges     = std::move(stg->file_agg_edges);
+                    st.cluster_hulls      = std::move(stg->cluster_hulls);
+                    st.cluster_edges      = std::move(stg->cluster_edges);
+                    st.tier_bands         = std::move(stg->tier_bands);
+                    st.file_includes      = std::move(stg->file_includes);
+                    st.max_fn_loc         = stg->max_fn_loc;
+                    st.cached_unused_count = stg->cached_unused_count;
+                    st.cached_entry_points = std::move(stg->cached_entry_points);
+                    st.cached_top_structs  = std::move(stg->cached_top_structs);
+                    st.targets            = std::move(stg->targets);
+                    for (int l = 0; l < 6; l++) st.lang_counts[l] = stg->lang_counts[l];
+                    st.file_changed       = std::move(stg->file_changed);
+                    st.node_changed       = std::move(stg->node_changed);
+                    st.node_blast_radius  = std::move(stg->node_blast_radius);
+                    st.edge_wall_crossing = std::move(stg->edge_wall_crossing);
+                    st.file_line_diffs    = std::move(stg->file_line_diffs);
+                    st.watchdog           = std::move(stg->watchdog);
+                    st.changed_file_count = stg->changed_file_count;
+                    st.changed_node_count = stg->changed_node_count;
+                    st.git_diff_summary   = std::move(stg->git_diff_summary);
+
+                    if (canvas_w > 10.0f && canvas_h > 10.0f) {
+                        viewer_fit_view(st, canvas_w, canvas_h);
+                    }
+                    if (!relayout_only) {
+                        update_window_title(window, st);
+                        viewer_start_prewarm(st);
+                        viewer_start_git_history(st);
+                        st.status_msg = "Indexed " + st.bg_index_label;
+                        st.status_time = ImGui::GetTime();
+                    }
                     watch_paused_on_err = false;
-                } else {
-                    st.status_msg = load_err;
-                    st.status_time = ImGui::GetTime();
-                    watch_paused_on_err = true;
                 }
             } else {
                 std::lock_guard<std::mutex> lk(bg_indexer.mu);
                 st.status_msg = bg_indexer.err.empty() ? "Indexing failed" : bg_indexer.err;
                 st.status_time = ImGui::GetTime();
                 watch_paused_on_err = true;
+            }
+        }
+
+        /* Non-blocking async relayout (e.g. when git history finishes while in Activity view) */
+        if (st.async_relayout_needed && !st.bg_indexing && st.idx.file_count > 0) {
+            st.async_relayout_needed = false;
+            if (bg_indexer.start_relayout(st)) {
+                st.bg_indexing = true;
+                st.bg_index_label = "";
             }
         }
 
@@ -861,15 +1073,17 @@ int main(int argc, char **argv) {
                                   window, canvas_w, canvas_h, false, load_err);
         }
 
-        /* Lightweight non-blocking file watcher: auto-reindex + refresh git diff when files change on disk */
+        /* Non-blocking async file watcher: NEVER walks directories on the UI thread! */
         if (st.auto_watch && !watch_paused_on_err && !script_path && !st.bg_indexing && !st.project_dir.empty() && !st.index_path.empty()) {
-            double now = ImGui::GetTime();
-            if (now - last_watch_poll > 1.5) {
-                last_watch_poll = now;
-                if (!is_index_fresh(fs::path(st.project_dir), fs::path(st.index_path))) {
-                    std::string load_err;
-                    open_project_or_index(st, argv[0], st.project_dir, &bg_indexer, true,
-                                          window, canvas_w, canvas_h, false, load_err);
+            if (bg_watcher.dirty.exchange(false)) {
+                std::string load_err;
+                open_project_or_index(st, argv[0], st.project_dir, &bg_indexer, true,
+                                      window, canvas_w, canvas_h, false, load_err);
+            } else {
+                double now = ImGui::GetTime();
+                if (now - last_watch_poll > 2.0) {
+                    last_watch_poll = now;
+                    bg_watcher.check_async(st.project_dir, st.index_path);
                 }
             }
         }

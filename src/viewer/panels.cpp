@@ -332,8 +332,12 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
                 st.view_mode = ViewMode::Buoyancy;
                 if (st.color_lens == ColorLens::Role && st.git_history.ready && st.git_history.is_git_repo)
                     st.color_lens = st.buoyancy_by_heat ? ColorLens::ActivityHeat : ColorLens::AgeSediment;
-                viewer_build_layout(st);
-                viewer_fit_view(st, canvas_w, canvas_h);
+                if (st.idx.file_count > 100) {
+                    st.async_relayout_needed = true;
+                } else {
+                    viewer_build_layout(st);
+                    viewer_fit_view(st, canvas_w, canvas_h);
+                }
                 viewer_nav_record_after_move(st);
             }
             ImGui::EndTabItem();
@@ -498,8 +502,12 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
         ImGui::SameLine();
         if (ImGui::SmallButton(st.buoyancy_by_heat ? "Sort: Heat" : "Sort: Recency")) {
             st.buoyancy_by_heat = !st.buoyancy_by_heat;
-            viewer_build_layout(st);
-            viewer_fit_view(st, canvas_w, canvas_h);
+            if (st.idx.file_count > 100) {
+                st.async_relayout_needed = true;
+            } else {
+                viewer_build_layout(st);
+                viewer_fit_view(st, canvas_w, canvas_h);
+            }
         }
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Toggle Activity strata between Recency (age) and Churn Heat");
     }

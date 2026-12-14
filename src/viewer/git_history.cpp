@@ -575,8 +575,7 @@ void viewer_poll_git_history(ViewerState &st) {
             st.git_history.loading = false;
             g_hist_job.completed.store(false);
             if (st.view_mode == ViewMode::Buoyancy) {
-                viewer_build_layout(st);
-                viewer_fit_view(st, st.last_canvas_w, st.last_canvas_h);
+                st.async_relayout_needed = true;
             }
         }
     }

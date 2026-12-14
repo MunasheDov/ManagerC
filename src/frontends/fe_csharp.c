@@ -421,6 +421,10 @@ static int cs_index_files(const IRBuilder *ir, const char **files, uint32_t nfil
 
     /* Pass 1: Parse every .cs file for types, fields, properties, and method spans */
     for (uint32_t fi = 0; fi < nfiles; fi++) {
+        if ((fi & 31u) == 31u || fi + 1 == nfiles) {
+            printf("introspect: progress %u/%u\n", fi + 1, nfiles);
+            fflush(stdout);
+        }
         cfs[fi] = load_cs_file(files[fi]);
         if (cfs[fi].ml.nlines == 0) continue;
 

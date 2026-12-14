@@ -277,13 +277,15 @@ struct ViewerState {
     int codepath_max_depth = 3;
     bool codepath_show_static = false;
 
-    /* Background non-blocking indexing state */
+    /* Background non-blocking indexing & layout state */
     std::string project_dir;
     bool reindex_requested = false;
+    bool async_relayout_needed = false;
     bool bg_indexing = false;
     int bg_index_done = 0;
     int bg_index_total = 0;
     std::string bg_index_label;
+    std::string bg_index_stage;
 
     Camera cam;
 
@@ -415,6 +417,7 @@ bool viewer_node_passes_filter(const ViewerState &st, int node_idx);
 bool viewer_container_passes_filter(const ViewerState &st, const ContainerBox &c);
 const char *viewer_lens_name(ColorLens lens);
 void viewer_start_prewarm(const ViewerState &st);
+void viewer_cancel_prewarm();
 void viewer_stop_prewarm();
 void viewer_fit_view(ViewerState &st, float canvas_w, float canvas_h);
 void viewer_rebuild_prompt(ViewerState &st);
