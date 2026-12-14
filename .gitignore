@@ -2,3 +2,4 @@ build/
 bin/
 *.marshal
 imgui.ini
+.managerc_tucache/

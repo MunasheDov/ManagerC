@@ -1,0 +1,38 @@
+# ManagerC Performance History Log
+#
+# Append one entry per milestone (and commit after each milestone).
+#
+# Standard Benchmarks:
+#   1. ManagerC (17 TUs: 7 .c + 10 .cpp, 4 cores):
+#      - introspect cold:        MC_NO_CACHE=1 /usr/bin/time -v ./bin/introspect ...
+#      - introspect incremental: touch 1 .cpp, /usr/bin/time -v ./bin/introspect ...
+#      - introspect warm:        0 modified,   /usr/bin/time -v ./bin/introspect ...
+#      - viewer load+layout:     /usr/bin/time -v ./bin/viewer codebase_index.marshal --headless-check
+#   2. Ramshackle (Unity C#, 1,187 .cs + 1,187 .cs.meta + 1,752 YAML):
+#      - introspect:             /usr/bin/time -v ./bin/introspect ...
+#      - viewer load+layout:     /usr/bin/time -v ./bin/viewer /tmp/ram_bench.marshal --headless-check
+#
+# Regression Thresholds (vs. previous milestone & baseline):
+#   - Timing: > +15% wall time on introspect or viewer --headless-check, or > +2.0 ms canvas frame time
+#   - Memory: > +15% or > +50 MB peak RSS
+# ==============================================================================
+
+[2026-12-14] commit=42075c0 (pre-mmap / pre-tucache baseline)
+  ManagerC introspect (17 TUs):
+    cold:        4.91 s   cpu=259%   peak_rss=705.5 MB
+  Ramshackle (1,187 .cs + 1,752 YAML):
+    introspect:  3.82 s   (3817.1 ms min of 3)
+    viewer:      1.21 s   (1205.7 ms min of 3)
+  Verdict: Initial pre-optimization baseline.
+
+[2026-12-14] commit=uncommitted (unified mmap loader + parallel streaming parse/walk + .managerc_tucache)
+  ManagerC introspect (17 TUs):
+    cold:        3.41 s   cpu=333%   peak_rss=432.4 MB   (-30.5% time, -38.7% RSS)
+    incremental: 0.99 s   cpu=101%   peak_rss=159.2 MB   (16/17 cached, 1 .cpp modified)
+    warm:        0.17 s   cpu=104%   peak_rss=108.4 MB   (17/17 cached)
+  ManagerC viewer --headless-check (379 nodes, 1,090 agg edges):
+    load+layout: 0.10 s   peak_rss=58.1 MB
+  Ramshackle (1,187 .cs + 1,752 YAML):
+    introspect:  2.82 s   (2819.7 ms min of 3, -26.1% vs baseline)
+    viewer:      1.26 s   (1263.9 ms min of 3, within run-to-run variance)
+  Verdict: PASS — major improvement in both wall time and peak RSS; no regressions.

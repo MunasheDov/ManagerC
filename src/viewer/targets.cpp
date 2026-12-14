@@ -189,21 +189,27 @@ void viewer_discover_targets(ViewerState &st) {
     /* 1. Try parsing Makefile */
     fs::path mk = idx_dir / "Makefile";
     if (fs::exists(mk)) {
-        std::ifstream f(mk);
+        McMappedFile mf;
         std::vector<std::string> raw_lines;
-        std::string line, acc;
-        while (std::getline(f, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (!line.empty() && line.back() == '\\') {
-                line.pop_back();
-                acc += line + " ";
-            } else {
-                acc += line;
-                raw_lines.push_back(acc);
-                acc.clear();
+        if (mc_mmap_open(mk.c_str(), &mf)) {
+            const char *cur = mf.data;
+            const char *end = mf.data + mf.size;
+            const char *lp = nullptr;
+            uint32_t llen = 0;
+            std::string acc;
+            while (mc_next_line(&cur, end, &lp, &llen)) {
+                if (llen > 0 && lp[llen - 1] == '\\') {
+                    acc.append(lp, llen - 1);
+                    acc.push_back(' ');
+                } else {
+                    acc.append(lp, llen);
+                    raw_lines.push_back(std::move(acc));
+                    acc.clear();
+                }
             }
+            if (!acc.empty()) raw_lines.push_back(std::move(acc));
+            mc_mmap_close(&mf);
         }
-        if (!acc.empty()) raw_lines.push_back(acc);
 
         std::map<std::string, std::string> vars;
         for (const auto &l : raw_lines) {

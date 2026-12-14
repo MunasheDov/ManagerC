@@ -331,23 +331,20 @@ const std::string &viewer_node_doc_comment(ViewerState &st, int node_idx) {
     uint32_t decl_ln = n.is_struct ? st.idx.structs[n.row_idx].line : st.idx.funcs[n.row_idx].line;
     if (fidx >= st.idx.file_count || decl_ln <= 1) return n.doc_comment;
 
-    FILE *f = fopen(st.idx.files[fidx].path, "r");
-    if (!f) return n.doc_comment;
+    McMappedLines ml;
+    if (!mc_mmap_open_lines(st.idx.files[fidx].path, &ml)) return n.doc_comment;
 
     uint32_t win_start = (decl_ln > 32) ? (decl_ln - 32) : 1;
+    uint32_t win_end = std::min(decl_ln - 1, ml.nlines);
     std::vector<std::string> lines;
-    char lbuf[1024];
-    uint32_t ln = 0;
-    while (fgets(lbuf, sizeof(lbuf), f)) {
-        ln++;
-        if (ln >= decl_ln) break;
-        if (ln >= win_start) {
-            size_t len = strlen(lbuf);
-            while (len > 0 && (lbuf[len - 1] == '\n' || lbuf[len - 1] == '\r')) lbuf[--len] = '\0';
-            lines.emplace_back(lbuf);
+    if (win_start <= win_end) {
+        lines.reserve(win_end - win_start + 1);
+        for (uint32_t ln = win_start; ln <= win_end; ln++) {
+            McLineView lv = ml.lines[ln - 1];
+            lines.emplace_back(lv.ptr, lv.len);
         }
     }
-    fclose(f);
+    mc_mmap_close_lines(&ml);
     if (lines.empty()) return n.doc_comment;
 
     auto trim = [](const std::string &s) -> std::string {
@@ -596,28 +593,32 @@ bool viewer_edge_endpoints(const ViewerState &st, const EdgeRow &ed, int &from_n
 static std::vector<std::string> scan_file_includes(const char *path) {
     std::vector<std::string> out;
     if (!path || !path[0]) return out;
-    FILE *f = fopen(path, "r");
-    if (!f) return out;
-    char line[512];
+    McMappedFile mf;
+    if (!mc_mmap_open(path, &mf)) return out;
+    const char *cur = mf.data;
+    const char *end = mf.data + mf.size;
+    const char *lp = nullptr;
+    uint32_t llen = 0;
     int nlines = 0;
-    while (fgets(line, sizeof(line), f) && nlines < 160) {
+    while (nlines < 160 && mc_next_line(&cur, end, &lp, &llen)) {
         nlines++;
-        char *p = line;
-        while (*p == ' ' || *p == '\t') p++;
-        if (strncmp(p, "#include", 8) == 0 || strncmp(p, "%include", 8) == 0 || strncmp(p, ".include", 8) == 0) {
+        const char *p = lp;
+        const char *lend = lp + llen;
+        while (p < lend && (*p == ' ' || *p == '\t')) p++;
+        if ((size_t)(lend - p) >= 8 &&
+            (memcmp(p, "#include", 8) == 0 || memcmp(p, "%include", 8) == 0 || memcmp(p, ".include", 8) == 0)) {
             p += 8;
-            while (*p == ' ' || *p == '\t') p++;
-            if (*p == '"' || *p == '<') {
+            while (p < lend && (*p == ' ' || *p == '\t')) p++;
+            if (p < lend && (*p == '"' || *p == '<')) {
                 char close = (*p == '"') ? '"' : '>';
-                char *end = strchr(p + 1, close);
-                if (end) {
-                    std::string inc(p, (size_t)(end - p + 1));
-                    out.push_back(inc);
+                const char *ce = (const char *)memchr(p + 1, close, (size_t)(lend - (p + 1)));
+                if (ce) {
+                    out.emplace_back(p, (size_t)(ce - p + 1));
                 }
             }
         }
     }
-    fclose(f);
+    mc_mmap_close(&mf);
     return out;
 }
 
@@ -1319,7 +1320,9 @@ void viewer_build_layout(ViewerState &st) {
         for (const auto &ss : subs) if (!ss.isolated) { active_sub_cnt++; l_counts[ss.layer]++; }
         int max_l_cnt = 0;
         for (int l = 0; l < MAX_LAYERS; l++) max_l_cnt = std::max(max_l_cnt, l_counts[l]);
+        bool used_ratio_fallback = false;
         if (active_sub_cnt >= 6 && max_l_cnt * 10 > active_sub_cnt * 7) {
+            used_ratio_fallback = true;
             std::vector<int> act;
             for (size_t s = 0; s < subs.size(); s++) if (!subs[s].isolated) act.push_back((int)s);
             std::sort(act.begin(), act.end(), [&](int a, int b) {
@@ -1467,7 +1470,9 @@ void viewer_build_layout(ViewerState &st) {
         float cur_x = 80.0f;
         float flow_y0 = 100.0f;
         float flow_y1 = flow_y0 + max_col_h;
-        static const char *col_labels_4[4] = { "ENTRY", "ORCHESTRATION", "CORE", "LEAF" };
+        static const char *col_labels_flow[4]  = { "TOP-LEVEL (CALLERS)", "CALLERS / MID", "SHARED", "FOUNDATION / DATA" };
+        static const char *col_labels_ratio[4] = { "HIGH OUTFLOW (CALLERS)", "OUTFLOW / MIXED", "INFLOW / MIXED", "HIGH INFLOW (FOUNDATION)" };
+        const char **col_labels = used_ratio_fallback ? col_labels_ratio : col_labels_flow;
         for (int l = 0; l < num_layers; l++) {
             float cy = flow_y0 + std::max(0.0f, (max_col_h - col_h[l]) * 0.5f);
             for (int s : cols[l]) {
@@ -1476,9 +1481,9 @@ void viewer_build_layout(ViewerState &st) {
                 cy += subs[s].h + ROW_GAP_Y;
             }
             const char *lbl = (num_layers == 1) ? "SUBSYSTEMS"
-                            : (l == 0) ? col_labels_4[0]
-                            : (l == num_layers - 1) ? col_labels_4[3]
-                            : (l == 1 ? col_labels_4[1] : col_labels_4[2]);
+                            : (l == 0) ? col_labels[0]
+                            : (l == num_layers - 1) ? col_labels[3]
+                            : (num_layers == 3 ? "MID-LAYER" : (l == 1 ? col_labels[1] : col_labels[2]));
             TierBand tb;
             tb.tier = l;
             tb.label = lbl;
@@ -1547,6 +1552,7 @@ void viewer_build_layout(ViewerState &st) {
                 cbox.subtitle = "";
                 cbox.includes = fc.incs;
                 cbox.is_header = fc.is_header;
+                cbox.has_entry = fc.has_entry;
                 cbox.tier = ss.layer;
                 cbox.cluster_id = (uint32_t)s;
                 cbox.struct_count = fc.struct_count;

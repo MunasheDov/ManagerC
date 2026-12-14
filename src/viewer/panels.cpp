@@ -685,21 +685,19 @@ static void draw_real_source_box(ViewerState &st, uint32_t file_idx, uint32_t fn
         s_cache_s = start_ln;
         s_cache_e = end_ln;
         s_cache_lines.clear();
-        FILE *f = fopen(fpath, "r");
-        s_cache_ok = (f != nullptr);
-        if (f) {
-            char lbuf[1024];
-            uint32_t ln = 0;
-            while (fgets(lbuf, sizeof(lbuf), f)) {
-                ln++;
-                if (ln > end_ln) break;
-                if (ln >= start_ln) {
-                    size_t ll = strlen(lbuf);
-                    while (ll > 0 && (lbuf[ll - 1] == '\n' || lbuf[ll - 1] == '\r')) lbuf[--ll] = '\0';
-                    s_cache_lines.emplace_back(ln, std::string(lbuf, ll));
+        McMappedLines ml;
+        s_cache_ok = (mc_mmap_open_lines(fpath, &ml) != 0);
+        if (s_cache_ok) {
+            uint32_t lo = std::max(1u, start_ln);
+            uint32_t hi = std::min(end_ln, ml.nlines);
+            if (lo <= hi) {
+                s_cache_lines.reserve(hi - lo + 1);
+                for (uint32_t ln = lo; ln <= hi; ln++) {
+                    McLineView lv = ml.lines[ln - 1];
+                    s_cache_lines.emplace_back(ln, std::string(lv.ptr, lv.len));
                 }
             }
-            fclose(f);
+            mc_mmap_close_lines(&ml);
         }
     }
 
@@ -783,6 +781,28 @@ void viewer_draw_inspector(ViewerState &st) {
                         ImGui::PushID(45000 + (int)ri);
                         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.24f, 0.34f, 1.0f));
                         if (ImGui::SmallButton(refs[ri].c_str())) viewer_select_node(st, target_ni, true);
+                        if (ImGui::IsItemHovered()) {
+                            const GraphNode &tn = st.nodes[target_ni];
+                            ImGui::BeginTooltip();
+                            if (tn.is_struct) {
+                                const StructRow &tsr = st.idx.structs[tn.row_idx];
+                                char bstr[32]; viewer_format_bytes(tsr.size_bytes, bstr, sizeof(bstr));
+                                ImGui::TextColored(ImVec4(0.55f, 0.82f, 1.0f, 1.0f), "struct %s", tsr.name);
+                                ImGui::TextDisabled("%s | %u fields | %s", bstr, tsr.field_count, viewer_node_file_base(st, target_ni));
+                            } else {
+                                const FuncRow &tfr = st.idx.funcs[tn.row_idx];
+                                ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.45f, 1.0f), "%s", tfr.name);
+                                ImGui::TextDisabled("%s | %d LOC | %d callsites", viewer_node_file_base(st, target_ni), tn.loc, tn.callsite_count);
+                            }
+                            const std::string &tdoc = viewer_node_doc_comment(st, target_ni);
+                            if (!tdoc.empty()) {
+                                ImGui::Separator();
+                                ImGui::PushTextWrapPos(360.0f);
+                                ImGui::TextColored(ImVec4(0.68f, 0.86f, 0.78f, 1.0f), "%s", tdoc.c_str());
+                                ImGui::PopTextWrapPos();
+                            }
+                            ImGui::EndTooltip();
+                        }
                         ImGui::PopStyleColor();
                         ImGui::PopID();
                     }
@@ -921,6 +941,28 @@ void viewer_draw_inspector(ViewerState &st) {
                         ImGui::PushID(46000 + (int)ri);
                         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.14f, 0.24f, 0.34f, 1.0f));
                         if (ImGui::SmallButton(refs[ri].c_str())) viewer_select_node(st, target_ni, true);
+                        if (ImGui::IsItemHovered()) {
+                            const GraphNode &tn = st.nodes[target_ni];
+                            ImGui::BeginTooltip();
+                            if (tn.is_struct) {
+                                const StructRow &tsr = st.idx.structs[tn.row_idx];
+                                char bstr[32]; viewer_format_bytes(tsr.size_bytes, bstr, sizeof(bstr));
+                                ImGui::TextColored(ImVec4(0.55f, 0.82f, 1.0f, 1.0f), "struct %s", tsr.name);
+                                ImGui::TextDisabled("%s | %u fields | %s", bstr, tsr.field_count, viewer_node_file_base(st, target_ni));
+                            } else {
+                                const FuncRow &tfr = st.idx.funcs[tn.row_idx];
+                                ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.45f, 1.0f), "%s", tfr.name);
+                                ImGui::TextDisabled("%s | %d LOC | %d callsites", viewer_node_file_base(st, target_ni), tn.loc, tn.callsite_count);
+                            }
+                            const std::string &tdoc = viewer_node_doc_comment(st, target_ni);
+                            if (!tdoc.empty()) {
+                                ImGui::Separator();
+                                ImGui::PushTextWrapPos(360.0f);
+                                ImGui::TextColored(ImVec4(0.68f, 0.86f, 0.78f, 1.0f), "%s", tdoc.c_str());
+                                ImGui::PopTextWrapPos();
+                            }
+                            ImGui::EndTooltip();
+                        }
                         ImGui::PopStyleColor();
                         ImGui::PopID();
                     }

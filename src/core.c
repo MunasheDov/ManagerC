@@ -7,6 +7,9 @@
 #include <string.h>
 #include <stdarg.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
 #include "core.h"
 #include "marshal.h"
 
@@ -646,4 +649,90 @@ int core_clipboard_copy(const char *text) {
     }
     unlink(tmpl);
     return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Unified read-only mmap file loader                                  */
+/* ------------------------------------------------------------------ */
+
+int mc_mmap_open(const char *path, McMappedFile *out) {
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    if (!path || !path[0]) return 0;
+
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return 0;
+    }
+
+    if (st.st_size <= 0) {
+        close(fd);
+        out->data = "";
+        out->size = 0;
+        out->is_mmap = 0;
+        return 1;
+    }
+
+    size_t sz = (size_t)st.st_size;
+    void *addr = mmap(NULL, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (addr == MAP_FAILED) return 0;
+
+    out->data = (const char *)addr;
+    out->size = sz;
+    out->is_mmap = 1;
+    return 1;
+}
+
+void mc_mmap_close(McMappedFile *mf) {
+    if (!mf) return;
+    if (mf->is_mmap && mf->data && mf->size > 0) {
+        munmap((void *)mf->data, mf->size);
+    }
+    memset(mf, 0, sizeof(*mf));
+}
+
+int mc_mmap_open_lines(const char *path, McMappedLines *out) {
+    if (!out) return 0;
+    memset(out, 0, sizeof(*out));
+    if (!mc_mmap_open(path, &out->map)) return 0;
+    if (out->map.size == 0) return 1;
+
+    uint32_t cap = (uint32_t)(out->map.size / 36) + 32;
+    out->lines = (McLineView *)malloc(cap * sizeof(McLineView));
+    if (!out->lines) {
+        mc_mmap_close(&out->map);
+        return 0;
+    }
+
+    const char *cur = out->map.data;
+    const char *end = out->map.data + out->map.size;
+    const char *lp = NULL;
+    uint32_t ll = 0;
+    while (mc_next_line(&cur, end, &lp, &ll)) {
+        if (out->nlines >= cap) {
+            cap *= 2;
+            McLineView *nl = (McLineView *)realloc(out->lines, cap * sizeof(McLineView));
+            if (!nl) {
+                mc_mmap_close_lines(out);
+                return 0;
+            }
+            out->lines = nl;
+        }
+        out->lines[out->nlines].ptr = lp;
+        out->lines[out->nlines].len = ll;
+        out->nlines++;
+    }
+    return 1;
+}
+
+void mc_mmap_close_lines(McMappedLines *ml) {
+    if (!ml) return;
+    free(ml->lines);
+    mc_mmap_close(&ml->map);
+    memset(ml, 0, sizeof(*ml));
 }

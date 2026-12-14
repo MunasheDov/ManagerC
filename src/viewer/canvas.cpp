@@ -85,20 +85,18 @@ static void ensure_body_loaded(const ViewerState &st, GraphNode &n) {
     n.body_loaded = true;
     const FuncRow &fr = st.idx.funcs[n.row_idx];
     if (fr.file_idx >= st.idx.file_count || fr.line == 0 || fr.end_line < fr.line) return;
-    FILE *f = fopen(st.idx.files[fr.file_idx].path, "r");
-    if (!f) return;
-    char lbuf[512];
-    uint32_t ln = 0;
-    while (fgets(lbuf, sizeof(lbuf), f)) {
-        ln++;
-        if (ln > fr.end_line) break;
-        if (ln >= fr.line) {
-            size_t len = strlen(lbuf);
-            while (len > 0 && (lbuf[len - 1] == '\n' || lbuf[len - 1] == '\r')) lbuf[--len] = '\0';
-            n.body_lines.emplace_back(lbuf);
+    McMappedLines ml;
+    if (!mc_mmap_open_lines(st.idx.files[fr.file_idx].path, &ml)) return;
+    uint32_t lo = fr.line;
+    uint32_t hi = std::min(fr.end_line, ml.nlines);
+    if (lo <= hi) {
+        n.body_lines.reserve(hi - lo + 1);
+        for (uint32_t ln = lo; ln <= hi; ln++) {
+            McLineView lv = ml.lines[ln - 1];
+            n.body_lines.emplace_back(lv.ptr, lv.len);
         }
     }
-    fclose(f);
+    mc_mmap_close_lines(&ml);
 }
 
 static ImVec2 w2s(const ViewerState &st, ImVec2 origin, float wx, float wy) {
@@ -567,6 +565,54 @@ void viewer_draw_canvas(ViewerState &st) {
         return drew_any ? (cy + ph + 3.0f) : start.y;
     };
 
+    /* Helper: render rich tooltip for a target node (used by See-also links & node hover) */
+    auto draw_node_tooltip = [&](int ni, const char *see_prefix) {
+        if (ni < 0 || ni >= (int)st.nodes.size()) return;
+        const GraphNode &hn = st.nodes[ni];
+        ImGui::BeginTooltip();
+        if (see_prefix && see_prefix[0]) {
+            ImGui::TextDisabled("%s", see_prefix);
+        }
+        if (hn.is_struct) {
+            const StructRow &sr = st.idx.structs[hn.row_idx];
+            char bstr[32];
+            viewer_format_bytes(sr.size_bytes, bstr, sizeof(bstr));
+            ImGui::TextColored(ImVec4(0.55f, 0.82f, 1.0f, 1.0f), "struct %s", sr.name);
+            ImGui::Text("%s (align %u) | %u fields | %s", bstr, sr.align_bytes, sr.field_count, viewer_node_file_base(st, ni));
+        } else {
+            const FuncRow &fr = st.idx.funcs[hn.row_idx];
+            ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.45f, 1.0f), "%s", fr.name);
+            ImGui::TextDisabled("%s | %d LOC | %d callsites%s",
+                                viewer_node_file_base(st, ni), hn.loc, hn.callsite_count,
+                                hn.is_unused ? " (unused)" : "");
+            ImGui::TextUnformatted(fr.signature);
+        }
+        const std::string &doc = viewer_node_doc_comment(st, ni);
+        if (!doc.empty()) {
+            ImGui::Separator();
+            ImGui::PushTextWrapPos(380.0f);
+            ImGui::TextColored(ImVec4(0.68f, 0.86f, 0.78f, 1.0f), "%s", doc.c_str());
+            ImGui::PopTextWrapPos();
+        }
+        if (hn.mt_hazard && !hn.mt_threads.empty()) {
+            std::string tl;
+            for (size_t ti = 0; ti < hn.mt_threads.size(); ti++) {
+                if (ti > 0) tl += ", ";
+                tl += hn.mt_threads[ti];
+            }
+            ImGui::TextColored(ImVec4(0.98f, 0.58f, 0.36f, 1.0f), "[MT] Unlocked mutation across threads: %s", tl.c_str());
+        }
+        if ((size_t)ni < st.node_changed.size() && st.node_changed[ni]) {
+            ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.58f, 1.0f), "[MOD] Modified vs git HEAD");
+        }
+        if (ni < (int)node_notes.size() && node_notes[ni].count > 0) {
+            std::string pill = format_note_pill(node_notes[ni].first_note, node_notes[ni].count);
+            ImGui::TextColored(ImVec4(0.98f, 0.80f, 0.28f, 1.0f), "Note: %s (%d total)",
+                               pill.c_str(), node_notes[ni].count);
+        }
+        ImGui::EndTooltip();
+    };
+
     /* 0. Continuous World-Space Macro Facade (zoom < 30%, unfocused):
        Uses the EXACT SAME world coords (x0,y0,x1,y1) so mouse-wheel zoom & pan
        ALWAYS move smoothly with zero teleports! */
@@ -796,7 +842,7 @@ void viewer_draw_canvas(ViewerState &st) {
                 LangKind clk = viewer_container_lang(st, c);
                 bool lang_ok = (st.active_lang == 0 || (int)clk == st.active_lang);
                 int alpha = (!in_tgt || !lang_ok || (st.filter_changed_only && !c_mod)) ? 36 : 240;
-                bool is_entry_file = (st.view_mode == ViewMode::FileTU && c.tier == 0 && !c.is_header && !c.is_struct_container);
+                bool is_entry_file = (st.view_mode == ViewMode::FileTU && c.has_entry && !c.is_header && !c.is_struct_container);
                 ImU32 fill = (c.is_header || c.is_struct_container)
                     ? (is_hov ? IM_COL32(40, 60, 92, alpha) : IM_COL32(28, 41, 64, alpha))
                     : (is_entry_file
@@ -849,7 +895,7 @@ void viewer_draw_canvas(ViewerState &st) {
             bool draw_lang_pill = (clk != LangKind::Unknown && cw >= 84.0f && ch >= 58.0f);
 
             if (!use_sdf) {
-                bool is_entry_file = (st.view_mode == ViewMode::FileTU && c.tier == 0 && !c.is_header && !c.is_struct_container);
+                bool is_entry_file = (st.view_mode == ViewMode::FileTU && c.has_entry && !c.is_header && !c.is_struct_container);
                 ImU32 fill = (c.is_header || c.is_struct_container)
                     ? (is_hov ? IM_COL32(40, 60, 92, alpha) : IM_COL32(28, 41, 64, alpha))
                     : (is_entry_file
@@ -1072,7 +1118,9 @@ void viewer_draw_canvas(ViewerState &st) {
             }
         }
 
-        if (hovered && hit_container >= 0 && !ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
+        if (hovered && hit_see_macro >= 0 && !ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
+            draw_node_tooltip(hit_see_macro, "See also (click to jump):");
+        } else if (hovered && hit_container >= 0 && !ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
             const auto &c = st.containers[hit_container];
             ImGui::BeginTooltip();
             ImGui::TextColored(ImVec4(0.6f, 0.85f, 1.0f, 1.0f), "%s", c.title.c_str());
@@ -2127,8 +2175,10 @@ void viewer_draw_canvas(ViewerState &st) {
 
     int hit_node = (hit_active_node >= 0) ? hit_active_node : ((hit_incident_edge < 0) ? hit_bg_node : -1);
 
-    /* Hover tooltip: specific struct field/string (wrapped text) takes priority over generic node tooltip */
-    if (hovered && hov_field.active && !ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
+    /* Hover tooltip: see-also pill > specific struct field/string > generic node tooltip */
+    if (hovered && hit_see_detail >= 0 && !ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
+        draw_node_tooltip(hit_see_detail, "See also (click to jump):");
+    } else if (hovered && hov_field.active && !ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
         ImGui::BeginTooltip();
         if (hov_field.is_pad) {
             ImGui::TextColored(ImVec4(0.96f, 0.66f, 0.34f, 1.0f), "%s  %s",
@@ -2148,46 +2198,7 @@ void viewer_draw_canvas(ViewerState &st) {
         }
         ImGui::EndTooltip();
     } else if (hovered && hit_node >= 0 && !ImGui::IsMouseDragging(ImGuiMouseButton_Left)) {
-        const GraphNode &hn = st.nodes[hit_node];
-        ImGui::BeginTooltip();
-        if (hn.is_struct) {
-            const StructRow &sr = st.idx.structs[hn.row_idx];
-            char bstr[32];
-            viewer_format_bytes(sr.size_bytes, bstr, sizeof(bstr));
-            ImGui::TextColored(ImVec4(0.55f, 0.82f, 1.0f, 1.0f), "struct %s", sr.name);
-            ImGui::Text("%s (align %u) | %u fields | %s", bstr, sr.align_bytes, sr.field_count, viewer_node_file_base(st, hit_node));
-        } else {
-            const FuncRow &fr = st.idx.funcs[hn.row_idx];
-            ImGui::TextColored(ImVec4(0.95f, 0.85f, 0.45f, 1.0f), "%s", fr.name);
-            ImGui::TextDisabled("%s | %d LOC | %d callsites%s",
-                                viewer_node_file_base(st, hit_node), hn.loc, hn.callsite_count,
-                                hn.is_unused ? " (unused)" : "");
-            ImGui::TextUnformatted(fr.signature);
-        }
-        const std::string &doc = viewer_node_doc_comment(st, hit_node);
-        if (!doc.empty()) {
-            ImGui::Separator();
-            ImGui::PushTextWrapPos(380.0f);
-            ImGui::TextColored(ImVec4(0.68f, 0.86f, 0.78f, 1.0f), "%s", doc.c_str());
-            ImGui::PopTextWrapPos();
-        }
-        if (hn.mt_hazard && !hn.mt_threads.empty()) {
-            std::string tl;
-            for (size_t ti = 0; ti < hn.mt_threads.size(); ti++) {
-                if (ti > 0) tl += ", ";
-                tl += hn.mt_threads[ti];
-            }
-            ImGui::TextColored(ImVec4(0.98f, 0.58f, 0.36f, 1.0f), "[MT] Unlocked mutation across threads: %s", tl.c_str());
-        }
-        if ((size_t)hit_node < st.node_changed.size() && st.node_changed[hit_node]) {
-            ImGui::TextColored(ImVec4(0.45f, 0.92f, 0.58f, 1.0f), "[MOD] Modified vs git HEAD");
-        }
-        if (node_notes[hit_node].count > 0) {
-            std::string pill = format_note_pill(node_notes[hit_node].first_note, node_notes[hit_node].count);
-            ImGui::TextColored(ImVec4(0.98f, 0.80f, 0.28f, 1.0f), "Note: %s (%d total)",
-                               pill.c_str(), node_notes[hit_node].count);
-        }
-        ImGui::EndTooltip();
+        draw_node_tooltip(hit_node, nullptr);
     }
 
     bool clicked = hovered && ImGui::IsMouseReleased(ImGuiMouseButton_Left) &&

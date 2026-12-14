@@ -14,6 +14,7 @@
  */
 
 #include "frontend.h"
+#include "core.h"
 #include <ctype.h>
 #include <dirent.h>
 #include <stdio.h>
@@ -114,8 +115,7 @@ static int is_unity_lifecycle(const char *m) {
 }
 
 typedef struct {
-    char **lines;
-    uint32_t nlines;
+    McMappedLines ml;
     uint32_t file_idx;
     char file_sid[256];
     char abs_path[1024];
@@ -214,35 +214,25 @@ static CsFile load_cs_file(const char *path) {
     CsFile cf;
     memset(&cf, 0, sizeof(cf));
     snprintf(cf.abs_path, sizeof(cf.abs_path), "%s", path);
-    FILE *f = fopen(path, "r");
-    if (!f) return cf;
-    uint32_t cap = 128;
-    cf.lines = (char **)malloc(cap * sizeof(char *));
-    char buf[2048];
-    while (fgets(buf, sizeof(buf), f)) {
-        size_t len = strlen(buf);
-        while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) buf[--len] = '\0';
-        if (cf.nlines >= cap) {
-            cap *= 2;
-            cf.lines = (char **)realloc(cf.lines, cap * sizeof(char *));
-        }
-        cf.lines[cf.nlines++] = strdup(buf);
-    }
-    fclose(f);
+    if (!mc_mmap_open_lines(path, &cf.ml)) return cf;
 
     /* Read companion .cs.meta for Unity GUID */
     char mpath[1088];
     snprintf(mpath, sizeof(mpath), "%s.meta", path);
-    FILE *mf = fopen(mpath, "r");
-    if (mf) {
-        char mbuf[256];
+    McMappedFile meta;
+    if (mc_mmap_open(mpath, &meta)) {
+        const char *cur = meta.data;
+        const char *end = meta.data + meta.size;
+        const char *lp = NULL;
+        uint32_t llen = 0;
         int n = 0;
-        while (n++ < 12 && fgets(mbuf, sizeof(mbuf), mf)) {
-            if (!strncmp(mbuf, "guid:", 5)) {
-                const char *g = mbuf + 5;
-                while (*g == ' ' || *g == '\t') g++;
+        while (n++ < 12 && mc_next_line(&cur, end, &lp, &llen)) {
+            if (llen >= 5 && memcmp(lp, "guid:", 5) == 0) {
+                const char *g = lp + 5;
+                const char *lend = lp + llen;
+                while (g < lend && (*g == ' ' || *g == '\t')) g++;
                 size_t k = 0;
-                while (isxdigit((unsigned char)g[k]) && k + 1 < sizeof(cf.guid)) {
+                while (g + k < lend && isxdigit((unsigned char)g[k]) && k + 1 < sizeof(cf.guid)) {
                     cf.guid[k] = (char)tolower((unsigned char)g[k]);
                     k++;
                 }
@@ -250,35 +240,33 @@ static CsFile load_cs_file(const char *path) {
                 break;
             }
         }
-        fclose(mf);
+        mc_mmap_close(&meta);
     }
     return cf;
 }
 
 static void free_cs_file(CsFile *cf) {
-    for (uint32_t i = 0; i < cf->nlines; i++) free(cf->lines[i]);
-    free(cf->lines);
-    cf->lines = NULL;
-    cf->nlines = 0;
+    mc_mmap_close_lines(&cf->ml);
 }
 
 /* Strip C# comments and string literals from a single line (tracking block comment state). */
-static void strip_cs_line(const char *src, char *dst, size_t cap, int *in_block_comment) {
+static void strip_cs_line(McLineView lv, char *dst, size_t cap, int *in_block_comment) {
     size_t o = 0;
-    const char *s = src;
-    while (*s && o + 1 < cap) {
+    const char *s = lv.ptr;
+    const char *end = lv.ptr ? (lv.ptr + lv.len) : NULL;
+    while (s && s < end && o + 1 < cap) {
         if (*in_block_comment) {
-            if (s[0] == '*' && s[1] == '/') { *in_block_comment = 0; s += 2; }
+            if (s + 1 < end && s[0] == '*' && s[1] == '/') { *in_block_comment = 0; s += 2; }
             else s++;
             continue;
         }
-        if (s[0] == '/' && s[1] == '/') break;
-        if (s[0] == '/' && s[1] == '*') { *in_block_comment = 1; s += 2; continue; }
-        if (s[0] == '@' && s[1] == '"') {
+        if (s + 1 < end && s[0] == '/' && s[1] == '/') break;
+        if (s + 1 < end && s[0] == '/' && s[1] == '*') { *in_block_comment = 1; s += 2; continue; }
+        if (s + 1 < end && s[0] == '@' && s[1] == '"') {
             s += 2;
             dst[o++] = ' ';
-            while (*s) {
-                if (s[0] == '"' && s[1] == '"') s += 2;
+            while (s < end) {
+                if (s + 1 < end && s[0] == '"' && s[1] == '"') s += 2;
                 else if (*s == '"') { s++; break; }
                 else s++;
             }
@@ -287,8 +275,8 @@ static void strip_cs_line(const char *src, char *dst, size_t cap, int *in_block_
         if (*s == '"' || *s == '\'') {
             char q = *s++;
             dst[o++] = ' ';
-            while (*s) {
-                if (*s == '\\' && s[1]) s += 2;
+            while (s < end) {
+                if (*s == '\\' && s + 1 < end) s += 2;
                 else if (*s == q) { s++; break; }
                 else s++;
             }
@@ -350,29 +338,39 @@ static void scan_unity_yaml_dir(const char *dir_path, const StrMap *guid_to_clas
         if (!kind) continue;
         if (st.st_size > 16 * 1024 * 1024) continue; /* skip giant baked blobs */
 
-        FILE *f = fopen(full, "r");
-        if (!f) continue;
+        McMappedFile ym;
+        if (!mc_mmap_open(full, &ym)) continue;
         /* Track per-file dedup (at most 128 distinct scripts per prefab/scene) */
         uint32_t seen_cls[128];
         int nseen = 0;
-        char line[1024];
-        while (fgets(line, sizeof(line), f)) {
-            const char *ms = strstr(line, "m_Script:");
-            if (ms) {
-                const char *gp = strstr(ms, "guid:");
+        const char *p = ym.data;
+        const char *end = ym.data + ym.size;
+        while (p && p < end) {
+            const char *m = (const char *)memchr(p, 'm', (size_t)(end - p));
+            if (!m) break;
+            if ((size_t)(end - m) >= 9 && memcmp(m, "m_Script:", 9) == 0) {
+                const char *nl = (const char *)memchr(m + 9, '\n', (size_t)(end - (m + 9)));
+                const char *lend = nl ? nl : end;
+                const char *s = m + 9;
+                const char *gp = NULL;
+                while (s + 5 <= lend) {
+                    const char *g = (const char *)memchr(s, 'g', (size_t)(lend - s));
+                    if (!g || g + 5 > lend) break;
+                    if (memcmp(g, "guid:", 5) == 0) { gp = g + 5; break; }
+                    s = g + 1;
+                }
                 if (gp) {
-                    gp += 5;
-                    while (*gp == ' ' || *gp == '\t') gp++;
-                    char g[40]; size_t gk = 0;
-                    while (isxdigit((unsigned char)gp[gk]) && gk + 1 < sizeof(g)) {
-                        g[gk] = (char)tolower((unsigned char)gp[gk]);
+                    while (gp < lend && (*gp == ' ' || *gp == '\t')) gp++;
+                    char gbuf[40]; size_t gk = 0;
+                    while (gp + gk < lend && isxdigit((unsigned char)gp[gk]) && gk + 1 < sizeof(gbuf)) {
+                        gbuf[gk] = (char)tolower((unsigned char)gp[gk]);
                         gk++;
                     }
-                    g[gk] = '\0';
+                    gbuf[gk] = '\0';
                     uint32_t ci = 0;
-                    if (gk >= 16 && sm_get(guid_to_class, g, &ci, NULL) && ci < nclasses) {
+                    if (gk >= 16 && sm_get(guid_to_class, gbuf, &ci, NULL) && ci < nclasses) {
                         int dup = 0;
-                        for (int s = 0; s < nseen; s++) if (seen_cls[s] == ci) { dup = 1; break; }
+                        for (int k = 0; k < nseen; k++) if (seen_cls[k] == ci) { dup = 1; break; }
                         if (!dup) {
                             if (nseen < 128) seen_cls[nseen++] = ci;
                             if (kind == 1) classes[ci].prefab_refs++;
@@ -390,21 +388,26 @@ static void scan_unity_yaml_dir(const char *dir_path, const StrMap *guid_to_clas
                         }
                     }
                 }
-            }
-            const char *mn = strstr(line, "m_MethodName:");
-            if (mn && unity_ev_methods && method_wired) {
-                mn += 13;
-                while (*mn == ' ' || *mn == '\t') mn++;
+                p = nl ? (nl + 1) : end;
+            } else if (unity_ev_methods && method_wired &&
+                       (size_t)(end - m) >= 13 && memcmp(m, "m_MethodName:", 13) == 0) {
+                const char *nl = (const char *)memchr(m + 13, '\n', (size_t)(end - (m + 13)));
+                const char *lend = nl ? nl : end;
+                const char *mn = m + 13;
+                while (mn < lend && (*mn == ' ' || *mn == '\t')) mn++;
                 char mname[96]; size_t mk = 0;
-                while (is_id_char(mn[mk]) && mk + 1 < sizeof(mname)) { mname[mk] = mn[mk]; mk++; }
+                while (mn + mk < lend && is_id_char(mn[mk]) && mk + 1 < sizeof(mname)) { mname[mk] = mn[mk]; mk++; }
                 mname[mk] = '\0';
                 uint32_t mi = 0;
                 if (mk > 0 && sm_get(unity_ev_methods, mname, &mi, NULL)) {
                     method_wired[mi] = 1;
                 }
+                p = nl ? (nl + 1) : end;
+            } else {
+                p = m + 1;
             }
         }
-        fclose(f);
+        mc_mmap_close(&ym);
     }
     closedir(d);
 }
@@ -419,7 +422,7 @@ static int cs_index_files(const IRBuilder *ir, const char **files, uint32_t nfil
     /* Pass 1: Parse every .cs file for types, fields, properties, and method spans */
     for (uint32_t fi = 0; fi < nfiles; fi++) {
         cfs[fi] = load_cs_file(files[fi]);
-        if (cfs[fi].nlines == 0) continue;
+        if (cfs[fi].ml.nlines == 0) continue;
 
         cs_rel_sid(src_root, files[fi], cfs[fi].file_sid, sizeof(cfs[fi].file_sid));
         cfs[fi].file_idx = ir->add_file(ir->ctx, files[fi], cfs[fi].file_sid, 0);
@@ -432,9 +435,9 @@ static int cs_index_files(const IRBuilder *ir, const char **files, uint32_t nfil
         int open_method = -1;
         int open_method_depth = -1;
 
-        for (uint32_t ln = 0; ln < cfs[fi].nlines; ln++) {
+        for (uint32_t ln = 0; ln < cfs[fi].ml.nlines; ln++) {
             char clean[2048];
-            strip_cs_line(cfs[fi].lines[ln], clean, sizeof(clean), &in_blk);
+            strip_cs_line(cfs[fi].ml.lines[ln], clean, sizeof(clean), &in_blk);
             char *p = clean;
             while (*p && isspace((unsigned char)*p)) p++;
 
@@ -760,9 +763,9 @@ static int cs_index_files(const IRBuilder *ir, const char **files, uint32_t nfil
         const char *own_cls = (cm->class_idx >= 0) ? classes[cm->class_idx].short_name : "";
         int in_blk = 0;
 
-        for (uint32_t ln = cm->start_line; ln <= cm->end_line && ln <= cf->nlines; ln++) {
+        for (uint32_t ln = cm->start_line; ln <= cm->end_line && ln <= cf->ml.nlines; ln++) {
             char clean[2048];
-            strip_cs_line(cf->lines[ln - 1], clean, sizeof(clean), &in_blk);
+            strip_cs_line(cf->ml.lines[ln - 1], clean, sizeof(clean), &in_blk);
             if (ln == cm->start_line) {
                 const char *body = strstr(clean, "=>");
                 if (!body) body = strchr(clean, '{');

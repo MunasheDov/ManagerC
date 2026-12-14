@@ -71,35 +71,43 @@ static void sb_printf(SBuf *b, const char *fmt, ...) {
     sb_adds(b, tmp);
 }
 static char *read_file(const char *path) {
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    SBuf b = {0};
-    char chunk[8192]; size_t n;
-    while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0) sb_addn(&b, chunk, n);
-    fclose(f);
-    if (!b.buf) { b.buf = xstrdup(""); }
-    return b.buf;
+    McMappedFile mf;
+    if (!mc_mmap_open(path, &mf)) return NULL;
+    char *out = xmalloc(mf.size + 1);
+    if (mf.size > 0 && mf.data) memcpy(out, mf.data, mf.size);
+    out[mf.size] = '\0';
+    mc_mmap_close(&mf);
+    return out;
 }
 
-/* Cached file contents so body_visitor doesn't re-read from disk per line. */
-typedef struct { char *path; char *content; } FileCacheEntry;
-static FileCacheEntry *g_file_cache = NULL;
+/* Thread-safe cached mmap'd line slices so parallel workers don't re-read or O(N)-scan lines. */
+typedef struct { char *path; McMappedLines ml; int ok; } FileCacheEntry;
+static FileCacheEntry **g_file_cache = NULL;
 static size_t g_file_cache_len = 0, g_file_cache_cap = 0;
+static pthread_mutex_t g_file_cache_mu = PTHREAD_MUTEX_INITIALIZER;
 
-static const char *read_file_cached(const char *path) {
+static const McMappedLines *read_file_lines_cached(const char *path) {
     if (!path || !path[0]) return NULL;
+    pthread_mutex_lock(&g_file_cache_mu);
     for (size_t i = 0; i < g_file_cache_len; i++) {
-        if (!strcmp(g_file_cache[i].path, path)) return g_file_cache[i].content;
+        if (!strcmp(g_file_cache[i]->path, path)) {
+            const McMappedLines *res = g_file_cache[i]->ok ? &g_file_cache[i]->ml : NULL;
+            pthread_mutex_unlock(&g_file_cache_mu);
+            return res;
+        }
     }
-    char *content = read_file(path);
+    FileCacheEntry *e = xmalloc(sizeof(FileCacheEntry));
+    e->path = xstrdup(path);
+    memset(&e->ml, 0, sizeof(e->ml));
+    e->ok = mc_mmap_open_lines(path, &e->ml);
     if (g_file_cache_len >= g_file_cache_cap) {
         g_file_cache_cap = g_file_cache_cap ? g_file_cache_cap * 2 : 32;
-        g_file_cache = xrealloc(g_file_cache, g_file_cache_cap * sizeof(FileCacheEntry));
+        g_file_cache = xrealloc(g_file_cache, g_file_cache_cap * sizeof(FileCacheEntry *));
     }
-    g_file_cache[g_file_cache_len].path = xstrdup(path);
-    g_file_cache[g_file_cache_len].content = content;
-    g_file_cache_len++;
-    return content;
+    g_file_cache[g_file_cache_len++] = e;
+    const McMappedLines *res = e->ok ? &e->ml : NULL;
+    pthread_mutex_unlock(&g_file_cache_mu);
+    return res;
 }
 
 /* Canonical absolute path (realpath, falling back to cwd-join). */
@@ -294,6 +302,208 @@ static uint32_t find_func_by_name(Builder *b, const char *name) {
     return INDEX_INVALID_IDX;
 }
 
+static void builder_free(Builder *b) {
+    if (!b) return;
+    if (b->func_usr) {
+        for (uint32_t i = 0; i < b->func_usr_cap; i++) free(b->func_usr[i]);
+        free(b->func_usr);
+    }
+    free(b->files);
+    free(b->structs);
+    free(b->fields);
+    free(b->funcs);
+    free(b->edges);
+    free(b->sources);
+    free(b->clusters);
+    memset(b, 0, sizeof(*b));
+}
+
+/* Deterministically merge a single-TU Builder `src` into `dst`, remapping all indices. */
+static void builder_merge(Builder *dst, const Builder *src) {
+    if (!src || (src->nfiles == 0 && src->nstructs == 0 && src->nfuncs == 0 && src->nedges == 0))
+        return;
+
+    uint32_t *file_map   = src->nfiles   ? xmalloc(src->nfiles   * sizeof(uint32_t)) : NULL;
+    uint32_t *struct_map = src->nstructs ? xmalloc(src->nstructs * sizeof(uint32_t)) : NULL;
+    uint32_t *field_map  = src->nfields  ? xmalloc(src->nfields  * sizeof(uint32_t)) : NULL;
+    uint32_t *func_map   = src->nfuncs   ? xmalloc(src->nfuncs   * sizeof(uint32_t)) : NULL;
+    for (uint32_t i = 0; i < src->nfields; i++) field_map[i] = INDEX_INVALID_IDX;
+
+    /* 1. Files */
+    for (uint32_t i = 0; i < src->nfiles; i++) {
+        uint32_t df = b_add_file(dst, src->files[i].sid, src->files[i].path);
+        if (src->files[i].is_header) dst->files[df].is_header = 1;
+        file_map[i] = df;
+    }
+
+    /* 2. Structs & Fields */
+    for (uint32_t s = 0; s < src->nstructs; s++) {
+        const StructRow *sr = &src->structs[s];
+        uint32_t df = (sr->file_idx < src->nfiles) ? file_map[sr->file_idx] : INDEX_INVALID_IDX;
+        uint32_t ds = find_struct(dst, sr->name, df);
+        if (ds == INDEX_INVALID_IDX) {
+            ds = b_add_struct(dst);
+            dst->structs[ds] = *sr;
+            dst->structs[ds].file_idx = df;
+            dst->structs[ds].field_start = dst->nfields;
+            dst->structs[ds].field_count = 0;
+            for (uint32_t k = 0; k < sr->field_count; k++) {
+                uint32_t old_fi = sr->field_start + k;
+                if (old_fi >= src->nfields) break;
+                uint32_t new_fi = b_add_field(dst);
+                dst->fields[new_fi] = src->fields[old_fi];
+                field_map[old_fi] = new_fi;
+                dst->structs[ds].field_count++;
+            }
+        } else {
+            if (dst->structs[ds].field_count == 0 && sr->field_count > 0) {
+                dst->structs[ds].size_bytes  = sr->size_bytes;
+                dst->structs[ds].align_bytes = sr->align_bytes;
+                dst->structs[ds].line        = sr->line;
+                dst->structs[ds].col         = sr->col;
+                dst->structs[ds].is_public   = sr->is_public;
+                copy_trunc(dst->structs[ds].file_sid, sizeof(dst->structs[ds].file_sid), sr->file_sid);
+                dst->structs[ds].field_start = dst->nfields;
+                dst->structs[ds].field_count = 0;
+                for (uint32_t k = 0; k < sr->field_count; k++) {
+                    uint32_t old_fi = sr->field_start + k;
+                    if (old_fi >= src->nfields) break;
+                    uint32_t new_fi = b_add_field(dst);
+                    dst->fields[new_fi] = src->fields[old_fi];
+                    field_map[old_fi] = new_fi;
+                    dst->structs[ds].field_count++;
+                }
+            } else {
+                uint32_t dstart = dst->structs[ds].field_start;
+                uint32_t dcnt   = dst->structs[ds].field_count;
+                for (uint32_t k = 0; k < sr->field_count; k++) {
+                    uint32_t old_fi = sr->field_start + k;
+                    if (old_fi >= src->nfields) break;
+                    const char *fnm = src->fields[old_fi].name;
+                    for (uint32_t j = 0; j < dcnt; j++) {
+                        if (!strcmp(dst->fields[dstart + j].name, fnm)) {
+                            field_map[old_fi] = dstart + j;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        struct_map[s] = ds;
+    }
+
+    /* 3. Functions & USRs (matching find_func_at2 semantics) */
+    for (uint32_t f = 0; f < src->nfuncs; f++) {
+        const FuncRow *sf = &src->funcs[f];
+        const char *susr = (src->func_usr && f < src->func_usr_cap && src->func_usr[f]) ? src->func_usr[f] : "";
+        uint32_t df = (sf->file_idx < src->nfiles) ? file_map[sf->file_idx] : INDEX_INVALID_IDX;
+        uint32_t existing = INDEX_INVALID_IDX;
+
+        if (!sf->is_static && strcmp(sf->name, "main") != 0 && susr[0]) {
+            for (uint32_t i = 0; i < dst->nfuncs; i++) {
+                if (dst->funcs[i].is_static) continue;
+                if (strcmp(dst->funcs[i].name, sf->name)) continue;
+                if (dst->func_usr && i < dst->func_usr_cap && dst->func_usr[i] &&
+                    !strcmp(dst->func_usr[i], susr)) {
+                    existing = i;
+                    break;
+                }
+            }
+        }
+        if (existing == INDEX_INVALID_IDX) {
+            for (uint32_t i = 0; i < dst->nfuncs; i++) {
+                if (dst->funcs[i].file_idx == df && dst->funcs[i].line == sf->line &&
+                    !strcmp(dst->funcs[i].name, sf->name)) {
+                    existing = i;
+                    break;
+                }
+            }
+        }
+        if (existing == INDEX_INVALID_IDX) {
+            for (uint32_t i = 0; i < dst->nfuncs; i++) {
+                if (dst->funcs[i].file_idx == df && !strcmp(dst->funcs[i].name, sf->name)) {
+                    existing = i;
+                    break;
+                }
+            }
+        }
+        if (existing == INDEX_INVALID_IDX && !sf->is_static && strcmp(sf->name, "main") != 0) {
+            for (uint32_t i = 0; i < dst->nfuncs; i++) {
+                if (!dst->funcs[i].is_static && !strcmp(dst->funcs[i].name, sf->name) &&
+                    (!dst->funcs[i].is_definition || !sf->is_definition)) {
+                    existing = i;
+                    break;
+                }
+            }
+        }
+
+        if (existing == INDEX_INVALID_IDX) {
+            uint32_t nf = b_add_func(dst);
+            dst->funcs[nf] = *sf;
+            dst->funcs[nf].file_idx = df;
+            dst->funcs[nf].src_start = 0;
+            dst->funcs[nf].src_count = 0;
+            if (susr[0]) dst->func_usr[nf] = xstrdup(susr);
+            existing = nf;
+        } else {
+            FuncRow *df_row = &dst->funcs[existing];
+            if (susr[0] && (!dst->func_usr[existing] || !dst->func_usr[existing][0])) {
+                free(dst->func_usr[existing]);
+                dst->func_usr[existing] = xstrdup(susr);
+            }
+            if (sf->is_definition && !df_row->is_definition) {
+                df_row->is_definition = 1;
+                df_row->file_idx = df;
+                df_row->line = sf->line;
+                df_row->col  = sf->col;
+                df_row->end_line = sf->end_line;
+                copy_trunc(df_row->file_sid, sizeof(df_row->file_sid), sf->file_sid);
+                if (!df_row->signature[0] || strstr(df_row->signature, "*") == NULL) {
+                    if (sf->signature[0])
+                        copy_trunc(df_row->signature, sizeof(df_row->signature), sf->signature);
+                }
+            } else if (!df_row->signature[0] && sf->signature[0]) {
+                copy_trunc(df_row->signature, sizeof(df_row->signature), sf->signature);
+            }
+        }
+        func_map[f] = existing;
+    }
+
+    /* 4. Edges */
+    for (uint32_t e = 0; e < src->nedges; e++) {
+        EdgeRow er = src->edges[e];
+        er.from_fn    = (er.from_fn    < src->nfuncs)   ? func_map[er.from_fn]     : INDEX_INVALID_IDX;
+        er.to_fn      = (er.to_fn      < src->nfuncs)   ? func_map[er.to_fn]       : INDEX_INVALID_IDX;
+        er.struct_idx = (er.struct_idx < src->nstructs) ? struct_map[er.struct_idx]: INDEX_INVALID_IDX;
+        er.field_idx  = (er.field_idx  < src->nfields)  ? field_map[er.field_idx]  : INDEX_INVALID_IDX;
+        b_add_edge_row(dst, &er);
+    }
+
+    /* 5. Source rows (per function, avoiding duplicates) */
+    for (uint32_t f = 0; f < src->nfuncs; f++) {
+        const FuncRow *sf = &src->funcs[f];
+        if (sf->src_count == 0) continue;
+        uint32_t df_idx = func_map[f];
+        if (dst->funcs[df_idx].src_count > 0) continue;
+        dst->funcs[df_idx].src_start = dst->nsrcs;
+        uint32_t copied = 0;
+        for (uint32_t k = 0; k < sf->src_count; k++) {
+            uint32_t si = sf->src_start + k;
+            if (si >= src->nsrcs) break;
+            SourceRow sr = src->sources[si];
+            sr.fn_idx = df_idx;
+            b_add_source_row(dst, &sr);
+            copied++;
+        }
+        dst->funcs[df_idx].src_count = copied;
+    }
+
+    free(file_map);
+    free(struct_map);
+    free(field_map);
+    free(func_map);
+}
+
 /* ------------------------------------------------------------------ */
 /* clang helpers                                                       */
 /* ------------------------------------------------------------------ */
@@ -363,21 +573,16 @@ static char *cursor_text(CXCursor cur) {
     if (!sf || sl != el) return xstrdup("");
     CXString fname = clang_getFileName(sf);
     const char *fpath = clang_getCString(fname);
-    char *content = read_file(fpath);
-    if (!content) { clang_disposeString(fname); return xstrdup(""); }
-    /* Find line sl. */
-    const char *p = content;
-    for (unsigned L = 1; L < sl; L++) { p = strchr(p, '\n'); if (!p) { free(content); clang_disposeString(fname); return xstrdup(""); } p++; }
-    const char *ls = p;
-    if (scol > 0 && scol - 1 < strlen(ls)) ls += scol - 1;
-    const char *le = ls;
-    if (ecol > 0 && ecol - 1 <= strlen(ls)) le = ls + (ecol - 1);
-    else { le = strchr(ls, '\n'); if (!le) le = ls + strlen(ls); }
-    char *out = xstrndup(ls, (size_t)(le - ls));
+    const McMappedLines *ml = read_file_lines_cached(fpath);
+    if (!ml || sl == 0 || sl > ml->nlines) { clang_disposeString(fname); return xstrdup(""); }
+    McLineView lv = ml->lines[sl - 1];
+    size_t s_off = (scol > 0 && (size_t)(scol - 1) < lv.len) ? (size_t)(scol - 1) : 0;
+    size_t e_off = (ecol > 0 && (size_t)(ecol - 1) <= lv.len && (size_t)(ecol - 1) >= s_off)
+                   ? (size_t)(ecol - 1) : (size_t)lv.len;
+    char *out = xstrndup(lv.ptr + s_off, e_off - s_off);
     /* Trim trailing whitespace. */
     size_t L2 = strlen(out);
     while (L2 > 0 && (out[L2-1] == ' ' || out[L2-1] == '\t' || out[L2-1] == '\r')) out[--L2] = '\0';
-    free(content);
     clang_disposeString(fname);
     return out;
 }
@@ -608,24 +813,17 @@ static enum CXChildVisitResult body_visitor(CXCursor cur, CXCursor parent, void 
         const char *path = "";
         CXString fs;
         if (f) { fs = clang_getFileName(f); path = clang_getCString(fs); }
-        const char *content = f ? read_file_cached(path) : NULL;
+        const McMappedLines *ml = f ? read_file_lines_cached(path) : NULL;
         ctx->cur_line_text[0] = '\0';
-        if (content) {
-            const char *p = content;
-            for (unsigned L = 1; L < ln && p; L++) { p = strchr(p, '\n'); if (p) p++; }
-            if (p) {
-                const char *e = strchr(p, '\n');
-                size_t len = e ? (size_t)(e - p) : strlen(p);
-                if (len >= sizeof(ctx->cur_line_text)) len = sizeof(ctx->cur_line_text) - 1;
-                memcpy(ctx->cur_line_text, p, len); ctx->cur_line_text[len] = '\0';
-                /* Trim trailing ws + leading ws. */
-                size_t t = strlen(ctx->cur_line_text);
-                while (t > 0 && (ctx->cur_line_text[t-1] == ' ' || ctx->cur_line_text[t-1] == '\t' || ctx->cur_line_text[t-1] == '\r'))
-                    ctx->cur_line_text[--t] = '\0';
-                char *s = ctx->cur_line_text;
-                while (*s == ' ' || *s == '\t') s++;
-                if (s != ctx->cur_line_text) memmove(ctx->cur_line_text, s, strlen(s) + 1);
-            }
+        if (ml && ln > 0 && ln <= ml->nlines) {
+            McLineView lv = ml->lines[ln - 1];
+            const char *p = lv.ptr;
+            size_t len = lv.len;
+            while (len > 0 && (*p == ' ' || *p == '\t')) { p++; len--; }
+            while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t' || p[len - 1] == '\r')) len--;
+            if (len >= sizeof(ctx->cur_line_text)) len = sizeof(ctx->cur_line_text) - 1;
+            if (len > 0) memcpy(ctx->cur_line_text, p, len);
+            ctx->cur_line_text[len] = '\0';
         }
         if (f) clang_disposeString(fs);
         ctx->cur_line_no = li.line;
@@ -882,6 +1080,8 @@ typedef struct {
     CXCursor tu_cursor;
     const char *src_root;      /* prefix stripped from paths (may be "") */
     int verbose;
+    CXFile last_skip_file;
+    int    last_skip_val;
 } AstCtx;
 
 /* Relative-or-absolute display path for a canonical file path. */
@@ -931,6 +1131,7 @@ static enum CXChildVisitResult typedef_search_cb(CXCursor cur, CXCursor parent, 
     (void)parent;
     TypedefSearch *ts = (TypedefSearch *)data;
     if (ts->found) return CXChildVisit_Break;
+    if (clang_Location_isInSystemHeader(clang_getCursorLocation(cur))) return CXChildVisit_Continue;
     if (clang_getCursorKind(cur) != CXCursor_TypedefDecl) return CXChildVisit_Recurse;
     CXType tt = clang_getCursorType(cur);
     /* Canonical declaration: typedef's underlying type declaration.
@@ -1311,12 +1512,25 @@ static enum CXChildVisitResult decl_visitor(CXCursor cur, CXCursor parent, void 
     Builder *b = ac->b;
     enum CXCursorKind k = clang_getCursorKind(cur);
 
-    /* Fast O(1) skip for system/vendored headers (prevents walking STL / ImGui / SDL ASTs!) */
+    /* Zero-alloc O(1) skip for system/vendored headers (STL / ImGui / SDL ASTs). */
     {
-        LocInfo dli; loc_of(cur, &dli);
-        int sys = is_system_path(dli.file) || is_vendored_path(dli.file);
-        free(dli.file);
-        if (sys) return CXChildVisit_Continue;
+        CXSourceLocation loc = clang_getCursorLocation(cur);
+        if (clang_Location_isInSystemHeader(loc)) return CXChildVisit_Continue;
+        CXFile cf = NULL;
+        clang_getSpellingLocation(loc, &cf, NULL, NULL, NULL);
+        if (cf) {
+            if (cf == ac->last_skip_file) {
+                if (ac->last_skip_val) return CXChildVisit_Continue;
+            } else {
+                CXString fs = clang_getFileName(cf);
+                const char *fp = clang_getCString(fs);
+                int skip = (!fp || !fp[0] || is_system_path(fp) || is_vendored_path(fp));
+                clang_disposeString(fs);
+                ac->last_skip_file = cf;
+                ac->last_skip_val = skip;
+                if (skip) return CXChildVisit_Continue;
+            }
+        }
     }
 
     /* Only descend into the TU and namespace-ish containers; struct and
@@ -1874,13 +2088,237 @@ static void run_louvain(Builder *b, double gamma) {
     free(orig_edges); free(deg);
 }
 
+/* ------------------------------------------------------------------ */
+/* Incremental per-TU binary cache (.managerc_tucache/<hash>.tucache)  */
+/* ------------------------------------------------------------------ */
+
+#define TUCACHE_MAGIC 0x4D435455u /* "MCTU" */
+#define TUCACHE_VER   1u
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t ndeps;
+    uint32_t nfiles;
+    uint32_t nstructs;
+    uint32_t nfields;
+    uint32_t nfuncs;
+    uint32_t nedges;
+    uint32_t nsrcs;
+    uint32_t usr_blob_bytes;
+} TuCacheHeader;
+
+typedef struct {
+    int64_t  mtime_sec;
+    int64_t  mtime_nsec;
+    int64_t  size;
+    uint32_t path_len;
+} TuCacheDepRec;
+
+typedef struct {
+    char **paths;
+    uint32_t n, cap;
+} DepList;
+
+static void dep_list_add(DepList *dl, const char *path) {
+    if (!path || !path[0]) return;
+    for (uint32_t i = 0; i < dl->n; i++) {
+        if (!strcmp(dl->paths[i], path)) return;
+    }
+    if (dl->n >= dl->cap) {
+        dl->cap = dl->cap ? dl->cap * 2 : 64;
+        dl->paths = xrealloc(dl->paths, dl->cap * sizeof(char *));
+    }
+    dl->paths[dl->n++] = xstrdup(path);
+}
+
+static void dep_list_free(DepList *dl) {
+    for (uint32_t i = 0; i < dl->n; i++) free(dl->paths[i]);
+    free(dl->paths);
+    dl->paths = NULL; dl->n = dl->cap = 0;
+}
+
+static void collect_inclusion_cb(CXFile included_file, CXSourceLocation *inc_stack,
+                                 unsigned include_len, CXClientData client_data) {
+    (void)inc_stack; (void)include_len;
+    if (!included_file) return;
+    DepList *dl = (DepList *)client_data;
+    CXString fn = clang_getFileName(included_file);
+    const char *s = clang_getCString(fn);
+    if (s && s[0]) dep_list_add(dl, s);
+    clang_disposeString(fn);
+}
+
+static uint64_t fnv1a64_bytes(uint64_t h, const void *data, size_t len) {
+    const unsigned char *p = (const unsigned char *)data;
+    for (size_t i = 0; i < len; i++) { h ^= p[i]; h *= 1099511628211ULL; }
+    return h;
+}
+static uint64_t fnv1a64_str(uint64_t h, const char *s) {
+    if (!s) s = "";
+    h = fnv1a64_bytes(h, s, strlen(s) + 1);
+    return h;
+}
+
+static void tucache_path_for(const char *cache_dir, const char *src_root,
+                             const char *canon, const char *const *argv, uint32_t nargs,
+                             char *out, size_t cap) {
+    uint64_t h = 14695981039346656037ULL;
+    uint32_t ver = TUCACHE_VER;
+    h = fnv1a64_bytes(h, &ver, sizeof(ver));
+    h = fnv1a64_str(h, src_root ? src_root : "");
+    h = fnv1a64_str(h, canon ? canon : "");
+    for (uint32_t i = 0; i < nargs; i++) h = fnv1a64_str(h, argv[i]);
+    snprintf(out, cap, "%s/%016llx.tucache", cache_dir, (unsigned long long)h);
+}
+
+static int tucache_load(const char *cache_path, Builder *out_b) {
+    McMappedFile mf;
+    if (!mc_mmap_open(cache_path, &mf)) return 0;
+    if (mf.size < sizeof(TuCacheHeader)) { mc_mmap_close(&mf); return 0; }
+
+    const char *p = mf.data;
+    const char *end = mf.data + mf.size;
+    TuCacheHeader hdr;
+    memcpy(&hdr, p, sizeof(hdr));
+    p += sizeof(hdr);
+    if (hdr.magic != TUCACHE_MAGIC || hdr.version != TUCACHE_VER) {
+        mc_mmap_close(&mf);
+        return 0;
+    }
+
+    /* Validate main file + all included header dependencies */
+    for (uint32_t i = 0; i < hdr.ndeps; i++) {
+        if ((size_t)(end - p) < sizeof(TuCacheDepRec)) { mc_mmap_close(&mf); return 0; }
+        TuCacheDepRec rec;
+        memcpy(&rec, p, sizeof(rec));
+        p += sizeof(rec);
+        if (rec.path_len == 0 || rec.path_len >= PATH_MAX || (size_t)(end - p) < rec.path_len) {
+            mc_mmap_close(&mf);
+            return 0;
+        }
+        char dpath[PATH_MAX];
+        memcpy(dpath, p, rec.path_len);
+        dpath[rec.path_len] = '\0';
+        p += rec.path_len;
+
+        struct stat st;
+        if (stat(dpath, &st) != 0 ||
+            (int64_t)st.st_size != rec.size ||
+            (int64_t)st.st_mtim.tv_sec != rec.mtime_sec ||
+            (int64_t)st.st_mtim.tv_nsec != rec.mtime_nsec) {
+            mc_mmap_close(&mf);
+            return 0;
+        }
+    }
+
+    size_t sz_files   = (size_t)hdr.nfiles   * sizeof(FileRow);
+    size_t sz_structs = (size_t)hdr.nstructs * sizeof(StructRow);
+    size_t sz_fields  = (size_t)hdr.nfields  * sizeof(FieldRow);
+    size_t sz_funcs   = (size_t)hdr.nfuncs   * sizeof(FuncRow);
+    size_t sz_edges   = (size_t)hdr.nedges   * sizeof(EdgeRow);
+    size_t sz_srcs    = (size_t)hdr.nsrcs    * sizeof(SourceRow);
+    size_t need = sz_files + sz_structs + sz_fields + sz_funcs + sz_edges + sz_srcs + hdr.usr_blob_bytes;
+    if ((size_t)(end - p) != need) { mc_mmap_close(&mf); return 0; }
+
+    memset(out_b, 0, sizeof(*out_b));
+    if (hdr.nfiles)   { out_b->files   = xmalloc(sz_files);   memcpy(out_b->files,   p, sz_files);   out_b->nfiles   = out_b->cap_files   = hdr.nfiles;   p += sz_files; }
+    if (hdr.nstructs) { out_b->structs = xmalloc(sz_structs); memcpy(out_b->structs, p, sz_structs); out_b->nstructs = out_b->cap_structs = hdr.nstructs; p += sz_structs; }
+    if (hdr.nfields)  { out_b->fields  = xmalloc(sz_fields);  memcpy(out_b->fields,  p, sz_fields);  out_b->nfields  = out_b->cap_fields  = hdr.nfields;  p += sz_fields; }
+    if (hdr.nfuncs)   { out_b->funcs   = xmalloc(sz_funcs);   memcpy(out_b->funcs,   p, sz_funcs);   out_b->nfuncs   = out_b->cap_funcs   = hdr.nfuncs;   p += sz_funcs; }
+    if (hdr.nedges)   { out_b->edges   = xmalloc(sz_edges);   memcpy(out_b->edges,   p, sz_edges);   out_b->nedges   = out_b->cap_edges   = hdr.nedges;   p += sz_edges; }
+    if (hdr.nsrcs)    { out_b->sources = xmalloc(sz_srcs);    memcpy(out_b->sources, p, sz_srcs);    out_b->nsrcs    = out_b->cap_srcs    = hdr.nsrcs;    p += sz_srcs; }
+
+    if (hdr.nfuncs) {
+        out_b->func_usr = xmalloc(hdr.nfuncs * sizeof(char *));
+        out_b->func_usr_cap = hdr.nfuncs;
+        const char *up = p;
+        const char *uend = p + hdr.usr_blob_bytes;
+        for (uint32_t i = 0; i < hdr.nfuncs; i++) {
+            if (up >= uend) { out_b->func_usr[i] = NULL; continue; }
+            const char *nul = (const char *)memchr(up, '\0', (size_t)(uend - up));
+            size_t ulen = nul ? (size_t)(nul - up) : (size_t)(uend - up);
+            out_b->func_usr[i] = ulen ? xstrndup(up, ulen) : NULL;
+            up = nul ? (nul + 1) : uend;
+        }
+    }
+
+    mc_mmap_close(&mf);
+    return 1;
+}
+
+static void tucache_save(const char *cache_path, uint32_t job_idx,
+                         const DepList *deps, const Builder *b) {
+    if (!cache_path || !cache_path[0]) return;
+    char tmp_path[PATH_MAX];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld.%u", cache_path, (long)getpid(), job_idx);
+    FILE *f = fopen(tmp_path, "wb");
+    if (!f) return;
+
+    uint32_t usr_bytes = 0;
+    for (uint32_t i = 0; i < b->nfuncs; i++) {
+        const char *u = (b->func_usr && i < b->func_usr_cap && b->func_usr[i]) ? b->func_usr[i] : "";
+        usr_bytes += (uint32_t)strlen(u) + 1u;
+    }
+
+    /* Filter deps to those that stat() cleanly */
+    TuCacheDepRec *recs = deps->n ? xmalloc(deps->n * sizeof(TuCacheDepRec)) : NULL;
+    uint32_t *valid_idx = deps->n ? xmalloc(deps->n * sizeof(uint32_t)) : NULL;
+    uint32_t nvalid = 0;
+    for (uint32_t i = 0; i < deps->n; i++) {
+        struct stat st;
+        if (stat(deps->paths[i], &st) != 0) continue;
+        recs[nvalid].mtime_sec  = (int64_t)st.st_mtim.tv_sec;
+        recs[nvalid].mtime_nsec = (int64_t)st.st_mtim.tv_nsec;
+        recs[nvalid].size       = (int64_t)st.st_size;
+        recs[nvalid].path_len   = (uint32_t)strlen(deps->paths[i]);
+        valid_idx[nvalid] = i;
+        nvalid++;
+    }
+
+    TuCacheHeader hdr;
+    hdr.magic          = TUCACHE_MAGIC;
+    hdr.version        = TUCACHE_VER;
+    hdr.ndeps          = nvalid;
+    hdr.nfiles         = b->nfiles;
+    hdr.nstructs       = b->nstructs;
+    hdr.nfields        = b->nfields;
+    hdr.nfuncs         = b->nfuncs;
+    hdr.nedges         = b->nedges;
+    hdr.nsrcs          = b->nsrcs;
+    hdr.usr_blob_bytes = usr_bytes;
+
+    int ok = (fwrite(&hdr, sizeof(hdr), 1, f) == 1);
+    for (uint32_t i = 0; ok && i < nvalid; i++) {
+        ok = (fwrite(&recs[i], sizeof(TuCacheDepRec), 1, f) == 1) &&
+             (fwrite(deps->paths[valid_idx[i]], 1, recs[i].path_len, f) == recs[i].path_len);
+    }
+    if (ok && b->nfiles)   ok = (fwrite(b->files,   sizeof(FileRow),   b->nfiles,   f) == b->nfiles);
+    if (ok && b->nstructs) ok = (fwrite(b->structs, sizeof(StructRow), b->nstructs, f) == b->nstructs);
+    if (ok && b->nfields)  ok = (fwrite(b->fields,  sizeof(FieldRow),  b->nfields,  f) == b->nfields);
+    if (ok && b->nfuncs)   ok = (fwrite(b->funcs,   sizeof(FuncRow),   b->nfuncs,   f) == b->nfuncs);
+    if (ok && b->nedges)   ok = (fwrite(b->edges,   sizeof(EdgeRow),   b->nedges,   f) == b->nedges);
+    if (ok && b->nsrcs)    ok = (fwrite(b->sources, sizeof(SourceRow), b->nsrcs,    f) == b->nsrcs);
+    for (uint32_t i = 0; ok && i < b->nfuncs; i++) {
+        const char *u = (b->func_usr && i < b->func_usr_cap && b->func_usr[i]) ? b->func_usr[i] : "";
+        size_t len = strlen(u) + 1;
+        ok = (fwrite(u, 1, len, f) == len);
+    }
+    fclose(f);
+    free(recs);
+    free(valid_idx);
+    if (ok) rename(tmp_path, cache_path);
+    else    unlink(tmp_path);
+}
+
 typedef struct {
     char *canon;
     char **fargs;
     const char **clang_argv;
     uint32_t nf_args;
-    CXIndex cx_index;
-    CXTranslationUnit tu;
+    Builder local_b;
+    int ok;
+    int cache_hit;
 } ParseJob;
 
 typedef struct {
@@ -1888,6 +2326,9 @@ typedef struct {
     uint32_t njobs;
     uint32_t next_job;
     uint32_t done_jobs;
+    const char *src_root;
+    const char *cache_dir;
+    int use_cache;
     pthread_mutex_t mu;
 } ParsePool;
 
@@ -1904,11 +2345,46 @@ static void *parse_worker(void *arg) {
         pthread_mutex_unlock(&pool->mu);
 
         ParseJob *job = &pool->jobs[ji];
-        job->cx_index = clang_createIndex(0, 0);
-        enum CXErrorCode pec = clang_parseTranslationUnit2(
-            job->cx_index, job->canon, job->clang_argv, (int)job->nf_args, NULL, 0,
-            CXTranslationUnit_None, &job->tu);
-        (void)pec;
+        char cpath[PATH_MAX];
+        cpath[0] = '\0';
+        if (pool->use_cache && pool->cache_dir && pool->cache_dir[0]) {
+            tucache_path_for(pool->cache_dir, pool->src_root, job->canon,
+                             job->clang_argv, job->nf_args, cpath, sizeof(cpath));
+            if (tucache_load(cpath, &job->local_b)) {
+                job->ok = 1;
+                job->cache_hit = 1;
+            }
+        }
+
+        if (!job->cache_hit) {
+            CXIndex cx_index = clang_createIndex(0, 0);
+            CXTranslationUnit tu = NULL;
+            enum CXErrorCode pec = clang_parseTranslationUnit2(
+                cx_index, job->canon, job->clang_argv, (int)job->nf_args, NULL, 0,
+                CXTranslationUnit_None, &tu);
+            (void)pec;
+
+            if (tu) {
+                AstCtx ac; memset(&ac, 0, sizeof(ac));
+                ac.b = &job->local_b;
+                ac.src_root = pool->src_root ? pool->src_root : "";
+                ac.main_file = clang_getFile(tu, job->canon);
+                ac.tu_cursor = clang_getTranslationUnitCursor(tu);
+                clang_visitChildren(ac.tu_cursor, decl_visitor, &ac);
+                job->ok = 1;
+
+                if (cpath[0]) {
+                    DepList deps = {0};
+                    dep_list_add(&deps, job->canon);
+                    clang_getInclusions(tu, collect_inclusion_cb, &deps);
+                    tucache_save(cpath, ji, &deps, &job->local_b);
+                    dep_list_free(&deps);
+                }
+
+                clang_disposeTranslationUnit(tu);
+            }
+            if (cx_index) clang_disposeIndex(cx_index);
+        }
 
         pthread_mutex_lock(&pool->mu);
         pool->done_jobs++;
@@ -2122,11 +2598,17 @@ int main(int argc, char **argv) {
             /* For header-only libraries (e.g. stb), detect #ifdef *_IMPLEMENTATION macro */
             char impl_def[128] = {0};
             if (is_hdr) {
-                FILE *hf = fopen(file_list[i], "r");
-                if (hf) {
-                    char lbuf[512];
+                McMappedFile hf;
+                if (mc_mmap_open(file_list[i], &hf)) {
+                    const char *cur = hf.data;
+                    const char *end = hf.data + hf.size;
+                    const char *lp = NULL;
+                    uint32_t llen = 0;
                     int lines_read = 0;
-                    while (fgets(lbuf, sizeof(lbuf), hf) && lines_read++ < 4000) {
+                    while (lines_read++ < 4000 && mc_next_line(&cur, end, &lp, &llen)) {
+                        char lbuf[512];
+                        McLineView lv = { lp, llen };
+                        mc_line_copy(lv, lbuf, sizeof(lbuf));
                         char *p = strstr(lbuf, "_IMPLEMENTATION");
                         if (!p) continue;
                         if (!strstr(lbuf, "#ifdef") && !strstr(lbuf, "defined(")) continue;
@@ -2138,7 +2620,7 @@ int main(int argc, char **argv) {
                             break;
                         }
                     }
-                    fclose(hf);
+                    mc_mmap_close(&hf);
                 }
             }
             uint32_t extra_hdr = (is_hdr ? 2u : 0u) + (impl_def[0] ? 1u : 0u);
@@ -2249,16 +2731,30 @@ int main(int argc, char **argv) {
         njobs++;
     }
 
-    /* Parse all TUs in parallel across worker threads (one CXIndex per job). */
+    /* Stream parse -> walk -> dispose -> cache in parallel across worker threads. */
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
     uint32_t nworkers = (ncpu > 1) ? (uint32_t)ncpu : 1u;
     if (nworkers > 8u) nworkers = 8u;
     if (nworkers > njobs) nworkers = njobs;
 
+    char cache_dir[PATH_MAX];
+    cache_dir[0] = '\0';
+    int use_cache = (getenv("MC_NO_CACHE") == NULL || getenv("MC_NO_CACHE")[0] == '\0' || getenv("MC_NO_CACHE")[0] == '0');
+    if (use_cache && out_path && out_path[0]) {
+        char *out_dup = xstrdup(out_path);
+        char *odir = dirname(out_dup);
+        snprintf(cache_dir, sizeof(cache_dir), "%s/.managerc_tucache", odir ? odir : ".");
+        mkdir(cache_dir, 0755);
+        free(out_dup);
+    }
+
     ParsePool pool;
     memset(&pool, 0, sizeof(pool));
     pool.jobs = jobs;
     pool.njobs = njobs;
+    pool.src_root = src_root ? src_root : "";
+    pool.cache_dir = cache_dir;
+    pool.use_cache = use_cache;
     pthread_mutex_init(&pool.mu, NULL);
 
     if (njobs > 0) {
@@ -2274,33 +2770,32 @@ int main(int argc, char **argv) {
     }
     pthread_mutex_destroy(&pool.mu);
 
-    /* Walk C/C++ ASTs serially in deterministic job order into Builder b. */
+    /* Deterministically merge per-TU Builders into Builder b in job order. */
     int parsed = 0;
+    uint32_t cache_hits = 0;
     for (uint32_t ji = 0; ji < njobs; ji++) {
         ParseJob *job = &jobs[ji];
         free(job->fargs);
         free(job->clang_argv);
-        if (!job->tu) {
+        if (!job->ok) {
             fprintf(stderr, "introspect: warning: failed to parse %s\n", job->canon);
-            if (job->cx_index) clang_disposeIndex(job->cx_index);
+            builder_free(&job->local_b);
             free(job->canon);
             continue;
         }
-        AstCtx ac; memset(&ac, 0, sizeof(ac));
-        ac.b = &b;
-        ac.src_root = src_root ? src_root : "";
-        ac.main_file = clang_getFile(job->tu, job->canon);
-        ac.tu_cursor = clang_getTranslationUnitCursor(job->tu);
-        clang_visitChildren(ac.tu_cursor, decl_visitor, &ac);
-        clang_disposeTranslationUnit(job->tu);
-        clang_disposeIndex(job->cx_index);
+        builder_merge(&b, &job->local_b);
+        builder_free(&job->local_b);
         parsed++;
+        if (job->cache_hit) cache_hits++;
         if (getenv("MC_DEBUG"))
-            fprintf(stderr, "[tu %u %s] files=%u structs=%u fields=%u funcs=%u edges=%u srcs=%u\n",
-                    ji, job->canon, b.nfiles, b.nstructs, b.nfields, b.nfuncs, b.nedges, b.nsrcs);
+            fprintf(stderr, "[tu %u %s%s] files=%u structs=%u fields=%u funcs=%u edges=%u srcs=%u\n",
+                    ji, job->canon, job->cache_hit ? " CACHED" : "",
+                    b.nfiles, b.nstructs, b.nfields, b.nfuncs, b.nedges, b.nsrcs);
         free(job->canon);
     }
     free(jobs);
+    if (cache_hits > 0 && getenv("MC_DEBUG"))
+        fprintf(stderr, "introspect: tucache %u/%u hits\n", cache_hits, njobs);
 
     /* Run pluggable non-C language frontends (ASM, Python, ...) into the same Builder b */
     IRBuilder ir = {

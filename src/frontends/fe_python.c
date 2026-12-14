@@ -1,4 +1,5 @@
 #include "frontend.h"
+#include "core.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,8 +29,7 @@ static int count_indent(const char *s) {
 }
 
 typedef struct {
-    char **lines;
-    uint32_t nlines;
+    McMappedLines ml;
     uint32_t file_idx;
     char file_sid[256];
 } PyFile;
@@ -45,29 +45,12 @@ typedef struct {
 static PyFile load_py_file(const char *path) {
     PyFile pf;
     memset(&pf, 0, sizeof(pf));
-    FILE *f = fopen(path, "r");
-    if (!f) return pf;
-    uint32_t cap = 128;
-    pf.lines = (char **)malloc(cap * sizeof(char *));
-    char buf[1024];
-    while (fgets(buf, sizeof(buf), f)) {
-        size_t len = strlen(buf);
-        while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) buf[--len] = '\0';
-        if (pf.nlines >= cap) {
-            cap *= 2;
-            pf.lines = (char **)realloc(pf.lines, cap * sizeof(char *));
-        }
-        pf.lines[pf.nlines++] = strdup(buf);
-    }
-    fclose(f);
+    mc_mmap_open_lines(path, &pf.ml);
     return pf;
 }
 
 static void free_py_file(PyFile *pf) {
-    for (uint32_t i = 0; i < pf->nlines; i++) free(pf->lines[i]);
-    free(pf->lines);
-    pf->lines = NULL;
-    pf->nlines = 0;
+    mc_mmap_close_lines(&pf->ml);
 }
 
 static int is_py_keyword(const char *w) {
@@ -113,7 +96,7 @@ static int py_index_files(const IRBuilder *ir, const char **files, uint32_t nfil
     /* Pass 1: Extract classes & functions with indentation-based line spans */
     for (uint32_t fi = 0; fi < nfiles; fi++) {
         pfs[fi] = load_py_file(files[fi]);
-        if (pfs[fi].nlines == 0) continue;
+        if (pfs[fi].ml.nlines == 0) continue;
 
         py_rel_sid(src_root, files[fi], pfs[fi].file_sid, sizeof(pfs[fi].file_sid));
         pfs[fi].file_idx = ir->add_file(ir->ctx, files[fi], pfs[fi].file_sid, 0);
@@ -122,8 +105,9 @@ static int py_index_files(const IRBuilder *ir, const char **files, uint32_t nfil
         int cur_class_indent = -1;
         uint32_t cur_class_field_off = 0;
 
-        for (uint32_t ln = 0; ln < pfs[fi].nlines; ln++) {
-            const char *raw = pfs[fi].lines[ln];
+        for (uint32_t ln = 0; ln < pfs[fi].ml.nlines; ln++) {
+            char raw[2048];
+            mc_line_copy(pfs[fi].ml.lines[ln], raw, sizeof(raw));
             int ind = count_indent(raw);
             const char *p = raw;
             while (*p == ' ' || *p == '\t') p++;
@@ -156,12 +140,16 @@ static int py_index_files(const IRBuilder *ir, const char **files, uint32_t nfil
 
                 /* Find end_line by scanning until indentation returns to <= ind */
                 uint32_t end_ln = ln + 1;
-                for (uint32_t j = ln + 1; j < pfs[fi].nlines; j++) {
-                    const char *jr = pfs[fi].lines[j];
-                    const char *jp = jr;
-                    while (*jp == ' ' || *jp == '\t') jp++;
-                    if (!*jp || *jp == '#') continue;
-                    if (count_indent(jr) <= ind) break;
+                for (uint32_t j = ln + 1; j < pfs[fi].ml.nlines; j++) {
+                    McLineView jv = pfs[fi].ml.lines[j];
+                    uint32_t ji = 0;
+                    int jind = 0;
+                    while (ji < jv.len && (jv.ptr[ji] == ' ' || jv.ptr[ji] == '\t')) {
+                        jind += (jv.ptr[ji] == '\t') ? 4 : 1;
+                        ji++;
+                    }
+                    if (ji >= jv.len || jv.ptr[ji] == '#') continue;
+                    if (jind <= ind) break;
                     end_ln = j + 1;
                 }
 
@@ -201,8 +189,10 @@ static int py_index_files(const IRBuilder *ir, const char **files, uint32_t nfil
     for (uint32_t s = 0; s < nspans; s++) {
         PyFile *pf = &pfs[spans[s].file_slot];
         uint32_t from_fn = spans[s].fn_idx;
-        for (uint32_t ln = spans[s].start_line + 1; ln <= spans[s].end_line && ln <= pf->nlines; ln++) {
-            const char *p = pf->lines[ln - 1];
+        for (uint32_t ln = spans[s].start_line + 1; ln <= spans[s].end_line && ln <= pf->ml.nlines; ln++) {
+            char raw[2048];
+            mc_line_copy(pf->ml.lines[ln - 1], raw, sizeof(raw));
+            const char *p = raw;
             while (*p == ' ' || *p == '\t') p++;
             if (!*p || *p == '#') continue;
 

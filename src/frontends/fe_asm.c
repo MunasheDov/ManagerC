@@ -1,4 +1,5 @@
 #include "frontend.h"
+#include "core.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -152,8 +153,7 @@ static int is_asm_register(const char *w) {
 }
 
 typedef struct {
-    char **lines;
-    uint32_t nlines;
+    McMappedLines ml;
     uint32_t file_idx;
     char file_sid[256];
 } AsmFile;
@@ -168,39 +168,22 @@ typedef struct {
 static AsmFile load_asm_file(const char *path) {
     AsmFile af;
     memset(&af, 0, sizeof(af));
-    FILE *f = fopen(path, "r");
-    if (!f) return af;
-    uint32_t cap = 128;
-    af.lines = (char **)malloc(cap * sizeof(char *));
-    char buf[1024];
-    while (fgets(buf, sizeof(buf), f)) {
-        size_t len = strlen(buf);
-        while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r')) buf[--len] = '\0';
-        if (af.nlines >= cap) {
-            cap *= 2;
-            af.lines = (char **)realloc(af.lines, cap * sizeof(char *));
-        }
-        af.lines[af.nlines++] = strdup(buf);
-    }
-    fclose(f);
+    mc_mmap_open_lines(path, &af.ml);
     return af;
 }
 
 static void free_asm_file(AsmFile *af) {
-    for (uint32_t i = 0; i < af->nlines; i++) free(af->lines[i]);
-    free(af->lines);
-    af->lines = NULL;
-    af->nlines = 0;
+    mc_mmap_close_lines(&af->ml);
 }
 
-static void strip_asm_comment(const char *src, char *dst, size_t cap) {
+static void strip_asm_comment(McLineView lv, char *dst, size_t cap) {
     size_t j = 0;
     int in_sq = 0, in_dq = 0;
-    for (size_t i = 0; src[i] && j + 1 < cap; i++) {
-        char c = src[i];
+    for (size_t i = 0; i < lv.len && j + 1 < cap; i++) {
+        char c = lv.ptr[i];
         if (c == '\'' && !in_dq) in_sq = !in_sq;
         else if (c == '"' && !in_sq) in_dq = !in_dq;
-        else if (!in_sq && !in_dq && (c == ';' || (c == '/' && src[i + 1] == '/'))) break;
+        else if (!in_sq && !in_dq && (c == ';' || (c == '/' && i + 1 < lv.len && lv.ptr[i + 1] == '/'))) break;
         dst[j++] = c;
     }
     while (j > 0 && isspace((unsigned char)dst[j - 1])) j--;
@@ -217,7 +200,7 @@ static int asm_index_files(const IRBuilder *ir, const char **files, uint32_t nfi
     /* Pass 1: Register files, data structs/fields, and functions/macros */
     for (uint32_t fi = 0; fi < nfiles; fi++) {
         afs[fi] = load_asm_file(files[fi]);
-        if (afs[fi].nlines == 0) continue;
+        if (afs[fi].ml.nlines == 0) continue;
 
         make_rel_sid(src_root, files[fi], afs[fi].file_sid, sizeof(afs[fi].file_sid));
         int is_hdr = has_ext_ci(files[fi], ".inc");
@@ -235,9 +218,9 @@ static int asm_index_files(const IRBuilder *ir, const char **files, uint32_t nfi
         int cur_span = -1;
         int in_macro = 0;
 
-        for (uint32_t ln = 0; ln < afs[fi].nlines; ln++) {
+        for (uint32_t ln = 0; ln < afs[fi].ml.nlines; ln++) {
             char line[1024];
-            strip_asm_comment(afs[fi].lines[ln], line, sizeof(line));
+            strip_asm_comment(afs[fi].ml.lines[ln], line, sizeof(line));
             char *p = line;
             while (*p && isspace((unsigned char)*p)) p++;
             if (!*p) continue;
@@ -393,7 +376,7 @@ static int asm_index_files(const IRBuilder *ir, const char **files, uint32_t nfi
             }
         }
         if (cur_span >= 0) {
-            spans[cur_span].end_line = afs[fi].nlines;
+            spans[cur_span].end_line = afs[fi].ml.nlines;
         }
     }
 
@@ -402,7 +385,7 @@ static int asm_index_files(const IRBuilder *ir, const char **files, uint32_t nfi
         AsmFile *af = &afs[spans[s].file_slot];
         /* Re-extract name from start_line */
         char line[1024];
-        strip_asm_comment(af->lines[spans[s].start_line - 1], line, sizeof(line));
+        strip_asm_comment(af->ml.lines[spans[s].start_line - 1], line, sizeof(line));
         char *p = line;
         while (*p && isspace((unsigned char)*p)) p++;
         if (!strncasecmp(p, "%macro ", 7) || !strncasecmp(p, "%macro\t", 7)) {
@@ -422,9 +405,9 @@ static int asm_index_files(const IRBuilder *ir, const char **files, uint32_t nfi
     for (uint32_t s = 0; s < nspans; s++) {
         AsmFile *af = &afs[spans[s].file_slot];
         uint32_t from_fn = spans[s].fn_idx;
-        for (uint32_t ln = spans[s].start_line; ln <= spans[s].end_line && ln <= af->nlines; ln++) {
+        for (uint32_t ln = spans[s].start_line; ln <= spans[s].end_line && ln <= af->ml.nlines; ln++) {
             char line[1024];
-            strip_asm_comment(af->lines[ln - 1], line, sizeof(line));
+            strip_asm_comment(af->ml.lines[ln - 1], line, sizeof(line));
             char *p = line;
             while (*p && isspace((unsigned char)*p)) p++;
             if (!*p || *p == '%') continue;

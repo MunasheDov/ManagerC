@@ -34,17 +34,21 @@ static fs::path recents_file_path() {
 void viewer_load_recents(ViewerState &st) {
     st.recent_paths.clear();
     fs::path p = recents_file_path();
-    std::ifstream in(p);
-    if (!in.is_open()) return;
-    std::string line;
-    while (std::getline(in, line)) {
-        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-        if (line.empty()) continue;
+    McMappedFile mf;
+    if (!mc_mmap_open(p.c_str(), &mf)) return;
+    const char *cur = mf.data;
+    const char *end = mf.data + mf.size;
+    const char *lp = nullptr;
+    uint32_t llen = 0;
+    while (mc_next_line(&cur, end, &lp, &llen)) {
+        if (llen == 0) continue;
+        std::string line(lp, llen);
         if (std::find(st.recent_paths.begin(), st.recent_paths.end(), line) == st.recent_paths.end()) {
-            st.recent_paths.push_back(line);
+            st.recent_paths.push_back(std::move(line));
             if (st.recent_paths.size() >= MAX_RECENTS) break;
         }
     }
+    mc_mmap_close(&mf);
 }
 
 void viewer_save_recents(const ViewerState &st) {

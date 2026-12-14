@@ -47,14 +47,20 @@ struct ScriptPlayer {
     bool active = false;
 
     bool load(const char *path) {
-        std::ifstream f(path);
-        if (!f) return false;
-        std::string line;
-        while (std::getline(f, line)) {
-            size_t s = line.find_first_not_of(" \t\r\n");
-            if (s == std::string::npos || line[s] == '#') continue;
-            lines.push_back(line.substr(s));
+        McMappedFile mf;
+        if (!mc_mmap_open(path, &mf)) return false;
+        const char *cur = mf.data;
+        const char *end = mf.data + mf.size;
+        const char *lp = nullptr;
+        uint32_t llen = 0;
+        while (mc_next_line(&cur, end, &lp, &llen)) {
+            const char *p = lp;
+            const char *lend = lp + llen;
+            while (p < lend && (*p == ' ' || *p == '\t')) p++;
+            if (p >= lend || *p == '#') continue;
+            lines.emplace_back(p, (size_t)(lend - p));
         }
+        mc_mmap_close(&mf);
         active = true;
         return true;
     }
@@ -71,7 +77,7 @@ static std::string shell_quote(const std::string &s) {
 }
 
 static bool skip_scan_dir(const fs::path &root_dir, const std::string &name) {
-    if (name == ".git" || name == "build" || name == "bin" ||
+    if (name == ".git" || name == ".managerc_tucache" || name == "build" || name == "bin" ||
         name == "third_party" || name == "node_modules" ||
         name == "Library" || name == "Temp" || name == "Obj" ||
         name == "Logs" || name == "UserSettings" || name == "steamworks-sdk") return true;

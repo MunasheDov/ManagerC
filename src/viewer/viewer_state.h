@@ -135,6 +135,7 @@ struct ContainerBox {
     std::string subtitle;
     std::vector<std::string> includes;      /* #include list for File/TU containers */
     bool is_header = false;
+    bool has_entry = false;
     bool is_struct_container = false;
     bool is_class_container = false;
     bool solo_struct = false;

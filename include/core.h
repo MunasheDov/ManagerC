@@ -3,6 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 #include "schema.h"
 
 #ifdef __cplusplus
@@ -82,6 +83,56 @@ long core_estimate_tokens(const char *text);
 
 /* Copy `text` to the system clipboard. Returns 1 on success. */
 int core_clipboard_copy(const char *text);
+
+/* ---- Unified read-only mmap file loader (zero-copy, shared by introspect/frontends/viewer) ---- */
+
+typedef struct {
+    const char *data;   /* read-only mmap'd bytes (NOT NUL-terminated!) */
+    size_t      size;   /* exact file size in bytes */
+    int         is_mmap;/* 1 if munmap() required on close, 0 for empty file */
+} McMappedFile;
+
+typedef struct {
+    const char *ptr;    /* slice pointing directly into McMappedFile.data (zero strdup) */
+    uint32_t    len;    /* line length excluding trailing \r\n */
+} McLineView;
+
+typedef struct {
+    McMappedFile map;
+    McLineView  *lines; /* single contiguous line-slice array */
+    uint32_t     nlines;
+} McMappedLines;
+
+/* Map a regular file read-only (PROT_READ, MAP_PRIVATE). Returns 1 on success, 0 on error. */
+int  mc_mmap_open(const char *path, McMappedFile *out);
+void mc_mmap_close(McMappedFile *mf);
+
+/* Map a regular file read-only and index all line slices via memchr. Returns 1 on success, 0 on error. */
+int  mc_mmap_open_lines(const char *path, McMappedLines *out);
+void mc_mmap_close_lines(McMappedLines *ml);
+
+/* Zero-allocation line iterator over [cursor, end). Returns 1 if a line was yielded, 0 at EOF. */
+static inline int mc_next_line(const char **cursor, const char *end,
+                               const char **out_ptr, uint32_t *out_len) {
+    const char *p = *cursor;
+    if (!p || p >= end) return 0;
+    const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+    const char *line_end = nl ? nl : end;
+    *cursor = nl ? (nl + 1) : end;
+    while (line_end > p && line_end[-1] == '\r') line_end--;
+    *out_ptr = p;
+    *out_len = (uint32_t)(line_end - p);
+    return 1;
+}
+
+static inline size_t mc_line_copy(McLineView lv, char *dst, size_t cap) {
+    if (!dst || cap == 0) return 0;
+    size_t n = lv.len;
+    if (n >= cap) n = cap - 1;
+    if (n > 0 && lv.ptr) memcpy(dst, lv.ptr, n);
+    dst[n] = '\0';
+    return n;
+}
 
 #ifdef __cplusplus
 }
