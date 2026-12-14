@@ -792,6 +792,8 @@ int main(int argc, char **argv) {
         core_free(&st.idx);
         return 1;
     }
+    uint32_t sdl_wakeup_ev = SDL_RegisterEvents(1);
+    work_pool_set_wakeup_event(work_pool, sdl_wakeup_ev);
 
     const char *glsl_version = "#version 330 core";
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, 0);
@@ -860,11 +862,38 @@ int main(int argc, char **argv) {
 
     bool first_frame = true;
     bool running = true;
+    int idle_frames = 0;
     while (running) {
+        /* Passive event-driven sleep (Prospero gui_sdl.cpp style): 0% CPU/GPU when idle. */
+        bool need_active = first_frame || script_path != nullptr ||
+                           st.cam.easing || st.bg_indexing || st.git_history.loading ||
+                           st.async_relayout_needed || st.reindex_requested ||
+                           !st.pending_open_path.empty() ||
+                           (st.timeline.open && st.timeline.playing) ||
+                           (st.status_time > 0.0 && ImGui::GetTime() - st.status_time < 4.5) ||
+                           idle_frames < 4;
+
+        SDL_Event ev;
+        bool has_first_ev = false;
+        if (!need_active) {
+            if (SDL_WaitEventTimeout(&ev, 250)) {
+                has_first_ev = true;
+                idle_frames = 0;
+            } else {
+                /* Periodic wakeup (4 Hz) to drain any non-WorkPool async completions (e.g. git_history). */
+                work_pool_drain_ui(work_pool);
+                if (!st.bg_indexing && !st.async_relayout_needed && !st.git_history.loading) {
+                    continue;
+                }
+            }
+        }
+
         McProfiler::get().begin_frame();
         work_pool_drain_ui(work_pool);
-        SDL_Event ev;
-        while (SDL_PollEvent(&ev)) {
+        int ev_count = 0;
+        while (has_first_ev || SDL_PollEvent(&ev)) {
+            has_first_ev = false;
+            ev_count++;
             ImGui_ImplSDL2_ProcessEvent(&ev);
             if (ev.type == SDL_QUIT) running = false;
             if (ev.type == SDL_MOUSEBUTTONDOWN) {
@@ -1315,6 +1344,12 @@ int main(int argc, char **argv) {
             }
         }
 
+        if (ev_count > 0 || st.cam.easing || st.bg_indexing || st.git_history.loading ||
+            (st.timeline.open && st.timeline.playing)) {
+            idle_frames = 0;
+        } else {
+            idle_frames++;
+        }
         { MC_PROF_SCOPE("sdl_gl_swap"); SDL_GL_SwapWindow(window); }
     }
 

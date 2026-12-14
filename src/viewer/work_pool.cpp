@@ -120,6 +120,13 @@ WorkPool *work_pool_create(int num_threads, uint32_t sdl_wakeup_event) {
     return wp;
 }
 
+void work_pool_set_wakeup_event(WorkPool *wp, uint32_t sdl_wakeup_event) {
+    if (!wp) return;
+    pthread_mutex_lock(&wp->mu);
+    wp->sdl_wakeup_event = sdl_wakeup_event;
+    pthread_mutex_unlock(&wp->mu);
+}
+
 void work_pool_shutdown(WorkPool *wp) {
     if (!wp) return;
     pthread_mutex_lock(&wp->mu);

@@ -21,6 +21,7 @@ typedef void (*WorkDoneFn)(void *job, int cancelled);
 struct WorkPool;
 
 WorkPool *work_pool_create(int num_threads, uint32_t sdl_wakeup_event);
+void      work_pool_set_wakeup_event(WorkPool *wp, uint32_t sdl_wakeup_event);
 void      work_pool_shutdown(WorkPool *wp); /* signals cancel + stops accepting; never joins! */
 
 /* Cancel all currently queued/running jobs in a lane (e.g. lane 0 = index/layout, lane 1 = git_history, lane 2 = git_diff, lane 3 = blame). */
