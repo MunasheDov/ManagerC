@@ -223,6 +223,13 @@ void viewer_stop_git_history() {
     g_blame.stop_flag = false;
 }
 
+static void reset_blame_queue_nonblocking() {
+    std::lock_guard<std::mutex> lk(g_blame.mu);
+    g_blame.q.clear();
+    g_blame.done.clear();
+    g_blame.queued_gen.clear();
+}
+
 static void recompute_metrics_impl(GitHistoryState &gh,
                                    const std::vector<int> &file_loc,
                                    const std::vector<int> &file_in_deg) {
@@ -351,7 +358,11 @@ void viewer_recompute_history_metrics(ViewerState &st) {
 }
 
 void viewer_start_git_history(ViewerState &st, int max_commits) {
-    viewer_stop_git_history();
+    /* Non-blocking reset of blame queue; only join history worker if still running */
+    reset_blame_queue_nonblocking();
+    if (g_hist_job.worker.joinable()) g_hist_job.worker.join();
+    g_hist_job.running.store(false);
+    g_hist_job.completed.store(false);
 
     st.git_history = GitHistoryState();
     st.git_history.max_commits = max_commits;
@@ -446,6 +457,7 @@ void viewer_start_git_history(ViewerState &st, int max_commits) {
                 pclose(pfp);
             }
         }
+        res.is_partial_clone = is_promisor;
 
         /* 2. Single-shot git log (--numstat on full clones, --name-status on partial clones) */
         char log_cmd[2048];
@@ -613,7 +625,8 @@ void viewer_poll_git_history(ViewerState &st) {
 /* ---------- Non-blocking async per-file git blame --porcelain ---------- */
 
 const FileBlameCache *viewer_get_file_blame(ViewerState &st, uint32_t file_idx) {
-    if (!st.git_history.is_git_repo || !st.git_history.ready) return nullptr;
+    /* Never run git blame on partial/blobless clones — it tries to fetch historical blobs over network! */
+    if (!st.git_history.is_git_repo || !st.git_history.ready || st.git_history.is_partial_clone) return nullptr;
     if (file_idx >= st.idx.file_count) return nullptr;
     if (st.git_history.file_blame.size() < st.idx.file_count)
         st.git_history.file_blame.resize(st.idx.file_count);

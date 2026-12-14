@@ -68,6 +68,7 @@ struct FileBlameCache {
 
 struct GitHistoryState {
     bool is_git_repo = false;
+    bool is_partial_clone = false;
     bool shallow_clone = false;
     bool loading = false;
     bool ready = false;

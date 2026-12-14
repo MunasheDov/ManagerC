@@ -145,10 +145,11 @@ void viewer_refresh_git_diff(ViewerState &st) {
             pclose(fp);
         }
 
-        /* 2. Parse unified=0 hunks (works cleanly on full clones; skipped gracefully if diff empty) */
+        /* 2. Parse unified=0 hunks (skip on partial clones for historical scopes to avoid network blob fetches) */
+        bool skip_hunks = st.git_history.is_partial_clone && (st.diff_scope != DiffScope::WorkingTree);
         std::string diff_cmd = "GIT_TERMINAL_PROMPT=0 git -C " + sh_quote(s_cache.git_root) +
                                " diff --unified=0 " + range_args + " -- 2>/dev/null";
-        fp = popen(diff_cmd.c_str(), "r");
+        fp = skip_hunks ? nullptr : popen(diff_cmd.c_str(), "r");
         if (fp) {
             std::string cur_file;
             while (fgets(lbuf, sizeof(lbuf), fp)) {

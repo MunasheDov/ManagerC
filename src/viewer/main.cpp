@@ -341,7 +341,6 @@ static bool load_index_into_state(ViewerState &st, const std::string &index_path
     }
 
     viewer_stop_prewarm();
-    viewer_stop_git_history();
     core_free(&st.idx);
     st.idx = next_idx;
     st.index_path = index_path;
@@ -404,8 +403,9 @@ static bool open_project_or_index(ViewerState &st, const char *argv0, const std:
 
         /* Interactive async path: never freeze the UI! */
         if (bg) {
+            bool already_loaded = (st.index_path == cached_marshal.string() && st.idx.file_count > 0);
             bool had_cached = fs::exists(cached_marshal, ec) && fs::file_size(cached_marshal, ec) >= 64;
-            if (had_cached) {
+            if (had_cached && !(force_reindex && already_loaded)) {
                 std::string ignore_err;
                 load_index_into_state(st, cached_marshal.string(), dir.string(),
                                       window, canvas_w, canvas_h, record_recent, ignore_err);
