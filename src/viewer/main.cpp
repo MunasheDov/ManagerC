@@ -221,6 +221,34 @@ static bool index_directory_sync(const char *argv0, const std::string &dir_str, 
     return true;
 }
 
+struct BgIndexer;
+
+struct IndexJob {
+    BgIndexer *self;
+    std::string argv0_s, dir_str, tmp_p, final_p, flist_p;
+    ViewMode vm;
+    DiffScope dscope;
+    bool buoyancy_heat;
+    GitHistoryState gh_copy;
+    bool run_introspect;
+    /* results */
+    bool job_ok = false;
+    std::string job_err;
+    std::unique_ptr<ViewerState> job_staged;
+};
+
+struct RelayoutJob {
+    BgIndexer *self;
+    CodebaseIndex idx_copy;
+    std::string idx_path, proj_dir;
+    std::vector<std::vector<std::string>> incs;
+    ViewMode vm;
+    DiffScope dscope;
+    bool bheat;
+    GitHistoryState gh_copy;
+    std::unique_ptr<ViewerState> job_staged;
+};
+
 struct BgIndexer {
     WorkPool *pool = nullptr;
     std::atomic<bool> running{false};
@@ -235,265 +263,243 @@ struct BgIndexer {
     std::string err;
     bool is_relayout_only = false;
     std::unique_ptr<ViewerState> staged;
-
-    struct IndexJob {
-        BgIndexer *self;
-        std::string argv0_s, dir_str, tmp_p, final_p, flist_p;
-        ViewMode vm;
-        DiffScope dscope;
-        bool buoyancy_heat;
-        GitHistoryState gh_copy;
-        bool run_introspect;
-        /* results */
-        bool job_ok = false;
-        std::string job_err;
-        std::unique_ptr<ViewerState> job_staged;
-    };
-
-    struct RelayoutJob {
-        BgIndexer *self;
-        CodebaseIndex idx_copy;
-        std::string idx_path, proj_dir;
-        std::vector<std::vector<std::string>> incs;
-        ViewMode vm;
-        DiffScope dscope;
-        bool bheat;
-        GitHistoryState gh_copy;
-        std::unique_ptr<ViewerState> job_staged;
-    };
-
-    static void on_introspect_line(const char *line, size_t, void *ctx) {
-        BgIndexer *self = (BgIndexer *)ctx;
-        int d = 0, t = 0;
-        if (sscanf(line, "introspect: progress %d/%d", &d, &t) == 2) {
-            self->done.store(d);
-            self->total.store(t);
-        }
-    }
-
-    bool start(const char *argv0, const std::string &dir_str,
-               ViewMode vm, DiffScope dscope, bool buoyancy_heat,
-               const GitHistoryState &gh_snap, bool run_introspect = true) {
-        if (!pool) return false;
-        std::error_code ec;
-        fs::path dir = fs::weakly_canonical(fs::path(dir_str), ec);
-        if (ec) dir = fs::path(dir_str);
-        std::string final_p = (dir / "codebase_index.marshal").string();
-        std::string tmp_p   = final_p + ".tmp";
-        std::string flist_p = final_p + ".files.tmp";
-
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            target_dir = dir.string();
-            final_marshal = final_p;
-            stage = run_introspect ? "Scanning files..." : "Loading index...";
-            err.clear();
-            staged.reset();
-        }
-        is_relayout_only = false;
-        done.store(0);
-        total.store(0);
-        ok.store(false);
-        finished.store(false);
-        running.store(true);
-
-        IndexJob *j = new IndexJob();
-        j->self = this;
-        j->argv0_s = argv0 ? argv0 : "viewer";
-        j->dir_str = dir.string();
-        j->tmp_p = tmp_p;
-        j->final_p = final_p;
-        j->flist_p = flist_p;
-        j->vm = vm;
-        j->dscope = dscope;
-        j->buoyancy_heat = buoyancy_heat;
-        j->gh_copy.is_git_repo = gh_snap.is_git_repo;
-        j->gh_copy.is_partial_clone = gh_snap.is_partial_clone;
-        j->gh_copy.ready = gh_snap.ready;
-        j->gh_copy.file_stats = gh_snap.file_stats;
-        j->run_introspect = run_introspect;
-
-        work_pool_submit(pool, WORK_LANE_INDEX, /*cancel_prev=*/1,
-            [](void *vp, const volatile int *cancel) {
-                IndexJob *j = (IndexJob *)vp;
-                BgIndexer *self = j->self;
-                MC_PROF_SCOPE_ARGS("bg_indexer_total", j->dir_str.c_str());
-                std::error_code f_ec;
-                bool do_introspect = false;
-                {
-                    MC_PROF_SCOPE("bg_indexer_check_fresh");
-                    bool has_cached = fs::exists(j->final_p, f_ec) && fs::file_size(j->final_p, f_ec) >= 64;
-                    do_introspect = j->run_introspect || !has_cached || !is_index_fresh(fs::path(j->dir_str), fs::path(j->final_p));
-                }
-                if (cancel && *cancel) return;
-                if (do_introspect) {
-                    std::vector<std::string> args;
-                    int total_tus = 0;
-                    bool built = false;
-                    {
-                        MC_PROF_SCOPE("bg_indexer_build_cmd");
-                        built = build_introspect_argv(j->argv0_s.c_str(), j->dir_str, j->tmp_p, j->flist_p, args, total_tus);
-                    }
-                    if (!built) {
-                        j->job_err = "No supported source files found in " + j->dir_str;
-                        return;
-                    }
-                    if (cancel && *cancel) { fs::remove(j->flist_p, f_ec); return; }
-                    self->total.store(total_tus);
-                    { std::lock_guard<std::mutex> lk(self->mu); self->stage = "Indexing"; }
-
-                    std::vector<const char *> cargv;
-                    cargv.reserve(args.size() + 1);
-                    for (const auto &a : args) cargv.push_back(a.c_str());
-                    cargv.push_back(nullptr);
-
-                    int rc = -1;
-                    {
-                        MC_PROF_SCOPE("bg_indexer_run_introspect");
-                        OsProcOpts opts = {};
-                        opts.timeout_ms = 600000;
-                        opts.cancel_flag = cancel;
-                        os_proc_run_lines(cargv.data(), &opts, on_introspect_line, self, &rc);
-                    }
-                    fs::remove(j->flist_p, f_ec);
-                    if (cancel && *cancel) { fs::remove(j->tmp_p, f_ec); return; }
-                    if (rc != 0) {
-                        fs::remove(j->tmp_p, f_ec);
-                        j->job_err = "introspect failed (exit " + std::to_string(rc) + ")";
-                        return;
-                    }
-                    std::error_code rn_ec;
-                    {
-                        MC_PROF_SCOPE("bg_indexer_rename");
-                        fs::rename(j->tmp_p, j->final_p, rn_ec);
-                    }
-                    if (rn_ec) {
-                        j->job_err = "Failed to install index: " + rn_ec.message();
-                        return;
-                    }
-                }
-                if (cancel && *cancel) return;
-                { std::lock_guard<std::mutex> lk(self->mu); self->stage = "Building layout..."; }
-                auto stg = std::make_unique<ViewerState>();
-                char lerr[256] = {};
-                bool loaded_ok = false;
-                {
-                    MC_PROF_SCOPE("bg_indexer_load_marshal");
-                    loaded_ok = core_load_index(j->final_p.c_str(), &stg->idx, lerr, sizeof(lerr));
-                }
-                if (!loaded_ok) {
-                    j->job_err = std::string("Failed to load index: ") + lerr;
-                    return;
-                }
-                if (cancel && *cancel) { core_free(&stg->idx); return; }
-                stg->index_path = j->final_p;
-                stg->project_dir = j->dir_str;
-                stg->view_mode = j->vm;
-                stg->diff_scope = j->dscope;
-                stg->buoyancy_by_heat = j->buoyancy_heat;
-                stg->git_history = j->gh_copy;
-                {
-                    MC_PROF_SCOPE("bg_indexer_layout");
-                    viewer_build_layout(*stg);
-                }
-                if (cancel && *cancel) { core_free(&stg->idx); return; }
-                {
-                    MC_PROF_SCOPE("bg_indexer_git_diff");
-                    viewer_refresh_git_diff_cancellable(*stg, cancel);
-                }
-                {
-                    MC_PROF_SCOPE("bg_indexer_load_pins");
-                    viewer_load_pins(*stg, viewer_pins_path(*stg));
-                }
-                j->job_staged = std::move(stg);
-                j->job_ok = true;
-            },
-            [](void *vp, int cancelled) {
-                IndexJob *j = (IndexJob *)vp;
-                BgIndexer *self = j->self;
-                if (!cancelled) {
-                    {
-                        std::lock_guard<std::mutex> lk(self->mu);
-                        self->err = std::move(j->job_err);
-                        self->staged = std::move(j->job_staged);
-                    }
-                    self->ok.store(j->job_ok);
-                    self->running.store(false);
-                    self->finished.store(true);
-                } else if (j->job_staged) {
-                    core_free(&j->job_staged->idx);
-                }
-                delete j;
-            },
-            j);
-        return true;
-    }
-
-    bool start_relayout(const ViewerState &st) {
-        if (!pool || running.load() || st.idx.file_count == 0) return false;
-        {
-            std::lock_guard<std::mutex> lk(mu);
-            stage = "Updating layout...";
-            err.clear();
-            staged.reset();
-        }
-        is_relayout_only = true;
-        done.store(0);
-        total.store(0);
-        ok.store(false);
-        finished.store(false);
-        running.store(true);
-
-        RelayoutJob *j = new RelayoutJob();
-        j->self = this;
-        j->idx_copy = st.idx;
-        j->idx_path = st.index_path;
-        j->proj_dir = st.project_dir;
-        j->incs = st.file_includes;
-        j->vm = st.view_mode;
-        j->dscope = st.diff_scope;
-        j->bheat = st.buoyancy_by_heat;
-        j->gh_copy.is_git_repo = st.git_history.is_git_repo;
-        j->gh_copy.is_partial_clone = st.git_history.is_partial_clone;
-        j->gh_copy.ready = st.git_history.ready;
-        j->gh_copy.file_stats = st.git_history.file_stats;
-
-        work_pool_submit(pool, WORK_LANE_LAYOUT, /*cancel_prev=*/1,
-            [](void *vp, const volatile int *cancel) {
-                RelayoutJob *j = (RelayoutJob *)vp;
-                if (cancel && *cancel) return;
-                MC_PROF_SCOPE("bg_layout_total");
-                auto stg = std::make_unique<ViewerState>();
-                stg->idx = j->idx_copy;
-                stg->index_path = j->idx_path;
-                stg->project_dir = j->proj_dir;
-                stg->file_includes = j->incs;
-                stg->view_mode = j->vm;
-                stg->diff_scope = j->dscope;
-                stg->buoyancy_by_heat = j->bheat;
-                stg->git_history = j->gh_copy;
-                viewer_build_layout(*stg);
-                memset(&stg->idx, 0, sizeof(stg->idx));
-                j->job_staged = std::move(stg);
-            },
-            [](void *vp, int cancelled) {
-                RelayoutJob *j = (RelayoutJob *)vp;
-                BgIndexer *self = j->self;
-                if (!cancelled) {
-                    {
-                        std::lock_guard<std::mutex> lk(self->mu);
-                        self->staged = std::move(j->job_staged);
-                    }
-                    self->ok.store(true);
-                    self->running.store(false);
-                    self->finished.store(true);
-                }
-                delete j;
-            },
-            j);
-        return true;
-    }
 };
+
+static void bg_on_introspect_line(const char *line, size_t, void *ctx) {
+    BgIndexer *self = (BgIndexer *)ctx;
+    int d = 0, t = 0;
+    if (sscanf(line, "introspect: progress %d/%d", &d, &t) == 2) {
+        self->done.store(d);
+        self->total.store(t);
+    }
+}
+
+static void bg_index_job_run(void *vp, const volatile int *cancel) {
+    IndexJob *j = (IndexJob *)vp;
+    BgIndexer *self = j->self;
+    MC_PROF_SCOPE_ARGS("bg_indexer_total", j->dir_str.c_str());
+    std::error_code f_ec;
+    bool do_introspect = false;
+    {
+        MC_PROF_SCOPE("bg_indexer_check_fresh");
+        bool has_cached = fs::exists(j->final_p, f_ec) && fs::file_size(j->final_p, f_ec) >= 64;
+        do_introspect = j->run_introspect || !has_cached || !is_index_fresh(fs::path(j->dir_str), fs::path(j->final_p));
+    }
+    if (cancel && *cancel) return;
+    if (do_introspect) {
+        std::vector<std::string> args;
+        int total_tus = 0;
+        bool built = false;
+        {
+            MC_PROF_SCOPE("bg_indexer_build_cmd");
+            built = build_introspect_argv(j->argv0_s.c_str(), j->dir_str, j->tmp_p, j->flist_p, args, total_tus);
+        }
+        if (!built) {
+            j->job_err = "No supported source files found in " + j->dir_str;
+            return;
+        }
+        if (cancel && *cancel) { fs::remove(j->flist_p, f_ec); return; }
+        self->total.store(total_tus);
+        { std::lock_guard<std::mutex> lk(self->mu); self->stage = "Indexing"; }
+
+        std::vector<const char *> cargv;
+        cargv.reserve(args.size() + 1);
+        for (const auto &a : args) cargv.push_back(a.c_str());
+        cargv.push_back(nullptr);
+
+        int rc = -1;
+        {
+            MC_PROF_SCOPE("bg_indexer_run_introspect");
+            OsProcOpts opts = {};
+            opts.timeout_ms = 600000;
+            opts.cancel_flag = cancel;
+            os_proc_run_lines(cargv.data(), &opts, bg_on_introspect_line, self, &rc);
+        }
+        fs::remove(j->flist_p, f_ec);
+        if (cancel && *cancel) { fs::remove(j->tmp_p, f_ec); return; }
+        if (rc != 0) {
+            fs::remove(j->tmp_p, f_ec);
+            j->job_err = "introspect failed (exit " + std::to_string(rc) + ")";
+            return;
+        }
+        std::error_code rn_ec;
+        {
+            MC_PROF_SCOPE("bg_indexer_rename");
+            fs::rename(j->tmp_p, j->final_p, rn_ec);
+        }
+        if (rn_ec) {
+            j->job_err = "Failed to install index: " + rn_ec.message();
+            return;
+        }
+    }
+    if (cancel && *cancel) return;
+    { std::lock_guard<std::mutex> lk(self->mu); self->stage = "Building layout..."; }
+    auto stg = std::make_unique<ViewerState>();
+    char lerr[256] = {};
+    bool loaded_ok = false;
+    {
+        MC_PROF_SCOPE("bg_indexer_load_marshal");
+        loaded_ok = core_load_index(j->final_p.c_str(), &stg->idx, lerr, sizeof(lerr));
+    }
+    if (!loaded_ok) {
+        j->job_err = std::string("Failed to load index: ") + lerr;
+        return;
+    }
+    if (cancel && *cancel) { core_free(&stg->idx); return; }
+    stg->index_path = j->final_p;
+    stg->project_dir = j->dir_str;
+    stg->view_mode = j->vm;
+    stg->diff_scope = j->dscope;
+    stg->buoyancy_by_heat = j->buoyancy_heat;
+    stg->git_history = j->gh_copy;
+    {
+        MC_PROF_SCOPE("bg_indexer_layout");
+        viewer_build_layout(*stg);
+    }
+    if (cancel && *cancel) { core_free(&stg->idx); return; }
+    {
+        MC_PROF_SCOPE("bg_indexer_git_diff");
+        viewer_refresh_git_diff_cancellable(*stg, cancel);
+    }
+    {
+        MC_PROF_SCOPE("bg_indexer_load_pins");
+        viewer_load_pins(*stg, viewer_pins_path(*stg));
+    }
+    j->job_staged = std::move(stg);
+    j->job_ok = true;
+}
+
+static void bg_index_job_done(void *vp, int cancelled) {
+    IndexJob *j = (IndexJob *)vp;
+    BgIndexer *self = j->self;
+    if (!cancelled) {
+        {
+            std::lock_guard<std::mutex> lk(self->mu);
+            self->err = std::move(j->job_err);
+            self->staged = std::move(j->job_staged);
+        }
+        self->ok.store(j->job_ok);
+        self->running.store(false);
+        self->finished.store(true);
+    } else if (j->job_staged) {
+        core_free(&j->job_staged->idx);
+    }
+    delete j;
+}
+
+static bool bg_indexer_start(BgIndexer *bg, const char *argv0, const std::string &dir_str,
+                             ViewMode vm, DiffScope dscope, bool buoyancy_heat,
+                             const GitHistoryState &gh_snap, bool run_introspect = true) {
+    if (!bg || !bg->pool) return false;
+    std::error_code ec;
+    fs::path dir = fs::weakly_canonical(fs::path(dir_str), ec);
+    if (ec) dir = fs::path(dir_str);
+    std::string final_p = (dir / "codebase_index.marshal").string();
+    std::string tmp_p   = final_p + ".tmp";
+    std::string flist_p = final_p + ".files.tmp";
+
+    {
+        std::lock_guard<std::mutex> lk(bg->mu);
+        bg->target_dir = dir.string();
+        bg->final_marshal = final_p;
+        bg->stage = run_introspect ? "Scanning files..." : "Loading index...";
+        bg->err.clear();
+        bg->staged.reset();
+    }
+    bg->is_relayout_only = false;
+    bg->done.store(0);
+    bg->total.store(0);
+    bg->ok.store(false);
+    bg->finished.store(false);
+    bg->running.store(true);
+
+    IndexJob *j = new IndexJob();
+    j->self = bg;
+    j->argv0_s = argv0 ? argv0 : "viewer";
+    j->dir_str = dir.string();
+    j->tmp_p = tmp_p;
+    j->final_p = final_p;
+    j->flist_p = flist_p;
+    j->vm = vm;
+    j->dscope = dscope;
+    j->buoyancy_heat = buoyancy_heat;
+    j->gh_copy.is_git_repo = gh_snap.is_git_repo;
+    j->gh_copy.is_partial_clone = gh_snap.is_partial_clone;
+    j->gh_copy.ready = gh_snap.ready;
+    j->gh_copy.file_stats = gh_snap.file_stats;
+    j->run_introspect = run_introspect;
+
+    work_pool_submit(bg->pool, WORK_LANE_INDEX, /*cancel_prev=*/1,
+                     bg_index_job_run, bg_index_job_done, j);
+    return true;
+}
+
+static void bg_relayout_job_run(void *vp, const volatile int *cancel) {
+    RelayoutJob *j = (RelayoutJob *)vp;
+    if (cancel && *cancel) return;
+    MC_PROF_SCOPE("bg_layout_total");
+    auto stg = std::make_unique<ViewerState>();
+    stg->idx = j->idx_copy;
+    stg->index_path = j->idx_path;
+    stg->project_dir = j->proj_dir;
+    stg->file_includes = j->incs;
+    stg->view_mode = j->vm;
+    stg->diff_scope = j->dscope;
+    stg->buoyancy_by_heat = j->bheat;
+    stg->git_history = j->gh_copy;
+    viewer_build_layout(*stg);
+    memset(&stg->idx, 0, sizeof(stg->idx));
+    j->job_staged = std::move(stg);
+}
+
+static void bg_relayout_job_done(void *vp, int cancelled) {
+    RelayoutJob *j = (RelayoutJob *)vp;
+    BgIndexer *self = j->self;
+    if (!cancelled) {
+        {
+            std::lock_guard<std::mutex> lk(self->mu);
+            self->staged = std::move(j->job_staged);
+        }
+        self->ok.store(true);
+        self->running.store(false);
+        self->finished.store(true);
+    }
+    delete j;
+}
+
+static bool bg_indexer_start_relayout(BgIndexer *bg, const ViewerState &st) {
+    if (!bg || !bg->pool || bg->running.load() || st.idx.file_count == 0) return false;
+    {
+        std::lock_guard<std::mutex> lk(bg->mu);
+        bg->stage = "Updating layout...";
+        bg->err.clear();
+        bg->staged.reset();
+    }
+    bg->is_relayout_only = true;
+    bg->done.store(0);
+    bg->total.store(0);
+    bg->ok.store(false);
+    bg->finished.store(false);
+    bg->running.store(true);
+
+    RelayoutJob *j = new RelayoutJob();
+    j->self = bg;
+    j->idx_copy = st.idx;
+    j->idx_path = st.index_path;
+    j->proj_dir = st.project_dir;
+    j->incs = st.file_includes;
+    j->vm = st.view_mode;
+    j->dscope = st.diff_scope;
+    j->bheat = st.buoyancy_by_heat;
+    j->gh_copy.is_git_repo = st.git_history.is_git_repo;
+    j->gh_copy.is_partial_clone = st.git_history.is_partial_clone;
+    j->gh_copy.ready = st.git_history.ready;
+    j->gh_copy.file_stats = st.git_history.file_stats;
+
+    work_pool_submit(bg->pool, WORK_LANE_LAYOUT, /*cancel_prev=*/1,
+                     bg_relayout_job_run, bg_relayout_job_done, j);
+    return true;
+}
 
 static int run_headless_check(ViewerState &st) {
     viewer_build_layout(st);
@@ -609,8 +615,8 @@ static bool open_project_or_index(ViewerState &st, const char *argv0, const std:
             if (!already_loaded && record_recent) {
                 viewer_add_recent(st, dir.string());
             }
-            if (!bg->start(argv0, dir.string(), st.view_mode, st.diff_scope, st.buoyancy_by_heat,
-                           st.git_history, force_reindex)) {
+            if (!bg_indexer_start(bg, argv0, dir.string(), st.view_mode, st.diff_scope, st.buoyancy_by_heat,
+                                  st.git_history, force_reindex)) {
                 out_err = "Background worker busy";
                 return already_loaded;
             }
@@ -1158,7 +1164,7 @@ int main(int argc, char **argv) {
         /* Non-blocking async relayout (e.g. when git history finishes while in Activity view) */
         if (st.async_relayout_needed && !st.bg_indexing && st.idx.file_count > 0) {
             st.async_relayout_needed = false;
-            if (bg_indexer.start_relayout(st)) {
+            if (bg_indexer_start_relayout(&bg_indexer, st)) {
                 st.bg_indexing = true;
                 st.bg_index_label = "";
                 st.bg_index_stage = "Updating layout...";

@@ -1334,6 +1334,19 @@ static void register_function(AstCtx *ac, CXCursor cur, int in_main_file) {
     char namebuf[256]; copy_trunc(namebuf, sizeof(namebuf), name);
     clang_disposeString(name_s);
 
+    if (clang_getCursorKind(cur) == CXCursor_CXXMethod) {
+        if (strncmp(namebuf, "operator", 8) == 0) return;
+        CXCursor sem_p = clang_getCursorSemanticParent(cur);
+        CXString pns = clang_getCursorSpelling(sem_p);
+        const char *pn = clang_getCString(pns);
+        if (pn && pn[0]) {
+            char qual[520];
+            snprintf(qual, sizeof(qual), "%.200s::%s", pn, namebuf);
+            copy_trunc(namebuf, sizeof(namebuf), qual);
+        }
+        clang_disposeString(pns);
+    }
+
     LocInfo li; loc_of(cur, &li);
     uint32_t fidx = file_idx_for(b, li.file);
     int is_def = clang_isCursorDefinition(cur) != 0;
@@ -1558,7 +1571,8 @@ static enum CXChildVisitResult decl_visitor(CXCursor cur, CXCursor parent, void 
         }
         return CXChildVisit_Continue;
     }
-    case CXCursor_FunctionDecl: {
+    case CXCursor_FunctionDecl:
+    case CXCursor_CXXMethod: {
         int mainf = 0;
         {
             CXFile mf; unsigned l, c;
@@ -1568,7 +1582,6 @@ static enum CXChildVisitResult decl_visitor(CXCursor cur, CXCursor parent, void 
         register_function(ac, cur, mainf);
         return CXChildVisit_Continue; /* body & local structs handled inside */
     }
-    case CXCursor_CXXMethod:
     case CXCursor_Constructor:
     case CXCursor_Destructor:
     case CXCursor_FunctionTemplate:
