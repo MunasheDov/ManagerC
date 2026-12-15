@@ -173,3 +173,17 @@
   No evidence to justify a new cache. Defer revision-safe spans to worker ownership.
   Four tiny Marshal states: whole snapshots vs base+reversible splice, pins 216/96 B,
   notes 236/299 B. Prefer snapshots for small documents; retest at real review size.
+
+[2026-12-15T09:18:05-08:00] C test and benchmark drivers, f920a71 + working tree
+  ManagerC, cc -O2 -g -Werror, one warmup + five trials, 23 TUs.
+  Workload          median ms / IQR      peak RSS MiB
+  cold (0 hits)     4049.809 / 48.486     494.031
+  warm (23 hits)     181.968 / .513      126.191
+  edit (22 hits)     336.896 / 9.999     149.855
+  headless            22.708 / .428       27.008
+  GL session         908.646 / 12.896    123.910
+  Decode 4.990 ms (IQR .040); first swap 151.129 ms (.869).
+  FileTU input median 18.174 ms; active frame median/p95/worst 2.726/7.293/17.286 ms.
+  No regression threshold crossed vs 0A.1. Product code unchanged; do not
+  attribute the lower subprocess timings to the driver port. Perf counters and
+  full Ramshackle not measured. Gate passed with ASan/UBSan negative controls.

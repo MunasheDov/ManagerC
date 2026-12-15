@@ -137,13 +137,21 @@ $(BIN)/stress_test: tests/stress_test.cpp $(BUILD)/viewer/work_pool.o $(BUILD)/o
 	@mkdir -p $(BIN)
 	$(CXX) $(CXXFLAGS) $(INC) $(SDL_CFLAGS) -o $@ $(filter-out %.h,$^) $(SDL_LIBS) -lpthread
 
+$(BIN)/bench_gate: scripts/bench_gate.c $(BUILD)/os_proc.o
+	@mkdir -p $(BIN)
+	$(CC) $(CFLAGS) $(INC) -o $@ $^
+
+$(BIN)/check_sanitizers: tests/check_sanitizers.c $(BUILD)/os_proc.o
+	@mkdir -p $(BIN)
+	$(CC) $(CFLAGS) $(INC) -o $@ $^
+
 .PHONY: gate check stress test-tsan bench prof-coz
 # Keep instrumented objects separate; an incremental gate must rerun the tests.
 test gate: check
 	$(MAKE) test-stress
 
 check: all $(BIN)/check_graph $(BIN)/prof_test $(BIN)/index_contract $(BIN)/marshal_review
-	MC_NO_CACHE=1 python3 tests/check_graph.py $(BIN) $(BUILD)/test
+	MC_NO_CACHE=1 $(BIN)/check_graph $(BIN) $(BUILD)/test
 	timeout 10s $(BIN)/index_contract $(BUILD)/test/packet_demo.marshal $(BUILD)/test
 	timeout 10s $(BIN)/marshal_review
 	timeout 20s $(BIN)/prof_test $(BIN)/mc_prof_dump
@@ -152,15 +160,15 @@ stress: $(BIN)/stress_test
 	timeout 30s $(BIN)/stress_test
 
 SAN_FLAGS = -O1 -fno-pie -no-pie -fno-omit-frame-pointer -fno-sanitize-recover=all
-test-stress:
+test-stress: $(BIN)/check_sanitizers
 	$(MAKE) BUILD=build/san BIN=build/san/bin INSTRUMENT="$(SAN_FLAGS) -fsanitize=address,undefined" check stress
-	python3 tests/check_sanitizers.py build/san/bin/stress_test
+	$(BIN)/check_sanitizers build/san/bin/stress_test
 
 test-tsan:
 	$(MAKE) BUILD=build/tsan BIN=build/tsan/bin INSTRUMENT="$(SAN_FLAGS) -fsanitize=thread" stress
 
-bench: all
-	python3 scripts/bench_gate.py --build '$(CC) $(CFLAGS)' $(BENCH_ARGS)
+bench: all $(BIN)/bench_gate
+	$(BIN)/bench_gate --build '$(CC) $(CFLAGS)' $(BENCH_ARGS)
 
 prof-coz:
 	@command -v coz >/dev/null || { echo 'Requires coz and coz.h'; exit 1; }
