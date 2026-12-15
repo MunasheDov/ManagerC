@@ -10,13 +10,7 @@
 extern "C" {
 #endif
 
-/*
- * In-memory, Marshall-free view of a codebase_index.marshal file.
- * core_load() unpacks a .marshal index into plain C arrays (the viewer
- * and diff_contracts work on these); core_write_* marshals back out.
- * All strings are owned copies (strdup'd), freed by core_free().
- */
-
+/** Owned tables with inline strings. Release all rows with core_free. */
 typedef struct {
     FileRow   *files;      uint32_t file_count;
     StructRow *structs;    uint32_t struct_count;
@@ -31,6 +25,9 @@ typedef struct {
 /* Load + verify a .marshal index. Returns 1 on success. On failure
    returns 0 and (if errmsg non-NULL) writes a short message. */
 int core_load_index(const char *path, CodebaseIndex *out, char *errmsg, size_t ecap);
+
+/** Load only the graph. No source table; function source ranges are zero. */
+int core_load_graph(const char *path, CodebaseIndex *out, char *errmsg, size_t ecap);
 
 /* Write an in-memory index to `path` as .marshal. Returns 1 on success. */
 int core_write_index(const char *path, const CodebaseIndex *idx, char *errmsg, size_t ecap);

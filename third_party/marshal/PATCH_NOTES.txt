@@ -1,0 +1,14 @@
+Marshal — ManagerC patches
+
+marshal_pack_struct.c (43607f5)
+UBSan caught custom type 72 indexing the 64-entry shift table while packing
+packet_demo. Both packers now look up shifts only for built-in types.
+
+marshal_api_access.c
+Numeric and text reads accepted row 5 of a five-row allocation. Check the
+index against the number of complete rows before accessing existing number,
+text or enum members. tests/index_contract.c checks the boundary.
+
+marshal_api_struct.c
+Looking up sid reported 268 bytes for a 524-byte FileRow. Both named
+lookups skipped the matched member when summing the struct size. Include it.

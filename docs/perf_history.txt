@@ -146,3 +146,30 @@
   Unity fixture exercised non-TU benchmark only; not a substitute for Ramshackle.
   Verdict: NEW BASELINE, not a regression pass. Earlier 17-TU timings are not
   comparable. Decode dominates headless wall time; profile before parallelizing layout.
+
+[2026-12-15T08:58:27-08:00] 0A.1 mapped graph reads, e186238 + working tree
+  Same make bench settings as 0A, cc -O2 -g -Werror, 23 TUs, 1 warmup + 5 trials.
+  Workload                 median ms   IQR ms    RSS median/IQR/peak MiB
+  cold (0 hits)             4906.811   641.566   478.348 / 27.117 / 504.215
+  warm (23 hits)             195.108    27.701   125.645 / 0.234 / 125.809
+  edit src/core.c (22 hits)  351.414     4.632   149.105 / 0.398 / 149.582
+  headless                    26.764     3.713    26.914 / 0.102 / 27.020
+  scripted GL session       1146.873   280.393   121.152 / 0.281 / 123.914
+  Decode 5.160 ms (IQR .410), FileTU layout 5.740 (.950), first swap 159.018 (35.029).
+  View          layout/IQR   input/IQR     frame/IQR    p95    p99=worst (60 frames)
+  FileTU        4.962/1.400  21.908/7.105  2.591/.778   7.837  17.221
+  StructPrimacy 6.475/.261   21.542/5.174  2.470/.690   8.656   9.878
+  Classes       5.662/1.521  22.987/8.304  2.830/.930   8.882  13.489
+  Codepath      3.258/.509   14.124/3.315   .941/.640   4.016   5.008
+  Activity      4.517/.912   17.764/9.239  1.340/1.098  5.863   9.879
+  Verdict: decode -91%, headless wall -67%, peak RSS -65% vs 0A. No median frame
+  regression. FileTU worst +3.47 ms, but p95 lower; monitor with longer tours.
+  No perf counters or Ramshackle in checkout. No schema change. On the saved
+  index, 28,908 x 540 wire bytes no longer expand to 37,811,664 native bytes.
+  Source access study (not integrated): 1,000 functions in 73,701 B, 16 bodies
+  per viewport. Re-splitting each time scans 1,179,216 B vs 1,728 B of requested
+  span content after preparation. Existing viewer playback (3 runs, 24 moves):
+  first zoom/repeat median ms fresh 1.29/1.075, edited 1.43/1.055, missing .97/.97.
+  No evidence to justify a new cache. Defer revision-safe spans to worker ownership.
+  Four tiny Marshal states: whole snapshots vs base+reversible splice, pins 216/96 B,
+  notes 236/299 B. Prefer snapshots for small documents; retest at real review size.

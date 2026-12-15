@@ -125,7 +125,7 @@ $(BIN)/mc_prof_dump: src/mc_prof_dump.c third_party/spall.h
 $(BIN)/introspect $(BIN)/mc_dump $(BIN)/diff_contracts: $(wildcard include/*.h)
 $(CORE_OBJ) $(FRONTEND_OBJ) $(VIEWER_OBJ) $(BIN)/mc_prof_dump: Makefile
 
-$(BIN)/check_graph: tests/check_graph.c $(CORE_OBJ) $(LIBMARS)
+$(BIN)/check_graph $(BIN)/index_contract $(BIN)/marshal_review: $(BIN)/%: tests/%.c $(CORE_OBJ) $(LIBMARS)
 	@mkdir -p $(BIN)
 	$(CC) $(CFLAGS) $(INC) -o $@ $^ -lm -lpthread -ldl
 
@@ -142,8 +142,10 @@ $(BIN)/stress_test: tests/stress_test.cpp $(BUILD)/viewer/work_pool.o $(BUILD)/o
 test gate: check
 	$(MAKE) test-stress
 
-check: all $(BIN)/check_graph $(BIN)/prof_test
+check: all $(BIN)/check_graph $(BIN)/prof_test $(BIN)/index_contract $(BIN)/marshal_review
 	MC_NO_CACHE=1 python3 tests/check_graph.py $(BIN) $(BUILD)/test
+	timeout 10s $(BIN)/index_contract $(BUILD)/test/packet_demo.marshal $(BUILD)/test
+	timeout 10s $(BIN)/marshal_review
 	timeout 20s $(BIN)/prof_test $(BIN)/mc_prof_dump
 
 stress: $(BIN)/stress_test

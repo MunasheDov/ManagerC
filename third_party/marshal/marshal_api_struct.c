@@ -118,7 +118,7 @@ boolean	marshal_struct_member_lookup_by_name(MarshalHandleHeader *h, MarshalType
 				vector = &u32;
 			if(comment == NULL)
 				comment = &c;
-			data += marshal_member_unpack(data, type, vector, &n, unit, range, default_value, comment);
+			marshal_member_unpack(data, type, vector, &n, unit, range, default_value, comment);
 			if(offset != NULL)
 				*offset = size_of;			
 			if(struct_size != NULL)
@@ -158,7 +158,7 @@ boolean	marshal_struct_member_lookup_by_names(MarshalHandleHeader *h, MarshalTyp
 		for(i = 0; name[i] != '\0' && name[i] == n[i]; i++);
 		if(name[i] == n[i])
 		{
-			data += marshal_member_unpack_new(data, member);
+			marshal_member_unpack_new(data, member);
 			if(offset != NULL)
 				*offset = size_of;
 			if(struct_size != NULL)

@@ -17,168 +17,216 @@
 #define CHKRC(rc, msg) do { MarshalAccessReturnCode _rc = (rc); if (_rc != MARSHAL_ARC_SUCCESS && _rc != MARSHAL_ARC_SUCCESS_CREATED) { if (errmsg && ecap) snprintf(errmsg, ecap, "%s (marshal rc=%d)", (msg), (int)_rc); goto fail; } } while (0)
 #define SET_TEXT(h, id, idx, field, val) CHKRC(marshal_text_index_set((h), (id), (idx), (char *)(field), (char *)(val)), field)
 
-static void copy_str(char *dst, size_t cap, const char *src) {
-    if (!src) src = "";
-    size_t n = strlen(src);
-    if (n >= cap) n = cap - 1;
-    memcpy(dst, src, n);
-    dst[n] = '\0';
+/** v1/v2 store only uint32 scalars and fixed text. Share the wire widths
+ * between the writer and reader; native text buffers can be wider. */
+typedef struct {
+    char *name;
+    size_t offset, capacity;
+    uint32_t vector;
+} Column;
+#define COL(T, field, n) {#field, offsetof(T, field), sizeof(((T *)0)->field), n}
+#define COLUMNS(k) k##_cols, (sizeof k##_cols / sizeof *k##_cols)
+static const Column file_cols[] = {
+    COL(FileRow, sid, 256),
+    COL(FileRow, path, 256),
+    COL(FileRow, is_header, 1),
+    COL(FileRow, tu_count, 1),
+    COL(FileRow, cluster, 1),
+};
+static const Column struct_cols[] = {
+    COL(StructRow, sid, 256),
+    COL(StructRow, name, 128),
+    COL(StructRow, file_sid, 256),
+    COL(StructRow, file_idx, 1),
+    COL(StructRow, line, 1),
+    COL(StructRow, col, 1),
+    COL(StructRow, is_public, 1),
+    COL(StructRow, is_opaque, 1),
+    COL(StructRow, size_bytes, 1),
+    COL(StructRow, align_bytes, 1),
+    COL(StructRow, field_count, 1),
+    COL(StructRow, field_start, 1),
+};
+static const Column field_cols[] = {
+    COL(FieldRow, sid, 256),
+    COL(FieldRow, name, 128),
+    COL(FieldRow, type_spelling, 128),
+    COL(FieldRow, offset, 1),
+    COL(FieldRow, size_bytes, 1),
+    COL(FieldRow, is_bitfield, 1),
+    COL(FieldRow, bitfield_width, 1),
+};
+static const Column func_cols[] = {
+    COL(FuncRow, sid, 256),
+    COL(FuncRow, name, 128),
+    COL(FuncRow, file_sid, 256),
+    COL(FuncRow, file_idx, 1),
+    COL(FuncRow, line, 1),
+    COL(FuncRow, col, 1),
+    COL(FuncRow, end_line, 1),
+    COL(FuncRow, is_public, 1),
+    COL(FuncRow, is_static, 1),
+    COL(FuncRow, is_definition, 1),
+    COL(FuncRow, return_spelling, 128),
+    COL(FuncRow, signature, 256),
+    COL(FuncRow, src_start, 1),
+    COL(FuncRow, src_count, 1),
+};
+static const Column edge_cols[] = {
+    COL(EdgeRow, sid, 256),
+    COL(EdgeRow, kind, 1),
+    COL(EdgeRow, from_fn, 1),
+    COL(EdgeRow, to_fn, 1),
+    COL(EdgeRow, struct_idx, 1),
+    COL(EdgeRow, field_idx, 1),
+    COL(EdgeRow, line, 1),
+    COL(EdgeRow, col, 1),
+    COL(EdgeRow, target_name, 128),
+};
+static const Column src_cols[] = {
+    COL(SourceRow, sid, 256),
+    COL(SourceRow, fn_idx, 1),
+    COL(SourceRow, kind, 1),
+    COL(SourceRow, line, 1),
+    COL(SourceRow, col, 1),
+    COL(SourceRow, in_loop, 1),
+    COL(SourceRow, in_branch, 1),
+    COL(SourceRow, grouped_count, 1),
+    COL(SourceRow, text, 256),
+};
+static const Column cluster_cols[] = {
+    COL(ClusterRow, sid, 256),
+    COL(ClusterRow, name, 128),
+    COL(ClusterRow, file_count, 1),
+    COL(ClusterRow, internal_weight, 1),
+    COL(ClusterRow, external_weight, 1),
+    COL(ClusterRow, modularity_x1000, 1),
+};
+
+static MarshalTypeID row_type(MarshalHandleHeader *h, char *name, const Column *cols, size_t n) {
+    MarshalStructMember m[16] = {0};
+    if (n > sizeof m / sizeof *m) return 0;
+    for (size_t j = 0; j < n; j++) {
+        m[j].name = cols[j].name;
+        m[j].vector = cols[j].vector;
+        m[j].type = m[j].vector == 1 ? MARSHAL_TYPE_UINT32 : MARSHAL_TYPE_TEXT;
+    }
+    return marshal_struct_allocate(h, name, "ManagerC index row", 0, n, m);
 }
 
-/* ------------------------------------------------------------------ */
-/* Load                                                                */
-/* ------------------------------------------------------------------ */
+/** Bind fields once per table. Never cast packed bytes to possibly unaligned C rows. */
+static void *read_rows(MarshalHandleHeader *h, char *name, uint32_t count,
+                       size_t stride, const Column *cols, size_t n, int bulk) {
+    MarshalAccessReturnCode rc;
+    MarshalAllocationID id = marshal_pointer_root_get(h, name, &rc);
+    if (rc != MARSHAL_ARC_SUCCESS || !id || n > 16) return NULL;
+    size_t bytes, offsets[16];
+    MarshalTypeID type;
+    const uint8 *src = marshal_allocation_get(h, id, &bytes, &type, NULL, NULL);
+    if (!src || !MARSHAL_TYPE_IS_STRUCT(type)) return NULL;
+    size_t width = marshal_type_sizeof(h, type);
+    if (!width || bytes % width || bytes / width != count) return NULL;
+    const uint32_t one = 1;
+    int direct = bulk && *(const uint8 *)&one && width == stride;
+    for (size_t j = 0; j < n; j++) {
+        const Column *c = cols + j;
+        MarshalTypeID kind;
+        uint32_t vector;
+        if (!marshal_struct_member_lookup_by_name(h, type, c->name, &kind, NULL, &vector,
+                                                 NULL, NULL, NULL, &offsets[j], NULL)) return NULL;
+        size_t size = c->vector == 1 ? 4 : c->vector;
+        if (kind != (c->vector == 1 ? MARSHAL_TYPE_UINT32 : MARSHAL_TYPE_TEXT) ||
+            vector != c->vector || size > c->capacity || size > width || offsets[j] > width - size)
+            return NULL;
+        if (offsets[j] != c->offset || size != c->capacity) direct = 0;
+    }
+    uint8 *dst = calloc(count, stride);
+    if (!dst) return NULL;
+    if (direct) memcpy(dst, src, bytes);
+    for (uint32_t i = 0; i < count; i++, src += width) {
+        for (size_t j = 0; j < n; j++) {
+            const Column *c = cols + j;
+            const uint8 *p = src + offsets[j];
+            uint8 *q = dst + i * stride + c->offset;
+            if (c->vector != 1) {
+                const uint8 *end = memchr(p, 0, c->vector);
+                if (!end) { free(dst); return NULL; }
+                if (!direct) memcpy(q, p, end - p);
+            } else if (!direct) {
+                uint32_t value = p[0] | (uint32_t)p[1]<<8 | (uint32_t)p[2]<<16 | (uint32_t)p[3]<<24;
+                memcpy(q, &value, sizeof value);
+            }
+        }
+    }
+    return dst;
+}
 
-int core_load_index(const char *path, CodebaseIndex *out, char *errmsg, size_t ecap) {
-    MarshalHandleHeader *h = NULL;
+/** Keep the map local. Completed indexes own every row even after a file replacement. */
+static int load_index(const char *path, CodebaseIndex *out, char *errmsg, size_t ecap, int graph) {
+    McMappedFile map = {0};
+    MarshalHandleHeader header = {0};
     int ok = 0;
     memset(out, 0, sizeof(*out));
-    h = marshal_handle_read_file((char *)path, 0, MARSHAL_VL_VERIFY);
-    CHK(h != NULL, "cannot read marshal file");
-
+    CHK(mc_mmap_open(path, &map) && map.size, "cannot map marshal file");
+    MarshalHandleHeader *h = marshal_handle_create_static(&header, (uint8 *)map.data, map.size, MARSHAL_VL_VERIFY);
+    CHK(h, "invalid marshal file");
     MarshalAccessReturnCode rc;
     uint32_t version = marshal_uint32_root_get(h, "version", 0, &rc);
     CHK(rc == MARSHAL_ARC_SUCCESS && version >= INDEX_VERSION_MIN && version <= INDEX_VERSION,
         "bad or unsupported index version");
-
-    uint32_t nfiles   = marshal_uint32_root_get(h, "file_count", 0, &rc);
-    uint32_t nstructs = marshal_uint32_root_get(h, "struct_count", 0, &rc);
-    uint32_t nfields  = marshal_uint32_root_get(h, "field_count", 0, &rc);
-    uint32_t nfuncs   = marshal_uint32_root_get(h, "function_count", 0, &rc);
-    uint32_t nedges   = marshal_uint32_root_get(h, "edge_count", 0, &rc);
-    uint32_t nsrcs    = marshal_uint32_root_get(h, "source_count", 0, &rc);
-    uint32_t nclusters = 0;
-    if (version >= 2) nclusters = marshal_uint32_root_get(h, "cluster_count", 0, &rc);
     out->generated_at = marshal_uint32_root_get(h, "generated_at", 0, &rc);
-
-    out->files   = calloc(nfiles   ? nfiles   : 1, sizeof(FileRow));
-    out->structs = calloc(nstructs ? nstructs : 1, sizeof(StructRow));
-    out->fields  = calloc(nfields  ? nfields  : 1, sizeof(FieldRow));
-    out->funcs   = calloc(nfuncs   ? nfuncs   : 1, sizeof(FuncRow));
-    out->edges   = calloc(nedges   ? nedges   : 1, sizeof(EdgeRow));
-    out->sources = calloc(nsrcs    ? nsrcs    : 1, sizeof(SourceRow));
-    out->clusters = calloc(nclusters ? nclusters : 1, sizeof(ClusterRow));
-    CHK(out->files && out->structs && out->fields && out->funcs && out->edges && out->sources && out->clusters,
-        "out of memory (load arrays)");
-    out->file_count = nfiles; out->struct_count = nstructs; out->field_count = nfields;
-    out->function_count = nfuncs; out->edge_count = nedges; out->source_count = nsrcs;
-    out->cluster_count = nclusters;
-    for (uint32_t ci = 0; ci < nfiles; ci++) out->files[ci].cluster = INDEX_INVALID_IDX;
-
-    MarshalAllocationID files_id   = marshal_pointer_root_get(h, "files", &rc);
-    MarshalAllocationID structs_id = marshal_pointer_root_get(h, "structs", &rc);
-    MarshalAllocationID fields_id  = marshal_pointer_root_get(h, "fields", &rc);
-    MarshalAllocationID funcs_id   = marshal_pointer_root_get(h, "functions", &rc);
-    MarshalAllocationID edges_id   = marshal_pointer_root_get(h, "edges", &rc);
-    MarshalAllocationID srcs_id    = marshal_pointer_root_get(h, "sources", &rc);
-    MarshalAllocationID clusters_id = MARSHAL_ALLOCATION_NULL;
-    if (version >= 2) clusters_id = marshal_pointer_root_get(h, "clusters", &rc);
-
-    uint32_t i;
-    for (i = 0; i < nfiles && files_id; i++) {
-        FileRow *r = &out->files[i];
-        copy_str(r->sid, sizeof(r->sid), marshal_text_index_get(h, files_id, i, "sid", "", &rc));
-        copy_str(r->path, sizeof(r->path), marshal_text_index_get(h, files_id, i, "path", "", &rc)); /* marshal truncates to its 256 buffer */
-        r->is_header = marshal_uint32_index_get(h, files_id, i, "is_header", 0, &rc);
-        r->tu_count  = marshal_uint32_index_get(h, files_id, i, "tu_count", 0, &rc);
-        if (version >= 2) r->cluster = marshal_uint32_index_get(h, files_id, i, "cluster", INDEX_INVALID_IDX, &rc);
-    }
-    for (i = 0; i < nstructs && structs_id; i++) {
-        StructRow *r = &out->structs[i];
-        copy_str(r->sid, sizeof(r->sid), marshal_text_index_get(h, structs_id, i, "sid", "", &rc));
-        copy_str(r->name, sizeof(r->name), marshal_text_index_get(h, structs_id, i, "name", "", &rc));
-        copy_str(r->file_sid, sizeof(r->file_sid), marshal_text_index_get(h, structs_id, i, "file_sid", "", &rc));
-        r->file_idx     = marshal_uint32_index_get(h, structs_id, i, "file_idx", 0, &rc);
-        r->line         = marshal_uint32_index_get(h, structs_id, i, "line", 0, &rc);
-        r->col          = marshal_uint32_index_get(h, structs_id, i, "col", 0, &rc);
-        r->is_public    = marshal_uint32_index_get(h, structs_id, i, "is_public", 0, &rc);
-        r->is_opaque    = marshal_uint32_index_get(h, structs_id, i, "is_opaque", 0, &rc);
-        r->size_bytes   = marshal_uint32_index_get(h, structs_id, i, "size_bytes", 0, &rc);
-        r->align_bytes  = marshal_uint32_index_get(h, structs_id, i, "align_bytes", 0, &rc);
-        r->field_count  = marshal_uint32_index_get(h, structs_id, i, "field_count", 0, &rc);
-        r->field_start  = marshal_uint32_index_get(h, structs_id, i, "field_start", 0, &rc);
-    }
-    for (i = 0; i < nfields && fields_id; i++) {
-        FieldRow *r = &out->fields[i];
-        copy_str(r->sid, sizeof(r->sid), marshal_text_index_get(h, fields_id, i, "sid", "", &rc));
-        copy_str(r->name, sizeof(r->name), marshal_text_index_get(h, fields_id, i, "name", "", &rc));
-        copy_str(r->type_spelling, sizeof(r->type_spelling), marshal_text_index_get(h, fields_id, i, "type_spelling", "", &rc));
-        r->offset          = marshal_uint32_index_get(h, fields_id, i, "offset", 0, &rc);
-        r->size_bytes      = marshal_uint32_index_get(h, fields_id, i, "size_bytes", 0, &rc);
-        r->is_bitfield     = marshal_uint32_index_get(h, fields_id, i, "is_bitfield", 0, &rc);
-        r->bitfield_width  = marshal_uint32_index_get(h, fields_id, i, "bitfield_width", 0, &rc);
-    }
-    for (i = 0; i < nfuncs && funcs_id; i++) {
-        FuncRow *r = &out->funcs[i];
-        copy_str(r->sid, sizeof(r->sid), marshal_text_index_get(h, funcs_id, i, "sid", "", &rc));
-        copy_str(r->name, sizeof(r->name), marshal_text_index_get(h, funcs_id, i, "name", "", &rc));
-        copy_str(r->file_sid, sizeof(r->file_sid), marshal_text_index_get(h, funcs_id, i, "file_sid", "", &rc));
-        r->file_idx       = marshal_uint32_index_get(h, funcs_id, i, "file_idx", 0, &rc);
-        r->line           = marshal_uint32_index_get(h, funcs_id, i, "line", 0, &rc);
-        r->col            = marshal_uint32_index_get(h, funcs_id, i, "col", 0, &rc);
-        r->end_line       = marshal_uint32_index_get(h, funcs_id, i, "end_line", 0, &rc);
-        r->is_public      = marshal_uint32_index_get(h, funcs_id, i, "is_public", 0, &rc);
-        r->is_static      = marshal_uint32_index_get(h, funcs_id, i, "is_static", 0, &rc);
-        r->is_definition  = marshal_uint32_index_get(h, funcs_id, i, "is_definition", 0, &rc);
-        copy_str(r->return_spelling, sizeof(r->return_spelling), marshal_text_index_get(h, funcs_id, i, "return_spelling", "", &rc));
-        copy_str(r->signature, sizeof(r->signature), marshal_text_index_get(h, funcs_id, i, "signature", "", &rc));
-        r->src_start      = marshal_uint32_index_get(h, funcs_id, i, "src_start", 0, &rc);
-        r->src_count      = marshal_uint32_index_get(h, funcs_id, i, "src_count", 0, &rc);
-    }
-    for (i = 0; i < nedges && edges_id; i++) {
-        EdgeRow *r = &out->edges[i];
-        copy_str(r->sid, sizeof(r->sid), marshal_text_index_get(h, edges_id, i, "sid", "", &rc));
-        r->kind        = marshal_uint32_index_get(h, edges_id, i, "kind", 0, &rc);
-        r->from_fn     = marshal_uint32_index_get(h, edges_id, i, "from_fn", 0, &rc);
-        r->to_fn       = marshal_uint32_index_get(h, edges_id, i, "to_fn", 0, &rc);
-        r->struct_idx  = marshal_uint32_index_get(h, edges_id, i, "struct_idx", 0, &rc);
-        r->field_idx   = marshal_uint32_index_get(h, edges_id, i, "field_idx", 0, &rc);
-        r->line        = marshal_uint32_index_get(h, edges_id, i, "line", 0, &rc);
-        r->col         = marshal_uint32_index_get(h, edges_id, i, "col", 0, &rc);
-        copy_str(r->target_name, sizeof(r->target_name), marshal_text_index_get(h, edges_id, i, "target_name", "", &rc));
-    }
-    for (i = 0; i < nsrcs && srcs_id; i++) {
-        SourceRow *r = &out->sources[i];
-        copy_str(r->sid, sizeof(r->sid), marshal_text_index_get(h, srcs_id, i, "sid", "", &rc));
-        r->fn_idx        = marshal_uint32_index_get(h, srcs_id, i, "fn_idx", 0, &rc);
-        r->kind          = marshal_uint32_index_get(h, srcs_id, i, "kind", 0, &rc);
-        r->line          = marshal_uint32_index_get(h, srcs_id, i, "line", 0, &rc);
-        r->col           = marshal_uint32_index_get(h, srcs_id, i, "col", 0, &rc);
-        r->in_loop       = marshal_uint32_index_get(h, srcs_id, i, "in_loop", 0, &rc);
-        r->in_branch     = marshal_uint32_index_get(h, srcs_id, i, "in_branch", 0, &rc);
-        r->grouped_count = marshal_uint32_index_get(h, srcs_id, i, "grouped_count", 1, &rc);
-        copy_str(r->text, sizeof(r->text), marshal_text_index_get(h, srcs_id, i, "text", "", &rc));
-    }
-    for (i = 0; i < nclusters && clusters_id; i++) {
-        ClusterRow *r = &out->clusters[i];
-        copy_str(r->sid, sizeof(r->sid), marshal_text_index_get(h, clusters_id, i, "sid", "", &rc));
-        copy_str(r->name, sizeof(r->name), marshal_text_index_get(h, clusters_id, i, "name", "", &rc));
-        r->file_count        = marshal_uint32_index_get(h, clusters_id, i, "file_count", 0, &rc);
-        r->internal_weight   = marshal_uint32_index_get(h, clusters_id, i, "internal_weight", 0, &rc);
-        r->external_weight   = marshal_uint32_index_get(h, clusters_id, i, "external_weight", 0, &rc);
-        r->modularity_x1000  = marshal_uint32_index_get(h, clusters_id, i, "modularity_x1000", 0, &rc);
-    }
-
+    CHK(rc == MARSHAL_ARC_SUCCESS, "missing generated_at");
+#define LOAD(k, key, rows, count, T) do { \
+    out->count = marshal_uint32_root_get(h, #count, 0, &rc); \
+    CHK(rc == MARSHAL_ARC_SUCCESS, "missing " #count); \
+    if (out->count) { \
+        size_t skip = version == 1 && k##_cols == &file_cols[0]; \
+        out->rows = read_rows(h, #key, out->count, sizeof(T), COLUMNS(k) - skip, graph); \
+        CHK(out->rows, "invalid or unavailable " #key); \
+    } \
+} while (0)
+    LOAD(file, files, files, file_count, FileRow);
+    LOAD(struct, structs, structs, struct_count, StructRow);
+    LOAD(field, fields, fields, field_count, FieldRow);
+    LOAD(func, functions, funcs, function_count, FuncRow);
+    LOAD(edge, edges, edges, edge_count, EdgeRow);
+    if (!graph) LOAD(src, sources, sources, source_count, SourceRow);
+    if (version >= 2) LOAD(cluster, clusters, clusters, cluster_count, ClusterRow);
+#undef LOAD
+    if (version == 1)
+        for (uint32_t i = 0; i < out->file_count; i++) out->files[i].cluster = INDEX_INVALID_IDX;
+    if (graph)
+        for (uint32_t i = 0; i < out->function_count; i++) out->funcs[i].src_start = out->funcs[i].src_count = 0;
     ok = 1;
 fail:
-    if (h) marshal_handle_free(h);
+    mc_mmap_close(&map);
     if (!ok) core_free(out);
     return ok;
 }
 
-/* ------------------------------------------------------------------ */
-/* Write                                                               */
-/* ------------------------------------------------------------------ */
-
-/* Build one row struct type with the given members. */
-static MarshalTypeID make_row_type(MarshalHandleHeader *h, const char *name,
-                                   MarshalStructMember *mem, uint count) {
-    return marshal_struct_allocate(h, (char *)name, "ManagerC index row", 0, count, mem);
+int core_load_graph(const char *path, CodebaseIndex *out, char *errmsg, size_t ecap) {
+    return load_index(path, out, errmsg, ecap, 1);
 }
-static void row_mem(MarshalStructMember *m, MarshalTypeID type, uint32_t vector, const char *name) {
-    memset(m, 0, sizeof(*m));
-    m->type = type; m->vector = vector; m->name = (char *)name; m->comment = NULL;
-    m->has_default = FALSE; m->has_range = FALSE;
+
+int core_load_index(const char *path, CodebaseIndex *out, char *errmsg, size_t ecap) {
+    return load_index(path, out, errmsg, ecap, 0);
+}
+
+/** Replacing the name rather than truncating the file protects active readers. */
+static int publish_index(MarshalHandleHeader *h, const char *path) {
+    size_t n = strlen(path) + sizeof ".XXXXXX";
+    char *tmp = malloc(n);
+    if (!tmp) return 0;
+    snprintf(tmp, n, "%s.XXXXXX", path);
+    int fd = mkstemp(tmp);
+    FILE *f = fd < 0 ? NULL : fdopen(fd, "wb");
+    int ok = f && marshal_handle_write_to_handle(h, f);
+    if (f) { if (fclose(f)) ok = 0; }
+    else if (fd >= 0) close(fd);
+    if (ok) ok = rename(tmp, path) == 0;
+    if (!ok && fd >= 0) unlink(tmp);
+    free(tmp);
+    return ok;
 }
 
 int core_write_index(const char *path, const CodebaseIndex *idx, char *errmsg, size_t ecap) {
@@ -195,7 +243,7 @@ int core_write_index(const char *path, const CodebaseIndex *idx, char *errmsg, s
     {
         /* Size the handle generously up front: Marshall handles that must
            grow mid-write can fail member adds (observed rc=7 at 1MiB for
-           a ~2.4k-edge index). Estimate ~2KB/row + slack, min 64MiB. */
+           a ~2.4k-edge index). Estimate 4 KiB/row + slack, min 128 MiB. */
         size_t est = ((size_t)idx->file_count + idx->struct_count + idx->field_count +
                       idx->function_count + idx->edge_count + idx->source_count +
                       idx->cluster_count) * 4096u + (4u << 20);
@@ -204,96 +252,13 @@ int core_write_index(const char *path, const CodebaseIndex *idx, char *errmsg, s
     }
     CHK(h != NULL, "marshal create_root failed");
 
-    {
-        MarshalStructMember m[5];
-        row_mem(&m[0], MARSHAL_TYPE_TEXT, 256, "sid");
-        row_mem(&m[1], MARSHAL_TYPE_TEXT, 256, "path");
-        row_mem(&m[2], MARSHAL_TYPE_UINT32, 1, "is_header");
-        row_mem(&m[3], MARSHAL_TYPE_UINT32, 1, "tu_count");
-        row_mem(&m[4], MARSHAL_TYPE_UINT32, 1, "cluster");
-        t_file = make_row_type(h, "FileRow", m, 5);
-    }
-    {
-        MarshalStructMember m[12];
-        row_mem(&m[0], MARSHAL_TYPE_TEXT, 256, "sid");
-        row_mem(&m[1], MARSHAL_TYPE_TEXT, 128, "name");
-        row_mem(&m[2], MARSHAL_TYPE_TEXT, 256, "file_sid");
-        row_mem(&m[3], MARSHAL_TYPE_UINT32, 1, "file_idx");
-        row_mem(&m[4], MARSHAL_TYPE_UINT32, 1, "line");
-        row_mem(&m[5], MARSHAL_TYPE_UINT32, 1, "col");
-        row_mem(&m[6], MARSHAL_TYPE_UINT32, 1, "is_public");
-        row_mem(&m[7], MARSHAL_TYPE_UINT32, 1, "is_opaque");
-        row_mem(&m[8], MARSHAL_TYPE_UINT32, 1, "size_bytes");
-        row_mem(&m[9], MARSHAL_TYPE_UINT32, 1, "align_bytes");
-        row_mem(&m[10], MARSHAL_TYPE_UINT32, 1, "field_count");
-        row_mem(&m[11], MARSHAL_TYPE_UINT32, 1, "field_start");
-        t_struct = make_row_type(h, "StructRow", m, 12);
-    }
-    {
-        MarshalStructMember m[7];
-        row_mem(&m[0], MARSHAL_TYPE_TEXT, 256, "sid");
-        row_mem(&m[1], MARSHAL_TYPE_TEXT, 128, "name");
-        row_mem(&m[2], MARSHAL_TYPE_TEXT, 128, "type_spelling");
-        row_mem(&m[3], MARSHAL_TYPE_UINT32, 1, "offset");
-        row_mem(&m[4], MARSHAL_TYPE_UINT32, 1, "size_bytes");
-        row_mem(&m[5], MARSHAL_TYPE_UINT32, 1, "is_bitfield");
-        row_mem(&m[6], MARSHAL_TYPE_UINT32, 1, "bitfield_width");
-        t_field = make_row_type(h, "FieldRow", m, 7);
-    }
-    {
-        MarshalStructMember m[14];
-        row_mem(&m[0], MARSHAL_TYPE_TEXT, 256, "sid");
-        row_mem(&m[1], MARSHAL_TYPE_TEXT, 128, "name");
-        row_mem(&m[2], MARSHAL_TYPE_TEXT, 256, "file_sid");
-        row_mem(&m[3], MARSHAL_TYPE_UINT32, 1, "file_idx");
-        row_mem(&m[4], MARSHAL_TYPE_UINT32, 1, "line");
-        row_mem(&m[5], MARSHAL_TYPE_UINT32, 1, "col");
-        row_mem(&m[6], MARSHAL_TYPE_UINT32, 1, "end_line");
-        row_mem(&m[7], MARSHAL_TYPE_UINT32, 1, "is_public");
-        row_mem(&m[8], MARSHAL_TYPE_UINT32, 1, "is_static");
-        row_mem(&m[9], MARSHAL_TYPE_UINT32, 1, "is_definition");
-        row_mem(&m[10], MARSHAL_TYPE_TEXT, 128, "return_spelling");
-        row_mem(&m[11], MARSHAL_TYPE_TEXT, 256, "signature");
-        row_mem(&m[12], MARSHAL_TYPE_UINT32, 1, "src_start");
-        row_mem(&m[13], MARSHAL_TYPE_UINT32, 1, "src_count");
-        t_func = make_row_type(h, "FuncRow", m, 14);
-    }
-    {
-        MarshalStructMember m[9];
-        row_mem(&m[0], MARSHAL_TYPE_TEXT, 256, "sid");
-        row_mem(&m[1], MARSHAL_TYPE_UINT32, 1, "kind");
-        row_mem(&m[2], MARSHAL_TYPE_UINT32, 1, "from_fn");
-        row_mem(&m[3], MARSHAL_TYPE_UINT32, 1, "to_fn");
-        row_mem(&m[4], MARSHAL_TYPE_UINT32, 1, "struct_idx");
-        row_mem(&m[5], MARSHAL_TYPE_UINT32, 1, "field_idx");
-        row_mem(&m[6], MARSHAL_TYPE_UINT32, 1, "line");
-        row_mem(&m[7], MARSHAL_TYPE_UINT32, 1, "col");
-        row_mem(&m[8], MARSHAL_TYPE_TEXT, 128, "target_name");
-        t_edge = make_row_type(h, "EdgeRow", m, 9);
-    }
-    {
-        MarshalStructMember m[9];
-        row_mem(&m[0], MARSHAL_TYPE_TEXT, 256, "sid");
-        row_mem(&m[1], MARSHAL_TYPE_UINT32, 1, "fn_idx");
-        row_mem(&m[2], MARSHAL_TYPE_UINT32, 1, "kind");
-        row_mem(&m[3], MARSHAL_TYPE_UINT32, 1, "line");
-        row_mem(&m[4], MARSHAL_TYPE_UINT32, 1, "col");
-        row_mem(&m[5], MARSHAL_TYPE_UINT32, 1, "in_loop");
-        row_mem(&m[6], MARSHAL_TYPE_UINT32, 1, "in_branch");
-        row_mem(&m[7], MARSHAL_TYPE_UINT32, 1, "grouped_count");
-        row_mem(&m[8], MARSHAL_TYPE_TEXT, 256, "text");
-        t_src = make_row_type(h, "SourceRow", m, 9);
-    }
-    {
-        MarshalStructMember m[6];
-        row_mem(&m[0], MARSHAL_TYPE_TEXT, 256, "sid");
-        row_mem(&m[1], MARSHAL_TYPE_TEXT, 128, "name");
-        row_mem(&m[2], MARSHAL_TYPE_UINT32, 1, "file_count");
-        row_mem(&m[3], MARSHAL_TYPE_UINT32, 1, "internal_weight");
-        row_mem(&m[4], MARSHAL_TYPE_UINT32, 1, "external_weight");
-        row_mem(&m[5], MARSHAL_TYPE_UINT32, 1, "modularity_x1000");
-        t_cluster = make_row_type(h, "ClusterRow", m, 6);
-    }
+    t_file = row_type(h, "FileRow", COLUMNS(file));
+    t_struct = row_type(h, "StructRow", COLUMNS(struct));
+    t_field = row_type(h, "FieldRow", COLUMNS(field));
+    t_func = row_type(h, "FuncRow", COLUMNS(func));
+    t_edge = row_type(h, "EdgeRow", COLUMNS(edge));
+    t_src = row_type(h, "SourceRow", COLUMNS(src));
+    t_cluster = row_type(h, "ClusterRow", COLUMNS(cluster));
     CHK(t_file && t_struct && t_field && t_func && t_edge && t_src && t_cluster, "marshal row type alloc failed");
 
     /* Add all scalar root members BEFORE allocating large row arrays so Marshall's
@@ -423,7 +388,7 @@ int core_write_index(const char *path, const CodebaseIndex *idx, char *errmsg, s
         CHKRC(marshal_uint32_index_set(h, clusters_id, i, "modularity_x1000", r->modularity_x1000), "cluster modularity");
     }
 
-    CHK(marshal_handle_write_to_file(h, (char *)path) == TRUE, "marshal write to file failed");
+    CHK(publish_index(h, path), "marshal write to file failed");
     ok = 1;
 fail:
     if (h) marshal_handle_free(h);

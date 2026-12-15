@@ -51,7 +51,7 @@ MarshalAccessReturnCode marshal_member_access_number(MarshalHandleHeader *h, cha
 			return MARSHAL_ARC_ERROR_NO_SUCH_STRUCT_MEMBER;
 		}
 		
-		if(struct_size * index > allocation_content_size)
+		if(struct_size == 0 || index >= allocation_content_size / struct_size)
 			return MARSHAL_ARC_ERROR_INDEX_OUT_OF_BOUNDS;
 		allocation_data = &allocation_data[struct_size * index + offset];
 		index = 0; 
@@ -371,7 +371,7 @@ MarshalAccessReturnCode marshal_member_access_write_text(MarshalHandleHeader *h,
 			}else
 				return MARSHAL_ARC_ERROR_NO_SUCH_STRUCT_MEMBER;
 		}
-		if(struct_size * index > allocation_content_size)
+		if(struct_size == 0 || index >= allocation_content_size / struct_size)
 			return MARSHAL_ARC_ERROR_INDEX_OUT_OF_BOUNDS;
 
 		if(allocation_type == MARSHAL_TYPE_TEXT)
@@ -443,7 +443,7 @@ MarshalAccessReturnCode marshal_member_access_read_text(MarshalHandleHeader *h, 
 																								&struct_size))
 			return MARSHAL_ARC_ERROR_NO_SUCH_STRUCT_MEMBER;
 	
-		if(struct_size * index > allocation_content_size)
+		if(struct_size == 0 || index >= allocation_content_size / struct_size)
 			return MARSHAL_ARC_ERROR_INDEX_OUT_OF_BOUNDS;
 		allocation_data = &allocation_data[struct_size * index + offset];
 		index = 0; 
@@ -512,7 +512,7 @@ char *marshal_member_access_allocate_text(MarshalHandleHeader *h, char *member_n
 		}
 
 	
-		if(struct_size * index > allocation_content_size)
+		if(struct_size == 0 || index >= allocation_content_size / struct_size)
 		{
 			if(access_return_code != NULL)
 				*access_return_code = MARSHAL_ARC_ERROR_INDEX_OUT_OF_BOUNDS;
@@ -624,7 +624,7 @@ MarshalAccessReturnCode marshal_member_access_enum_slot(MarshalHandleHeader *h, 
 		}
 		if(!MARSHAL_TYPE_IS_ENUM(allocation_type))
 			return MARSHAL_ARC_ERROR_ILLEGAL_TYPE;
-		if(struct_size * index > allocation_content_size)
+		if(struct_size == 0 || index >= allocation_content_size / struct_size)
 			return MARSHAL_ARC_ERROR_INDEX_OUT_OF_BOUNDS;
 		allocation_data = &allocation_data[struct_size * index + offset];
 		index = 0; 

@@ -62,11 +62,11 @@ int main(int argc, char **argv) {
 
     CodebaseIndex prev = {0}, curr = {0};
     char err[256] = {0};
-    if (!core_load_index(argv[1], &prev, err, sizeof(err))) {
+    if (!core_load_graph(argv[1], &prev, err, sizeof(err))) {
         fprintf(stderr, "diff_contracts: cannot load prev '%s': %s\n", argv[1], err);
         return 1;
     }
-    if (!core_load_index(argv[2], &curr, err, sizeof(err))) {
+    if (!core_load_graph(argv[2], &curr, err, sizeof(err))) {
         fprintf(stderr, "diff_contracts: cannot load curr '%s': %s\n", argv[2], err);
         core_free(&prev);
         return 1;

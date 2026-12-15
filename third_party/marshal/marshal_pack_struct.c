@@ -286,7 +286,10 @@ size_t marshal_member_pack(uint8 *data, MarshalTypeID type, uint32 vector, char 
 		}
 	}
 
-	type_size = type < MARSHAL_TYPE_CUSTOM_ID_START ? marshal_type_shift[type] : 0;
+	if(type < MARSHAL_TYPE_CUSTOM_ID_START)
+		type_size = marshal_type_shift[type];
+	else
+		type_size = 0;
 	if(default_value)
 	{
 		array_size = vector;
@@ -420,7 +423,10 @@ size_t marshal_member_pack_new(uint8 *data, MarshalStructMember *member)
 		}
 	}
 
-	type_size = member->type < MARSHAL_TYPE_CUSTOM_ID_START ? marshal_type_shift[member->type] : 0;
+	if(member->type < MARSHAL_TYPE_CUSTOM_ID_START)
+		type_size = marshal_type_shift[member->type];
+	else
+		type_size = 0;
 	if(member->has_default)
 	{
 		array_size = member->vector;

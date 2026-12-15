@@ -343,7 +343,7 @@ static void bg_index_job_run(void *vp, const McCancel *cancel) {
     bool loaded_ok = false;
     {
         MC_PROF_SCOPE("bg_indexer_load_marshal");
-        loaded_ok = core_load_index(j->final_p.c_str(), &stg->idx, lerr, sizeof(lerr));
+        loaded_ok = core_load_graph(j->final_p.c_str(), &stg->idx, lerr, sizeof(lerr));
     }
     if (!loaded_ok) {
         j->job_err = std::string("Failed to load index: ") + lerr;
@@ -563,7 +563,7 @@ static bool load_index_into_state(ViewerState &st, const std::string &index_path
     bool decoded;
     {
         MC_PROF_SCOPE("index_decode");
-        decoded = core_load_index(index_path.c_str(), &next_idx, err, sizeof(err));
+        decoded = core_load_graph(index_path.c_str(), &next_idx, err, sizeof(err));
     }
     if (!decoded) {
         out_err = std::string("Failed to load '") + index_path + "': " + err;
