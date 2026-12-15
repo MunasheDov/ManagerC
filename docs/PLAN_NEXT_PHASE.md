@@ -9,6 +9,7 @@ This is a roadmap, not a list of shipped features. The static audit at `e8574a3`
 ## Working style
 
 - As you touch functions and structs, add short doc comments where they help the next reader. Explain intent, ownership, lifetime or a surprising constraint; skip the obvious. Follow *Simple and Direct*: use plain words unless a technical term says it more clearly and briefly.
+- Prefer C for tools. Run frequently edited helpers with `tcc -run`; let Make build stable or repeatedly invoked utilities once. Favor Chris Wellons’ simple C idioms: caller-owned storage, explicit lengths, checked errors and direct argument vectors instead of shell strings or a shared formatting buffer. Justify Python exceptions with a concrete benefit.
 - Commit as you go. Group a meaningful change with its tests and evidence. Prefer a larger coherent commit to a string of tiny ones, but keep unrelated work separate.
 - Challenge the plan. If measurements or experience suggest a simpler approach, a feature worth dropping or a better project goal, bring the evidence and trade-offs to the user rather than blindly finishing a task. Agree on major shifts before adopting them.
 
