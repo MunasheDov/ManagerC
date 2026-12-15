@@ -1,56 +1,70 @@
 # ManagerC — Next-Phase Roadmap
 
-> **Goal:** Shrink and simplify the codebase first, eliminate confusing modes and UI clutter with a Prospero-inspired overhaul and Tufte visual clarity, make graph analysis and structural diffing 100% trustworthy, unlock huge-codebase and third-party dependency usability for Ramshackle, silo native Linux/Windows platform and rendering layers, and close the live agent supervision loop.
->
-> **Aligned with:** [Design Doc](c_codebase_introspection_spatial_prompting_design_doc.md), [Tech Debt Refactor Plan](PLAN_TECH_DEBT_REFACTOR.md), [Unity/C# Roadmap](PLAN_UNITY_CSHARP.md), Prospero (`theme.cpp`, `ui.cpp`, `sidebar.cpp`, `config.cpp`), **RAD Debugger (`raddbg`)** (`TCTX` dual scratch arenas, `LaneCtx` + `Barrier`, `mc_anim` keyed animation table, single `McCmdSpec` command table, `DR_Bucket` deferred draw buckets, embedded icon font, flat POD `RDI`-style tables, opaque sync handles, `GuardedRing`, `stale_out` async queries, `R_Rect2DInst`), **rxi's Simple Undo System** (data-generic diff-snapshot ring buffer, zero Command Pattern), Casey Muratori's **Semantic Compression** & **Designing Reusable Components**, and Edward Tufte's **The Visual Display of Quantitative Information**.
+> **The graph is replaceable. The user's review is not.** Explore unfamiliar code, attach precise requests, review an agent's changes, and reindex without losing work or silently moving a note to a different target.
 
----
+This is a roadmap, not a list of shipped features. The static audit at `e8574a3` identified risks to reproduce, not measured performance or crash rates. Start with simplification and verification (0A–0F), then Prospero-inspired UI (1), analysis and structural review (2), Ramshackle scale and dependencies (3), Linux/Windows isolation (4), and live supervision (5). Phase 3 work may advance independently once its specific prerequisites are met.
 
-## Mandatory Engineering Invariants & Milestone Gate
+**References:** [Design](c_codebase_introspection_spatial_prompting_design_doc.md), [technical debt](PLAN_TECH_DEBT_REFACTOR.md), [temporal review](PLAN_TEMPORAL_DIFF_HISTORY.md), [Unity](PLAN_UNITY_CSHARP.md), [rendering](minimal_2d_rendering_api.md). Apply Casey Muratori's semantic compression: remove duplication before introducing reusable machinery. Adapt RAD Debugger and Prospero patterns to concrete call sites rather than importing whole systems.
 
-1. **Semantic Compression First:** Delete dead/redundant modes (`Codepath`, duplicate `Structs`/`Classes` split) and compress real duplication before adding new abstractions. Target shrinking first-party LOC (`21,813` today) while adding capability.
-2. **Low Coupling & Single-Source Retention:** One source of truth per concept (no mirrored scene graphs, no duplicate note stores; Unity `.asmdef` & `UnityEvent` map onto existing `ClusterHull` and `EDGE_CALLBACK` primitives with zero Unity-specific branches in `canvas.cpp`).
-3. **Caller-Owned Flow Control & Zero UI-Thread Blocking:** `SDL_WaitEventTimeout` owns the loop; zero `popen()`, `system()`, `.join()`, or synchronous `git`/filesystem scans on the UI thread.
-4. **Zero Compiler Warnings** (`-Wall -Wextra -Wno-unused-parameter -fno-exceptions -fno-rtti -fno-threadsafe-statics`) and **Refterm Cache Rule** (cache only at slow external API boundaries like `libclang`/`git`).
-5. **Milestone Gate (Automated Runtime UI Linter + Stdio Tour Suite + Emery Berger Rigor):**
-   - **Hard-Blocking Post-Build Gate (`make test` / `make gate` — exits non-zero on any failure):**
-     1. Clean build with **0 compiler warnings** (`-Wall -Wextra -Wno-unused-parameter`).
-     2. All multi-frontend, `diff_contracts`, and ASan/UBSan (`make test-stress`) fixtures pass with exact expected graph assertions (`unused` / `MT` / edges).
-     3. **Scripted Stdio UI Tour Suite (`tests/tours/*.tour`) + Runtime Layout Linter (`--stdio --lint-strict`):** Post-build launch feeds deterministic stdio scripts into `bin/viewer` driving every view (`Architecture`, `Types`, `Activity`), every lens, continuous zoom sweeps (`0.05x → 1.0x`), timeline scrubbing/stepping, hover/click/right-click interactions, Inspector/Settings/Command Palette toggles, and undo/redo — running the **Runtime Layout Linter** (pure CPU `McDrawBucket` + `ImFont` AABB invariant checker, zero window flicker) on every step and failing the build if `card_overlaps > 0`, `label_overlaps > 0`, `label_overflows > 0`, or headless `frame_ms > 50`.
-   - **Soft Warnings & Benchmarks (`scripts/bench_gate.py` / `make bench`):**
-     - Report title-truncation ratio at readable zoom (`>= 25%`) and `mc_dump --audit` on real repos without false-positive blocking.
-     - Run **1 warmup + 5 measured runs** on ManagerC + Ramshackle, recording **median + IQR spread**, **peak RSS**, and **`perf stat` retired instructions** (immune to CPU turbo/cache-aliasing noise) into [perf_history.txt](perf_history.txt) with a regression verdict.
-     - Keep **Spall** (`make prof` / `mc_prof_dump`) for always-on UI frame-spike inspection, and use optional **`make prof-coz`** (`coz` causal profiler with `COZ_PROGRESS` points per TU in `introspect.c` and per frame/layout in `viewer`) when optimizing multi-threaded critical paths. Stay on `-O2`. Commit after each milestone.
+## Working style
 
----
+- As you touch functions and structs, add short doc comments where they help the next reader. Explain intent, ownership, lifetime or a surprising constraint; skip the obvious. Follow *Simple and Direct*: use plain words unless a technical term says it more clearly and briefly.
+- Commit as you go. Group a meaningful change with its tests and evidence. Prefer a larger coherent commit to a string of tiny ones, but keep unrelated work separate.
+- Challenge the plan. If measurements or experience suggest a simpler approach, a feature worth dropping or a better project goal, bring the evidence and trade-offs to the user rather than blindly finishing a task. Agree on major shifts before adopting them.
 
-## Phase 0 — Simplification, View Unification, STL Purge & Test Guardrails
+## Engineering invariants and milestone gate
 
-**Objective:** Pay down accumulated complexity, shrink the codebase, and lock in multi-frontend test coverage *before* building new features on top of it.
+- Keep the deterministic C core, flat Marshall interchange, C++ ImGui viewer, algorithmic positions and continuous world coordinates. No mirrored scene graph, second review store or speculative caches. Permit narrow, validated caches for expensive external APIs (libclang and Git).
+- The passive SDL event loop owns interaction. No blocking scans, index decoding, layout rebuilds, subprocess calls or worker joins on the UI thread. Never check out historical files or implicitly fetch missing blobs.
+- **Progressive hard gate:** `make test` / `make gate` must run the checks delivered so far after a successful build, including up-to-date builds. Starting in 0A, fail nonzero for first-party warnings, fixture mismatches, sanitizer findings, missing required checks or timeouts. Add each milestone's regression cases permanently. From 0E, include strict headless tours on every gate. Never treat a skipped check as a pass.
+- **Performance:** stay on `-O2`. Establish `scripts/bench_gate.py` / `make bench`: one warmup + five measured runs per workload on ManagerC and locally available Ramshackle. Separate cold, warm and incremental indexing, decode, layout by view, first useful frame and input-to-visible-result latency. Before each implementation milestone commit, append timestamp, revision/build settings, workload, median/IQR, peak RSS, active-frame tails/worst frame and `perf stat` retired instructions where available to [perf_history.txt](perf_history.txt). Mark unavailable data; compare like-for-like. Investigate >15% wall/instructions, >2 ms frame or >15% / 50 MB RSS regressions and record a verdict. Counters supplement elapsed time; they don't prove causality.
+- Commit completed implementation milestones individually. Track production LOC (`src` + `include`: 21,813 at audit), build cost, memory and duplicated action paths separately from test growth. Aim to shrink without trading clarity for line count.
 
-### Key Deliverables
-1. **Multi-Frontend Test Fixtures, Runtime Layout Linter & Stdio UI Tour Suite (`tests/`, `src/mc_dump.c`, `src/viewer/`):**
-   - Expand `make test` beyond `packet_demo` with tiny, fast fixtures (~1 s total) for C++ methods, C#/Unity YAML, Python, ASM, and `diff_contracts` so Phases 0–5 are continuously guarded against regressions.
-   - **Runtime Layout Linter (`--lint` / `--lint-strict`, ~80 LOC):** Dynamic runtime invariant checker over `McDrawBucket` / `SdfRectInstance` + text calls (each stamped with `__FILE__:__LINE__`, `entity_id`, `kind`), detecting card-on-card overlaps, text-on-text collisions, text-outside-card overflows, and soft title-truncation warnings with exact `file:line` + entity context.
-   - **`--stdio` Command REPL (~60 LOC) + Scripted UI Tour Suite (`tests/tours/*.tour`):** Line-oriented `stdin`/`stdout` control interface (`view`, `lens`, `zoom`, `pan`, `fit`, `select`, `hover`, `click`, `timeline`, `toggle`, `lint`, `inspect_rect <id|sid>` returning a **Marshall pretty-print** of emitted rect/text structs, `stats`, `quit`), paired with checked-in tour scripts (`basic_views.tour`, `zoom_sweep.tour`, `timeline_diff.tour`, `ui_elements.tour`) that exercise every view, lens, zoom level, and interactive UI element on every `make test` run so the Runtime Layout Linter catches mistakes early.
-   - **Auto-Logged Frame-Spike Watchdog (`~/.local/state/managerc/last_spikes.txt`):** Automatically log any interactive frame > `50 ms` (`timestamp, frame_ms, top_MC_PROF_SCOPE, view, lens, zoom, visible_cards, visible_edges`) alongside `last_run.spall`.
-   - **Indexer Fidelity Auditor (`bin/mc_dump --audit`):** Print top `unused` structs/funcs, all `MT` hazards + threads, parse-error counts, and zero-edge files in one command after every `introspect` change.
-2. **Remove `Codepath` & Unify `Structs` + `Classes` into `Types` (3 Main Views):**
-   - Delete `ViewMode::Codepath`, `codepath_root_fn`/`codepath_max_depth`/`codepath_show_static`, `layout_mode_codepath`, and all `is_codepath` branches across `viewer_state.h`, `graph_layout.cpp`, `canvas.cpp`, `panels.cpp`, `command_palette.cpp`, and `main.cpp`.
-   - Merge `ViewMode::StructPrimacy` and `ViewMode::Classes` into a single adaptive **`Types`** view (`ViewMode::Types`):
-     - C / POD structs render with the Writers (left) | Struct State & bytes/padding (center) | Readers (right) ownership layout.
-     - C# / C++ classes with methods render as cohesive type cards (fields + methods grouped into Mutators vs. Readers/Lifecycle), dropping the awkward "Free Functions" junk drawer (free functions live in `Architecture`).
-   - Result: **3 crisp, orthogonal top-level views** — **`Architecture`**, **`Types`**, and **`Activity`** (`1`–`3` hotkeys).
-3. **Semantic Compression of `canvas.cpp` (`3,463` LOC) + `mc_anim` & `McDrawBucket`:**
-   - **Unified Keyed Animation Table (`mc_anim(u64_key, target, rate)`, `raddbg` `ui_core.h` pattern):** Replace scattered per-field animation state (`file_alpha`, `file_flash`, `edge_anim_t`, camera easing, and Phase 3 node position lerping) with one ~60-line frame-rate-independent exponential-smoothing table (`cur += (target - cur) * (1 - exp(-rate * dt))`) that auto-expires stale keys and drives passive-loop `need_active` cleanly.
-   - **Single-Pass Deferred Draw Buckets (`McDrawBucket`, `raddbg` `draw/draw.h` pattern):** Emit visible hulls, background edges, cards, foreground edges, and overlays into named buckets in a single traversal and flush in exact Z-order (eliminating 2–3× redundant passes over `containers` and `agg_edges`).
-   - Compress remaining concrete duplication (card dimming/alpha/target-glow across 4 passes, diff-arrow animation math across macro & detail edges, `[commit <hash>]` prefix formatting in `canvas.cpp`/`panels.cpp`) and extract the 5 natural top-level passes (`canvas_update_timeline`, `canvas_draw_overlays`, `canvas_draw_macro_view`, `canvas_draw_detail_containers`, `canvas_draw_detail_nodes`) with minimal flat inputs.
-4. **Complete the Viewer STL Purge, `McTctx` Scratch Arenas, Flat POD Tables & Thread Consolidation (Tech Debt Milestone 4):**
-   - Add a ~40-line thread-local `McTctx` (`McArena *scratch[2]` + `scratch_begin(&conflict, 1)` / `scratch_end`, modeled on `raddbg/src/base/base_thread_context.h`) to `include/mc_base.h` so every UI and worker function has zero-allocation scratch memory without threading arena pointers through every signature.
-   - Move the remaining raw detached `std::thread`s in `git_history.cpp` (history, blame, timeline node diff) onto `WorkPool` so **zero** ad-hoc threads exist in `src/viewer/`.
-   - **Flat Offset/POD Tables (`raddbg` `RDI` philosophy):** Reference `CodebaseIndex`'s flat Marshall arrays directly instead of copying strings/vectors into `std::string`/`std::vector` in `ViewerState`, and replace remaining heavy STL headers (`<filesystem>`, `<thread>`, `<map>`, `<unordered_map>`, `<set>`) across `viewer_state.h`, `graph_layout.cpp`, `canvas.cpp`, `panels.cpp`, `command_palette.cpp`, `file_dialog.cpp`, `git_history.cpp`, and `main.cpp` with `mc_base.h` (`McArena`, `Str`, `Slice`, `StrMap`, `os_proc`) and `WorkPool`.
-   - **rxi-Style Data-Generic Undo/Redo (`src/viewer/mc_undo.h/.c`, ~100 LOC):** Build a fixed-size arena ring buffer storing compact diff/XOR deltas of user-editable state (annotations/notes, pinned nodes/positions, boundary rules — serialized as flat POD/Marshall bytes) via `mc_undo_commit()` / `mc_undo()` (`Ctrl+Z`) / `mc_redo()` (`Ctrl+Shift+Z` / `Ctrl+Y`). Zero Command Pattern boilerplate, strictly bounded circular memory, and automatically covers every future editable state for free.
-   - *Payoff:* Smaller binaries, faster compiles, much faster `bin/introspect` on ManagerC itself (no libstdc++ header storm), and rock-solid undo/redo from day one.
+## Phase 0 — Simplification with regression protection
+
+Replace heavy STL incrementally as each lifetime becomes explicit. Do not start with a blanket allocator rewrite. Each subphase has an exit check.
+
+### 0A — Prove the gate and establish a baseline
+
+- `Makefile`, `tests/`, `src/mc_dump.c`: make missing `--fn` fail. Replace output-only smoke checks with exact expected entities, edges, unused/MT findings and diff events on `packet_demo` and tiny C++, Unity/C# + YAML, Python, ASM and paired-index fixtures. Add failing reproducers with their fixes. Enforce clean first-party `-Wall -Wextra -Wno-unused-parameter` builds, retaining viewer `-fno-exceptions -fno-rtti -fno-threadsafe-statics`.
+- Extend `make test-stress` beyond selected harness objects to ASan/UBSan product paths. Run TSan separately for concurrency tests. Negative controls must prove that missing symbols, wrong edges and sanitizer failures propagate a nonzero result.
+- `src/mc_prof.c`, `mc_prof_dump.c`, `mc_diag.c`, `scripts/view_prof.py`: verify thread slot recycling and trace completeness with 100 sequential worker lifetimes, symbolize the original executable after exec, test a known SIGUSR1 stack and remove developer-specific path assumptions. Keep full-run Spall and `make prof`. Log interactive frames over 50 ms to `~/.local/state/managerc/last_spikes.txt` with timestamp, duration, dominant scope, view, lens, zoom and visible counts. Exclude deliberate idle waits. Optional `make prof-coz` with TU/frame/layout progress points for critical-path experiments.
+- **Exit:** demonstrate the negative controls, recover an injected hitch from trace and spike log, and record the pre-refactor benchmark baseline.
+
+### 0B — Make asynchronous work safe and nonblocking
+
+- `src/viewer/main.cpp`, `viewer_state.h`, `work_pool.*`: separate project session, immutable index, derived layout and frame lifetimes. Replace the shared staging slot and mutable result type with typed completions carrying project, input generation and request identity. Pin borrowed arrays until workers retire. Reject stale results on disk as well as in memory; isolate temporary outputs. Publish only produced fields. A layout must not clear diffs or reset the camera. Keep the previous project intact until a new open succeeds; never transfer file-indexed stats by row into another snapshot.
+- Consolidate detached history, blame and timeline jobs in `git_history.cpp` onto WorkPool. Use real atomic cancellation, stop submissions and retire work before releasing index, SDL wake target and profiler. In `src/os_proc.c` enforce deadlines through child exit even after pipe EOF. Check Git exit status, truncation and revision freshness; invalidate stale blame.
+- Route interactive direct-index opens, file picker enumeration, layout and Git refreshes from `file_dialog.cpp`, `panels.cpp`, `command_palette.cpp`, `graph_layout.cpp`, `canvas.cpp` and hotkeys through the same asynchronous request paths. Scripted opens must exercise that pipeline too.
+- **Exit:** barrier-controlled reversed completions, failed switch, equal-size projects, relayout during Changes, quit mid-layout, delayed directory, truncated Git and child closing stdout before sleeping. Verify no stale publication, UI stall or lifetime error under appropriate sanitizers.
+
+### 0C — Stable identity, index health and durable review state
+
+- `include/schema.h`, `frontend.h`, `src/introspect.c`, `src/frontends/`: distinguish **entity** (owner, linkage, overload, project-relative scope), **relationship** (typed endpoints) and **evidence site** (source location). Neither row number nor line is semantic identity. Never collapse distinct Clang USRs through name fallback. Preserve `sb_*`. Record compiler-resolved, explicit, inferred and unresolved evidence separately from analysis completeness. Collect diagnostics even on non-null TUs and preserve them across cache hits.
+- `src/core.c`, `include/core.h`: validate required tables, counts, ranges and references before publication; define explicit long-path/signature overflow handling. Version schema and TU cache changes; retain v1/v2 readers. Add `mc_dump --audit` for diagnostics, unreferenced candidates, MT evidence and zero-edge files. Real-project findings inform review, not automatic failure.
+- `src/viewer/pins.cpp`, `main.cpp`, `panels.cpp`, `graph_layout.cpp`: one versioned, atomic per-project `pins.marshal` for notes and pins, including empty saves, legacy pin import, stable annotation IDs, precise target/range and commit context. Rebind same-project selection, history and annotations by identity. Preserve ambiguous/deleted targets as unresolved; never guess. Track revisions before allowing external writers. Preserve lean numbered prompts with one project root; size output or report overflow instead of silently clipping.
+- `src/viewer/mc_undo.h/.c`: bounded rxi-style undo/redo ring over canonical logical edits (notes, pins, boundary rules), not pointers, padding, layout or arbitrary serialized process memory. Include lengths for variable-size deltas, handle oversized edits explicitly, discard redo after branching, and autosave undo/redo. `Ctrl+Z`, `Ctrl+Shift+Z` / `Ctrl+Y` respect text-editor focus. Retire manual Save Pins once persistence passes.
+- **Exit:** duplicate static names, overloaded methods, reordered TUs, blank-line edits, cold/warm equivalence, broken/repaired includes, malformed tables and long strings. Annotate → reindex → pack → delete target → undo → reopen. Test last-pin removal, UTF-8 overflow, orphan recovery and project isolation.
+
+### 0D — Three views and one command path
+
+- Delete Codepath, its layout, navigation/root fields, controls and filter exceptions across viewer state, layout, canvas, panels, targets, palette and main. Merge Structs and Classes into adaptive **Types**: writers | state with bytes/padding | readers for POD; cohesive fields and methods grouped by mutators, readers and lifecycle for owned methods. Free functions remain available in Architecture. Preserve selection across **Architecture / Types / Activity** (`1`–`3`), camera history and timeline/toasts.
+- Introduce one `McCmdSpec[]` (id, name, menu path, hotkey, description, flags) and dispatcher for shortcuts, palette, UI and `--stdio`. Adapt existing `--script` instead of adding a separate execution path. Line-oriented requests with bounded `OK` / `ERR` replies: view, lens, zoom, pan, fit, select, hover, click, timeline, toggle, stats, quit. Add `await index_ready <ms>`, `await layout_ready <ms>` and assertions tied to the requested generation, not arbitrary sleeps.
+- **Exit:** exercise the same open → view → select → reindex workflow via actual input and dispatcher. Check selection, history, errors, timeouts and command parity; no obsolete mode remains.
+
+### 0E — Inspectable rendering, runtime layout lint and scripted tours
+
+- `canvas.cpp`, `sdf_renderer.*`, `panels.cpp`: derive drawing and picking from one visibility and clipping decision. Capture semantic bounds **before triangulation** including actual text extents, parent, entity, role, layer, alpha, clip and draw-site `__FILE__:__LINE__`. Use frame-local `McDrawBucket`s for hulls, background edges, cards, incident edges and overlays. Preserve incident-edge priority above unrelated cards but below endpoints. Avoid redundant traversals without forcing everything into one pass.
+- Compress common alpha/glow, arrow math and commit formatting. Extract timeline update, overlays, macro view, detail containers and nodes/edges. Use expiring keyed `mc_anim` for smoothing where appropriate, with passive-loop wakeups. Keep timed arrow travel and playback on explicit clocks.
+- `--lint` / `--lint-strict`, stdio `lint` and `inspect_rect <id|sid>`: report offending pairs with source and entity context; return a Marshall pretty-print of matching frame records. Check geometry, visibility **and interaction**. Explicitly distinguish intentional nesting, clipping, overlays and transitions. Start with sweep-and-prune; measure dense worst cases before adding a spatial index.
+- `tests/tours/{basic_views,zoom_sweep,timeline_diff,ui_elements}.tour`: deterministic CPU ImGui frames with fixed fonts, clock, viewport and input, no window/GL. Feed scripts through stdio; lint every step across all views/lenses, continuous zoom (0.05×–1× plus extremes and LOD boundaries), DPI, filters, scrub/play, hover, right-click, palette, Inspector, undo/redo and all interactive controls. Track actual control coverage; add new controls to tours when shipped. Exercise both rect paths. Keep real GL/SDF playback and screenshot inspection for GPU and aesthetic checks.
+- **Exit:** strict gate fails on unexpected sibling/label overlaps, parent overflow, invisible or incorrectly prioritized hits, failed assertions, broken tours and active headless frames >50 ms. Capture traces for timing failures and investigate noise; exclude deliberate waits. Warn on title truncation at readable zoom (≥25%). Prove failures with injected bad geometry and a right-click on a faded historical card.
+
+### 0F — Finish STL removal and measure simplification
+
+- `include/mc_base.h`: dual thread-local `McTctx` scratch arenas with scoped rollback, conflict handling and ASan poisoning. Verify nesting and worker isolation. Scratch references must never escape the job/frame.
+- Across `src/viewer/`, eliminate heavy `<filesystem>`, `<thread>`, `<map>`, `<unordered_map>` and `<set>` usage and redundant string/vector copies using caller-owned `McArena`, `Str`, slices and flat maps. Reference immutable decoded Marshall rows directly; they are not zero-copy mapped RDI tables.
+- **Exit:** rerun all gates and interactive checks; compare LOC, duplicate paths, binary size, compile time, self-indexing, layout, frame tails and RSS against 0A. Document remaining exceptions and measured trade-offs.
 
 ---
 
@@ -65,11 +79,11 @@
    - Model directly on Prospero's `config.cpp`: `~/.config/managerc/managerc.ini` driven by **one flat schema table** (section, key, type, default, settings-group, description) so a missing/empty file is a complete valid config.
    - Comment-preserving in-place edits (`iniedit`) with atomic write (`.tmp` → rename) and live hot-reload; bad values fall back to defaults with a quiet diagnostic warning.
    - Persists theme, card font scale, preferred editor (`editor`, `editor_line`), default toggles (`hover_edges`, `show_toasts`, `sdf`), window geometry, and future Phase 3/5 settings (`motion_speed`, `diff_cmd`).
-   - Persist per-project last camera position/zoom/view/lens + **atomic auto-save** for spatial notes/pins in `pins.marshal` (wired directly to Phase 0's `mc_undo` / `mc_redo`, removing the manual `Save Pins` button).
+   - Restore per-project camera, zoom, view and lens independently of 0C’s durable notes and undo history. Do not overwrite another session’s review on camera movement.
 3. **Clear, Human-Readable Lens Names:**
    - `Role` → **`Structure`**, `DiffStatus` → **`Changes`**, `ActivityHeat` → **`Hotspots`**, `AgeSediment` → **`Recency`**, `BlameAuthor` → **`Author`**, `Language` → **`Language`**.
 4. **Single Declarative Command Table (`McCmdSpec`, `raddbg` pattern) + Kill the Checkbox Mess:**
-   - Declare every user action (`Open`, `Re-index`, `Architecture`/`Types`/`Activity`, `Toggle Timeline`, `Pack & Copy`, `Open Diff`, `Open in Editor`, `Fit View`, `Lint`, filters, settings) **once** in a flat `McCmdSpec[]` table `(id, name, menu_path, hotkey, description, flags)` that drives **4 surfaces from one dispatcher**:
+   - Extend 0D’s `McCmdSpec[]` to new actions as they ship. Generate labels, availability and shortcut hints for all four surfaces from the same definitions:
      1. The **Main Menu Bar** (`File | View | Lens | Filters | Tools`)
      2. **Global Keyboard Shortcuts** (eliminating the duplicated `SDLK_*` switch in `main.cpp`)
      3. The **Command Palette (`Ctrl+K`)**
@@ -82,10 +96,10 @@
    - Remove the conflicting `DiffScope` mental model when Timeline is open: in `Changes` lens, show a single clear badge of what is being compared (`Working Tree` when timeline is closed; `Commit <hash>` or `Range A..B` when timeline is open).
    - Pressing **`/`** highlights all matching cards **spatially across the entire canvas** (dimming non-matches) rather than only jumping to one result.
 6. **Tufte Data Presentation & Visual Clarity:**
-   - **Proportional Ink / Fix the ~17× Area Lie Factor:** Scale macro card area faithfully to true LOC (shrinking minimum-box inflation on tiny files) **and** draw a quiet **2px proportional LOC bar** along each card's bottom edge normalized against the largest file/module so relative size is felt instantaneously.
+   - **Proportional ink:** In Graph, prioritize readable relationships and continuous zoom. Reduce minimum-area inflation, but treat card area as approximate. Add a 2px LOC bar with a fixed shared scale per comparison set (not relative to each card’s width). Use Phase 3 Treemap for precise area comparisons.
    - **Data-Ink Ratio & Smallest Effective Difference:** Replace heavy borders and solid pill rectangles (`MOD`, `DOC`, `MT`, `NEW +14`) with 1px hairlines, quiet neutral surfaces, and direct typographic indicators (`+42 -8` in green/red text), reserving saturated color strictly for active signals (changes, hotspots, hazards, focus).
    - **Micro/Macro Readings (Sparklines & Tabular Numerals):** Embed compact 24×8px commit-activity sparklines on macro cards in `Hotspots` / `Activity` modes and align numeric metrics (`LOC`, `bytes`, `+add/-del`, `usage`) in crisp tabular columns for effortless vertical scanning.
-   - **Small Multiples (Shared Scale in `Types` View):** Render struct byte/padding bars to a shared scale across cards so a 1,565-byte `VesselBrain` visibly towers over a 16-byte `Value`.
+   - **Small multiples:** Use shared byte/padding scales in Types. Distinguish compiler-measured sizes from estimates; unknown size is not zero.
    - **Direct Labeling:** Place key quantities directly on cards and edges (`3.4k LOC`, `+14 -3`) rather than forcing repeated glances at a distant legend.
    - **Card Font Scale Covers Comments Too:** Ensure `A-` / `100%` / `A+` (`st.ui_font_scale`) scales **all** card typography including macro/detail doc comments and card annotations.
 7. **Bottom Status Strip, Wrapped Tooltips & Open in Editor (`O`):**
@@ -96,41 +110,41 @@
 
 ## Phase 2 — Indexer Trustworthiness & True Structural Diff (`diff_contracts`)
 
-**Objective:** Make the graph 100% trustworthy (eliminating false-positive `unused` and `MT` warnings) and replace text-only diff heuristics with true AST structural diffing.
+**Objective:** Show what the index establishes, where conclusions are inferred and what could not be analyzed. Keep evidence and scope visible in both UI and CLI.
 
 ### Key Deliverables
 1. **Indexer Accuracy & Unity/C# Semantics (`src/introspect.c`, `src/frontends/fe_csharp.c`):**
-   - Fix remaining C++ false-positive `unused` structs/functions (lambdas, template instantiations, nested types, `void *` callback payloads).
-   - **Unity/C# Dead-Code & Wiring:** Suppress false-positive `unused` on Unity lifecycle methods (`Awake`, `Start`, `Update`, `FixedUpdate`, `LateUpdate`, `OnEnable`, `OnDisable`, `OnDestroy`, `OnCollision*`, `OnTrigger*`), `[SerializeField]`, `[ContextMenu]`, `[MenuItem]`, `[RuntimeInitializeOnLoadMethod]`, `Invoke`/`StartCoroutine`, and YAML `UnityEvent` (`m_PersistentCalls.m_Calls`) targets. Flag `MonoBehaviour` scripts with 0 prefab/scene refs and 0 `AddComponent<T>()` calls as true orphans.
-   - Promote YAML `UnityEvent`s into real `EDGE_CALLBACK` edges, tag `ScriptableObject` event channels with `SO`, and flag per-frame hot-path allocation hazards inside `Update`/`FixedUpdate` (`GetComponent`, `FindObjectOfType`, `Camera.main`, `new `, LINQ, `SendMessage`) as `TICK` / `HOT`.
-   - Surface a quiet **Index Health** indicator in the bottom status strip whenever `libclang` or a frontend hits parse/include errors (`"3 files had parse warnings — click to inspect"`).
-2. **True 4-Event Structural Diff (`src/diff_contracts.c` + `src/viewer/git_diff.cpp`):**
-   - Wire `diff_contracts` into the viewer for exact **`HEAD` vs. Working Tree** (and on-demand **`A..B`**) structural comparison (diffing only the small set of changed files via `git cat-file --batch` + `introspect`, < 0.3–1.0 s):
+   - Test C++ lambdas, template instantiations, nested types, callback payloads and compound assignment writes. Report “no observed callers” and “potential shared mutation” rather than asserting dead code or races without proof. Resolve Python fields/methods by owner and ASM labels by scope; test ambiguous names. In `targets.cpp`, replace basename guesses and six-pass propagation with path-aware resolution and traversal to completion.
+   - **Unity/C# Dead-Code & Wiring:** Suppress false-positive `unused` on Unity lifecycle methods (`Awake`, `Start`, `Update`, `FixedUpdate`, `LateUpdate`, `OnEnable`, `OnDisable`, `OnDestroy`, `OnCollision*`, `OnTrigger*`), `[SerializeField]`, `[ContextMenu]`, `[MenuItem]`, `[RuntimeInitializeOnLoadMethod]`, `Invoke`/`StartCoroutine`, and YAML `UnityEvent` (`m_PersistentCalls.m_Calls`) targets. Flag `MonoBehaviour` scripts with 0 prefab/scene refs and 0 `AddComponent<T>()` calls as candidates within the analyzed scope, not proven orphans.
+   - Resolve receiver and method together (test two components with identical names for a method); promote verified YAML `UnityEvent`s into real `EDGE_CALLBACK` edges, tag `ScriptableObject` event channels with `SO`, and flag per-frame hot-path allocation hazards inside `Update`/`FixedUpdate` (`GetComponent`, `FindObjectOfType`, `Camera.main`, `new `, LINQ, `SendMessage`) as `TICK` / `HOT`.
+   - Surface 0C’s Index Health in the status strip, with file diagnostics, unresolved references and incomplete coverage. Verify missing-include recovery on cold and cached paths.
+2. **Four structural review categories (`src/diff_contracts.c`, `src/viewer/git_diff.cpp`, `pins.cpp`, `git_history.cpp`):**
+   - Extend the existing snapshot flag importer, not a second diff store. Extract a C comparison routine shared by CLI and viewer, using sorted or indexed semantic keys in both directions instead of quadratic scans. Separate changed evidence counts from new relationships. For **HEAD vs working tree** and **A..B**, include dependent translation units, headers and build settings; read available blobs via `git cat-file --batch`. Mark incomplete snapshots and hunk-only estimates explicitly. Derive:
      1. **New / Removed Mutators** (function gained/lost write access to a struct/field).
-     2. **Layout / Wire Changes** (exact struct byte-size and padding deltas, e.g. `+16B / +8B pad`, added/removed fields).
-     3. **Public Signature Changes** (`.h` / `public` parameter or return-type changes).
-     4. **Exact Added / Deleted Symbols & Connections** (including translucent red ghost cards/edges for deleted functions/structs that text-diffing `HEAD` cannot represent, plus wall/layer crossing flags).
-   - **Stale-While-Revalidate (`stale_out`, `raddbg` `artifact_cache` pattern):** Keep the last valid `timeline_node_diff` / `diff_contracts` result visible (with `stale_out = true`) while the background worker computes the new generation (~15–100 ms) so cards/edges never flicker blank during stepping or live updates.
+      2. **Layout / Wire Changes** (field identity, type, order, offsets, alignment, size and padding including same-size reorders).
+      3. **Public Signature Changes** (match declarations explicitly across signature edits; flag ambiguous matches rather than merging overloads).
+     4. **Added / Deleted Symbols & Connections** (including translucent red ghost cards/edges for deleted functions/structs that text-diffing `HEAD` cannot represent, plus wall/layer crossing flags).
+   - **Stale-while-revalidate:** retain a compatible previous result only with its actual revision and a visible stale indicator. Do not pack notes against the wrong comparison. Distinguish exact, approximate and unavailable results. Test line-only edits, header-only changes, removed writes, same-size field swaps, overloads, missing blobs and rapid stepping. Benchmark scaling before setting latency targets.
 
 ---
 
 ## Phase 3 — Ramshackle Usability: Dependency X-Ray & Huge-Codebase Scale
 
-**Objective:** Make 1,000+ file codebases like Ramshackle genuinely fast and clear to navigate, and expose third-party/plugin bloat visually.
+**Objective:** Make 1,000+ file codebases like Ramshackle genuinely fast and clear to navigate, and expose third-party/plugin bloat visually. Dependency inventory and treemap can advance before all Phase 2 refinements once identity, coverage, LOC accounting and tour gates are available.
 
 ### Key Deliverables
 1. **Third-Party / Vendored Dependency X-Ray (`src/introspect.c`, `src/frontends/`, `src/viewer/`):**
    - *Single-Source Retention:* During normal first-party indexing, count cross-boundary `CALL`/`READ`/`MUTATE`/type references landing in vendored/third-party dirs (`third_party/`, `vendor/`, Unity `Packages/*` & `Assets/Plugins/*`) without parsing third-party function bodies.
-   - Fast `mmap` line-count scan (~5 ms) per dependency root (parallelized via `WorkPool` **`lane_dispatch` + `McBarrier`** — `raddbg`'s `LaneCtx` data-parallel pattern, zero per-file mutex contention); store flat `DepRow` + `DepUsageRow` in `codebase_index.marshal`.
+   - Store flat `DepRow` + `DepUsageRow` tables in `codebase_index.marshal`. Inventory roots separately from observed references; report absent source or unresolved usage as unknown. Start with a measured `mmap` scan. Only add data-parallel `lane_dispatch` / `McBarrier` if profiling warrants it, in the process that actually scans files, not by coupling the indexer to the viewer.
    - Render a toggleable **Dependencies** shelf in `Architecture` view sized proportionally to LOC (on the same Tufte scale as first-party code), tinted by a **usage heatmap**, directly labeled with `LOC · symbols · usage sites`. Hovering highlights first-party callers; zooming in displays a clean **sorted usage list** (most-used functions & data first).
 2. **Huge-Codebase Scale: Nested LOC Treemap, LOD-0 Subsystem Cards, Unity `.asmdef` & Spatial Minimap:**
    - **Nested Squarified LOC Treemap (`Layout: Graph | Treemap` inside `Architecture`):**
-     - Hierarchical filesystem-style nesting (**Subsystem / Directory (or Unity `.asmdef`) → File → Inner Functions & Structs**) where every tile's area is **strictly proportional to LOC** (Tufte Lie Factor ≈ 1.0 — making bloated subsystems, god-files, and monster functions unmistakable at a glance; optionally includes third-party dependency roots on the same scale).
+      - Nest subsystem / directory (or `.asmdef`) → file → types and functions. Count physical lines once: assign nested lines to the deepest owning span, count uncovered lines as remainder, and aggregate upward. Keep inclusive span LOC distinct from exclusive tile weight. Deduplicate overlapping spans deterministically. Optional dependency roots share the scale. Tile area follows LOC before gutters and rounding; test child sums and ratios on nested methods, comments, empty files and unknown source.
      - Inner function tiles display their name and **full/elided signature** directly when space permits, and show full signature, exact LOC, and active git/diff stats on hover; works seamlessly with all Lenses (`Structure`, `Changes`, `Hotspots`, `Recency`, `Author`, `Language`) and `Timeline`.
    - **LOD-0 Subsystem Summary Cards (Graph Layout):** Pure immediate-mode projection over `cluster_hulls`/`containers`/`cluster_edges` — when zoomed out on large repos (`containers > 250` and zoom `< 12%`), collapse each subsystem into a crisp summary card sized proportionally to total subsystem LOC (direct label: name, file count, total LOC, active lens summary, bundled cross-subsystem edges only).
    - **Unity `.asmdef` Grouping:** Parse Unity `*.asmdef` files so Unity Assembly Definitions drive both LOD-0 grouping and Treemap top-level nesting, highlighting cyclic/illegal cross-assembly references.
    - **Spatial Minimap & Isolation:** Add a toggleable corner **Spatial Minimap** (reusing the SDF rect pass at ~180×120px, showing viewport rectangle + bright dots for changed/noted cards, click/drag to pan) and **Isolate Neighborhood (1–2 hops)** in right-click menu / `Ctrl+K`.
-3. **Zero-Retention Position Lerping + Motion Speed Setting:**
+3. **Transient position interpolation and motion speed:**
    - Drive card/node position lerping directly through Phase 0's `mc_anim(sid_hash, target_x/y, motion_rate)` table — zero extra fields on `GraphNode`/`ContainerBox`, zero mirrored scene graph. Wire the `motion_speed` slider (`0.5x .. 3.0x .. Instant`) in `View → Settings...`.
 
 ---
@@ -142,17 +156,17 @@
 ### Key Deliverables
 1. **Platform Layer (`include/mc_platform.h` + `src/platform/platform_linux.c` & `platform_win32.c`):**
    - Core app exports `app_init()`, `app_frame(McPlatform *, float dt)`, `app_shutdown()` with zero POSIX/Win32/SDL includes.
-   - Thin OS service table (`raddbg` `base_threads.h` / `base_ring.h` style): `os_mem_*`, `os_file_*`, `os_proc_*`, **opaque 1-word sync handles** (`McMutex`, `McRWMutex`, `McCondVar`, `McBarrier`, `McThread`) + arena-backed **`McGuardedRing`** with explicit **`endt_us` microsecond deadlines** (no forever-hangs, zero `<pthread.h>`/`<mutex>`/`<windows.h>` in headers), `os_watch_*` (`inotify` on Linux, `ReadDirectoryChangesW` on Windows), `os_diag_init`, `os_clipboard_*`, `os_time_ns`, plus **HiDPI / fractional display scaling** (`SDL_WINDOW_ALLOW_HIGHDPI` + DPI-aware framebuffer/font scaling on Windows `125%/150%/200%`).
+   - Add services at real call sites through a thin OS table (`raddbg` `base_threads.h` / `base_ring.h` style): `os_mem_*`, `os_file_*`, `os_proc_*`, **opaque 1-word sync handles** (`McMutex`, `McRWMutex`, `McCondVar`, `McBarrier`, `McThread`); use an arena-backed **`McGuardedRing`** only for measured queue needs with explicit **`endt_us` microsecond deadlines** (no forever-hangs, zero `<pthread.h>`/`<mutex>`/`<windows.h>` in headers), `os_watch_*` (`inotify` on Linux, `ReadDirectoryChangesW` on Windows), `os_diag_init`, `os_clipboard_*`, `os_time_ns`, plus **HiDPI / fractional display scaling** (`SDL_WINDOW_ALLOW_HIGHDPI` + DPI-aware framebuffer/font scaling on Windows `125%/150%/200%`).
    - Windows `introspect.c` support for `C:\...` paths, MSVC flags (`/I`, `/D`, `/std:c++17`), and `libclang.dll`.
 2. **Renderer Silo (`include/mc_render.h`):**
-   - Extend `SdfRectInstance` toward `raddbg`'s unified **`R_Rect2DInst`** (`dst`, `src` UV, texture handle, corner colors/radii, border thickness, edge softness) so solid cards, rounded borders, gradients, and textured glyph quads share one flat primitive fed directly from Phase 0's `McDrawBucket`s.
-   - Silo all OpenGL calls behind `render_gl3.cpp` consuming flat `ImDrawData + SdfRectInstance` (zero `GL/` or `imgui_impl_opengl3` includes in core app/canvas), enabling a clean ~400-line CPU software rasterizer (`render_soft.cpp` → `platform_present_pixels`) later if desired.
+   - Keep ImGui meshes and ordered SDF batches behind the renderer boundary. Consider a unified textured `R_Rect2DInst` only where it removes duplicated rendering code; it does not replace arbitrary ImGui triangles.
+   - Silo all OpenGL calls behind `render_gl3.cpp` consuming flat `ImDrawData + SdfRectInstance` (zero `GL/` or `imgui_impl_opengl3` includes in core app/canvas), enabling a future CPU software rasterizer (`render_soft.cpp` → `platform_present_pixels`) if desired. Verify Linux/Windows tour parity, Unicode paths, cancellation, DPI and real GL output.
 
 ---
 
 ## Phase 5 — Diff Inspection Polish, Live Watching & Agent Tooling
 
-**Objective:** Complete the daily review & agent supervision workflow with fast diff navigation, real-time graph updates, and token-lean agent query tools.
+**Objective:** Complete the daily review & agent supervision workflow with fast diff navigation, real-time graph updates, and token-lean agent query tools. Reuse 0B publication and 0C review state; do not rebuild identity or persistence in the bridge.
 
 ### Key Deliverables
 1. **Affected Node Lister, External Diff & Commit Hash Picker:**
@@ -164,5 +178,5 @@
 3. **Structural CLI Queries (`bin/mc_dump`) & Optional Thin MCP Bridge (`scripts/managerc_mcp.py`):**
    - Expose paginated, freshness-checked structural queries in `bin/mc_dump` (usable directly by any agent via shell with **zero** upfront MCP schema token overhead):
      - `--unused [functions|structs|classes|all]`, `--mutators <target>`, `--blast-radius <symbol>`, `--mt-hazards`, `--deps`, `--unity-hotpaths`
-     - `--notes` / `--resolve-notes <ids>` / `--add-note <target> <text>` / `--clear-notes` (with stable `#id` per `Annotation` in `pins.marshal` / `notes.marshal`).
+      - `--notes` / `--resolve-notes <ids>` / `--add-note <target> <text>` / `--clear-notes` use 0C’s single `pins.marshal` store. Serialize read-modify-write with revision checks, require explicit intent for clear-all, reload external changes and prevent undo from silently reverting another writer. Test concurrent viewer and CLI edits.
    - Optional 4-tool stdio MCP bridge (`managerc_notes`, `managerc_query`, `managerc_symbol`, `managerc_diff`) + `managerc://notes` / `managerc://overview` resources + `resolve_spatial_notes` prompt (since agent harnesses don't auto-wake on MCP push notifications, the user triggers the agent with a brief prompt like `"check notes"`, or continues using `Pack & Copy`).
