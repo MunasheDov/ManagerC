@@ -10,6 +10,8 @@ plus `marshal_generated_{convert,convert2,access_api}.c`,
 `marshal.h`, `marshal_internal.h`, `marshal_transform_internal.h`,
 `marshal_generated.h`, `marshal_generated_access_api.h`, `dependable_c.h`, `forge.h`.
 
+Local fix: `marshal_pack_struct.c` consults the built-in type shift table only for IDs below `MARSHAL_TYPE_CUSTOM_ID_START`. Custom IDs (e.g. 72) were indexing past 64 entries while writing the packet fixture under UBSan.
+
 ## libclang header (`clang-c/Index.h`)
 Official LLVM `clang/include/clang-c/Index.h`, branch `release/14.x`
 (https://raw.githubusercontent.com/llvm/llvm-project/release/14.x/clang/include/clang-c/Index.h),

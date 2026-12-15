@@ -1,0 +1,80 @@
+file:packet.h
+file:sim.h
+file:sim.c
+file:ui.h
+file:ui.c
+fn file:sim.c packet_init
+fn file:sim.c packet_validate
+fn file:sim.c packet_touch
+fn file:sim.c sim_init
+fn file:sim.c sim_step
+fn file:sim.c sim_pending
+fn file:sim.h sim_is_empty static decl
+fn file:sim.c sim_enqueue static
+fn file:ui.c ui_render
+fn file:ui.c ui_mark_dirty
+fn file:ui.c ui_default_draw static
+fn file:ui.c ui_wire_default
+fields 13
+struct file:packet.h Packet
+field Packet.seq uint32_t
+field Packet.flags uint16_t
+field Packet.len uint16_t
+field Packet.payload_crc uint32_t
+field Packet.data uint8_t[64]
+struct file:sim.h Sim
+field Sim.inq Packet[4]
+field Sim.outq Packet[4]
+field Sim.head int
+field Sim.tail int
+field Sim.dropped uint32_t
+struct file:ui.h UiPanel
+field UiPanel.draw UiDrawFn
+field UiPanel.user void *
+field UiPanel.dirty int
+CALL packet_init 8 ?assert
+MUTATE packet_init 9 Packet.seq
+MUTATE packet_init 10 Packet.flags
+MUTATE packet_init 11 Packet.len
+MUTATE packet_init 12 Packet.payload_crc
+CALL packet_init 13 ?memset
+READ packet_init 13 Packet.data
+READ packet_validate 18 Packet.len
+READ packet_validate 19 Packet.flags
+READ packet_touch 23 Packet.flags
+MUTATE packet_touch 24 Packet.data
+READ packet_touch 24 Packet.seq
+MUTATE sim_init 28 Sim.head
+MUTATE sim_init 29 Sim.tail
+MUTATE sim_init 30 Sim.dropped
+READ sim_enqueue 35 Sim.tail
+READ sim_enqueue 36 Sim.head
+MUTATE sim_enqueue 36 Sim.dropped
+MUTATE sim_enqueue 37 Sim.outq
+MUTATE sim_enqueue 37 Sim.tail
+MUTATE sim_enqueue 38 Sim.tail
+CALL sim_step 42 ?assert
+CALL sim_step 43 ?assert
+CALL sim_step 45 packet_validate
+READ sim_step 45 Sim.inq
+MUTATE sim_step 46 Packet.seq
+READ sim_step 46 Sim.inq
+MUTATE sim_step 47 Packet.payload_crc
+READ sim_step 47 Sim.inq
+CALL sim_step 48 packet_touch
+CALL sim_step 49 sim_enqueue
+READ sim_step 49 Sim.inq
+MUTATE sim_step 54 Sim.inq
+MUTATE sim_step 54 Sim.head
+READ sim_pending 58 Sim.tail
+READ sim_pending 58 Sim.head
+CALL ui_render 10 ?assert
+READ ui_render 11 UiPanel.draw
+CALL ui_render 11 ?draw
+READ ui_render 11 UiPanel.user
+CALL ui_render 12 ui_default_draw
+READ ui_render 12 UiPanel.user
+MUTATE ui_render 13 UiPanel.dirty
+MUTATE ui_mark_dirty 17 UiPanel.dirty
+MUTATE ui_wire_default 21 UiPanel.draw
+INDIRECT ui_wire_default 21 ui_default_draw

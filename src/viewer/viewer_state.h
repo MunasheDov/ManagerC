@@ -1,6 +1,7 @@
 #ifndef MANAGERC_VIEWER_STATE_H
 #define MANAGERC_VIEWER_STATE_H
 
+#include "os_proc.h"
 #include <string>
 #include <vector>
 #include <cstdint>
@@ -16,6 +17,18 @@ enum class ViewMode {
     Classes = 4,
     Buoyancy = 5
 };
+
+/** Trace and benchmark labels follow the mode, not its hotkey or enum ordinal. */
+inline const char *viewer_mode_name(ViewMode mode) {
+    switch (mode) {
+        case ViewMode::FileTU: return "FileTU";
+        case ViewMode::StructPrimacy: return "StructPrimacy";
+        case ViewMode::Classes: return "Classes";
+        case ViewMode::Codepath: return "Codepath";
+        case ViewMode::Buoyancy: return "Activity";
+    }
+    return "Unknown";
+}
 
 enum class DiffScope {
     WorkingTree = 0,   /* HEAD vs working tree */
@@ -312,6 +325,7 @@ struct ViewerState {
 
     /* Cached inspector overview (rebuilt once in viewer_build_layout, zero per-frame sort!) */
     int cached_unused_count = 0;
+    int drawn_cards = 0, drawn_edges = 0; /* This frame, after culling. */
     std::vector<int> cached_entry_points;
     std::vector<int> cached_top_structs;
 
@@ -514,7 +528,7 @@ void viewer_draw_canvas(ViewerState &st);
 
 /* Baked multi-size fonts + git_diff.cpp */
 void viewer_refresh_git_diff(ViewerState &st);
-void viewer_refresh_git_diff_cancellable(ViewerState &st, const volatile int *cancel_flag);
+void viewer_refresh_git_diff_cancellable(ViewerState &st, const McCancel *cancel_flag);
 
 /* panels.cpp */
 void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h);

@@ -1,0 +1,6 @@
+file:tally.py
+fn file:tally.py double
+fn file:tally.py total
+fields 0
+struct file:tally.py Tally
+CALL total 7 double

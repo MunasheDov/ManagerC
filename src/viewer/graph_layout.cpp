@@ -1,5 +1,8 @@
 #include "viewer_state.h"
 #include "mc_prof.h"
+#ifdef MC_COZ
+#include <coz.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -792,9 +795,7 @@ static void compute_struct_dims(const CodebaseIndex &idx, uint32_t si, uint32_t 
 }
 
 void viewer_build_layout(ViewerState &st) {
-    static const char *kModeNames[] = { "Codepath", "FileTU", "StructPrimacy", "Classes", "Activity" };
-    int vm_slot = (int)st.view_mode;
-    const char *mname = (vm_slot >= 0 && vm_slot <= 4) ? kModeNames[vm_slot] : "Unknown";
+    const char *mname = viewer_mode_name(st.view_mode);
     MC_PROF_SCOPE_ARGS("layout_build_total", mname);
     const CodebaseIndex &idx = st.idx;
     st.nodes.clear();
@@ -2897,6 +2898,9 @@ void viewer_build_layout(ViewerState &st) {
         MC_PROF_SCOPE("layout_targets");
         viewer_discover_targets(st);
     }
+#ifdef MC_COZ
+    COZ_PROGRESS_NAMED("layout");
+#endif
     /* Re-apply selection by SID across view switches */
     if (!st.selected_sid.empty() && st.selected_node < 0) {
         for (size_t i = 0; i < st.nodes.size(); i++) {

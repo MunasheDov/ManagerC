@@ -1,0 +1,10 @@
+file:counter.cpp
+fn file:counter.cpp Counter::get
+fn file:counter.cpp initial static
+fn file:counter.cpp reset
+fields 1
+struct file:counter.cpp Counter
+field Counter.value int
+READ Counter::get 3 Counter.value
+MUTATE reset 9 Counter.value
+CALL reset 9 initial

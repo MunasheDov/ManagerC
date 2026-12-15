@@ -3,6 +3,8 @@
 Serve the local Spall web viewer and automatically open the last captured
 ManagerC profile (~/.local/state/managerc/last_run.spall) in the browser.
 
+Set SPALL_WEB_DIST to override the sibling spall-web/build/dist checkout.
+
 Usage:
     ./scripts/view_prof.py [path/to/trace.spall] [--port 8742] [--no-browser]
 """
@@ -14,7 +16,9 @@ import subprocess
 import sys
 import urllib.parse
 
-SPALL_DIST = os.environ.get("SPALL_WEB_DIST", "/home/munashe/Projects/spall-web/build/dist")
+DEFAULT_DIST = os.path.join(os.path.dirname(os.path.realpath(__file__)),
+                            "..", "..", "spall-web", "build", "dist")
+SPALL_DIST = os.path.abspath(os.path.expanduser(os.environ.get("SPALL_WEB_DIST") or DEFAULT_DIST))
 DEFAULT_TRACE = os.path.expanduser("~/.local/state/managerc/last_run.spall")
 
 
@@ -38,8 +42,8 @@ def main():
         else:
             i += 1
 
-    if not os.path.isdir(SPALL_DIST) or not os.path.isfile(os.path.join(SPALL_DIST, "spall.wasm")):
-        sys.stderr.write(f"error: spall-web dist not found at {SPALL_DIST}\n")
+    if not all(os.path.isfile(os.path.join(SPALL_DIST, name)) for name in ("spall.html", "spall.wasm")):
+        sys.stderr.write(f"error: spall-web dist not found at {SPALL_DIST}; set SPALL_WEB_DIST\n")
         sys.exit(1)
 
     if not os.path.isfile(trace_path):
@@ -91,7 +95,7 @@ def main():
         httpd = ReuseTCPServer(("127.0.0.1", port), Handler)
     except OSError:
         httpd = ReuseTCPServer(("127.0.0.1", 0), Handler)
-        port = httpd.server_address[1]
+    port = httpd.server_address[1]
 
     url = f"http://127.0.0.1:{port}/spall.html?trace=/trace.spall&name={urllib.parse.quote(trace_name)}"
     print(f"Serving {trace_path} in local Spall viewer:\n  {url}")

@@ -7,6 +7,10 @@
 #include "imgui.h"
 #include "imgui_impl_sdl2.h"
 #include "imgui_impl_opengl3.h"
+#ifdef MC_COZ
+#include <coz.h>
+#endif
+#include <ctime>
 #include <SDL.h>
 #include <SDL_opengl.h>
 #include <algorithm>
@@ -274,7 +278,7 @@ static void bg_on_introspect_line(const char *line, size_t, void *ctx) {
     }
 }
 
-static void bg_index_job_run(void *vp, const volatile int *cancel) {
+static void bg_index_job_run(void *vp, const McCancel *cancel) {
     IndexJob *j = (IndexJob *)vp;
     BgIndexer *self = j->self;
     MC_PROF_SCOPE_ARGS("bg_indexer_total", j->dir_str.c_str());
@@ -285,7 +289,7 @@ static void bg_index_job_run(void *vp, const volatile int *cancel) {
         bool has_cached = fs::exists(j->final_p, f_ec) && fs::file_size(j->final_p, f_ec) >= 64;
         do_introspect = j->run_introspect || !has_cached || !is_index_fresh(fs::path(j->dir_str), fs::path(j->final_p));
     }
-    if (cancel && *cancel) return;
+    if (mc_cancelled(cancel)) return;
     if (do_introspect) {
         std::vector<std::string> args;
         int total_tus = 0;
@@ -298,7 +302,7 @@ static void bg_index_job_run(void *vp, const volatile int *cancel) {
             j->job_err = "No supported source files found in " + j->dir_str;
             return;
         }
-        if (cancel && *cancel) { fs::remove(j->flist_p, f_ec); return; }
+        if (mc_cancelled(cancel)) { fs::remove(j->flist_p, f_ec); return; }
         self->total.store(total_tus);
         { std::lock_guard<std::mutex> lk(self->mu); self->stage = "Indexing"; }
 
@@ -316,7 +320,7 @@ static void bg_index_job_run(void *vp, const volatile int *cancel) {
             os_proc_run_lines(cargv.data(), &opts, bg_on_introspect_line, self, &rc);
         }
         fs::remove(j->flist_p, f_ec);
-        if (cancel && *cancel) { fs::remove(j->tmp_p, f_ec); return; }
+        if (mc_cancelled(cancel)) { fs::remove(j->tmp_p, f_ec); return; }
         if (rc != 0) {
             fs::remove(j->tmp_p, f_ec);
             j->job_err = "introspect failed (exit " + std::to_string(rc) + ")";
@@ -332,7 +336,7 @@ static void bg_index_job_run(void *vp, const volatile int *cancel) {
             return;
         }
     }
-    if (cancel && *cancel) return;
+    if (mc_cancelled(cancel)) return;
     { std::lock_guard<std::mutex> lk(self->mu); self->stage = "Building layout..."; }
     auto stg = std::make_unique<ViewerState>();
     char lerr[256] = {};
@@ -345,7 +349,7 @@ static void bg_index_job_run(void *vp, const volatile int *cancel) {
         j->job_err = std::string("Failed to load index: ") + lerr;
         return;
     }
-    if (cancel && *cancel) { core_free(&stg->idx); return; }
+    if (mc_cancelled(cancel)) { core_free(&stg->idx); return; }
     stg->index_path = j->final_p;
     stg->project_dir = j->dir_str;
     stg->view_mode = j->vm;
@@ -356,7 +360,7 @@ static void bg_index_job_run(void *vp, const volatile int *cancel) {
         MC_PROF_SCOPE("bg_indexer_layout");
         viewer_build_layout(*stg);
     }
-    if (cancel && *cancel) { core_free(&stg->idx); return; }
+    if (mc_cancelled(cancel)) { core_free(&stg->idx); return; }
     {
         MC_PROF_SCOPE("bg_indexer_git_diff");
         viewer_refresh_git_diff_cancellable(*stg, cancel);
@@ -434,9 +438,9 @@ static bool bg_indexer_start(BgIndexer *bg, const char *argv0, const std::string
     return true;
 }
 
-static void bg_relayout_job_run(void *vp, const volatile int *cancel) {
+static void bg_relayout_job_run(void *vp, const McCancel *cancel) {
     RelayoutJob *j = (RelayoutJob *)vp;
-    if (cancel && *cancel) return;
+    if (mc_cancelled(cancel)) return;
     MC_PROF_SCOPE("bg_layout_total");
     auto stg = std::make_unique<ViewerState>();
     stg->idx = j->idx_copy;
@@ -523,6 +527,12 @@ static int run_headless_check(ViewerState &st) {
         fprintf(stderr, "viewer --headless-check: FAIL (empty prompt)\n");
         return 1;
     }
+    if (getenv("MC_CHECK_FINDINGS")) for (const GraphNode &n : st.nodes) {
+        if (!n.mt_hazard && !n.is_unused) continue;
+        const char *sid = n.is_struct ? st.idx.structs[n.row_idx].sid : st.idx.funcs[n.row_idx].sid;
+        if (n.is_unused) printf("unused %s\n", sid);
+        if (n.mt_hazard) printf("MT %s\n", sid);
+    }
     printf("viewer --headless-check: PASS (%zu nodes, %zu agg_edges from %u raw, %zu containers, %ld prompt tokens)\n",
            st.nodes.size(), st.agg_edges.size(), st.idx.edge_count, st.containers.size(), st.prompt_tokens);
     return 0;
@@ -550,7 +560,12 @@ static bool load_index_into_state(ViewerState &st, const std::string &index_path
                                   bool record_recent, std::string &out_err) {
     CodebaseIndex next_idx = {};
     char err[256] = {};
-    if (!core_load_index(index_path.c_str(), &next_idx, err, sizeof(err))) {
+    bool decoded;
+    {
+        MC_PROF_SCOPE("index_decode");
+        decoded = core_load_index(index_path.c_str(), &next_idx, err, sizeof(err));
+    }
+    if (!decoded) {
         out_err = std::string("Failed to load '") + index_path + "': " + err;
         return false;
     }
@@ -727,14 +742,78 @@ static void draw_profiler_hud(const ViewerState &st, float canvas_w) {
     ImGui::End();
 }
 
+/** Identify the longest inclusive UI scope. Nested times are not additive. */
+static void log_spike(FILE *out, const ViewerState &st, const McProfiler &p) {
+    if (!out || p.last_frame_ms <= 50) return;
+    const McProfZone *top = nullptr;
+    for (int i = 0; i < p.n_zones; ++i) {
+        const auto &zone = p.zones[i];
+        if (zone.last_calls && (!top || zone.last_ms > top->last_ms)) top = &zone;
+    }
+    fprintf(out, "%lld frame=%d ms=%.3f scope=%s scope_ms=%.3f view=%s lens=%d zoom=%.4f cards=%d edges=%d\n",
+            (long long)time(nullptr), p.frame_count, p.last_frame_ms, top ? top->name : "unscoped",
+            top ? top->last_ms : 0, viewer_mode_name(st.view_mode), (int)st.color_lens, st.cam.zoom,
+            st.drawn_cards, st.drawn_edges);
+    fflush(out);
+}
+
+/** Replay real view hotkeys. Measure submission to the first swap, not monitor scanout. */
+struct ViewBench {
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point start = Clock::now(), input;
+    FILE *csv = nullptr;
+    int frame = -1;
+    double startup_ms = 0;
+    static constexpr int frames_per_view = 12;
+
+    bool advance(const ViewerState &st, const McProfiler &prof) {
+        static const ViewMode modes[] = {ViewMode::FileTU, ViewMode::StructPrimacy, ViewMode::Classes,
+                                         ViewMode::Codepath, ViewMode::Buoyancy};
+        auto now = Clock::now();
+        if (frame < 0) {
+            startup_ms = std::chrono::duration<double, std::milli>(now - start).count();
+        } else {
+            int view = frame / frames_per_view;
+            if (st.view_mode != modes[view]) return false;
+            fprintf(csv, "%s,", viewer_mode_name(st.view_mode));
+            if (frame % frames_per_view == 0) {
+                double layout = -1;
+                for (int i = 0; i < prof.n_zones; i++)
+                    if (!strcmp(prof.zones[i].name, "layout_build_total")) layout = prof.zones[i].last_ms;
+                if (layout <= 0) return false;
+                fprintf(csv, "%.4f,", layout);
+                if (!frame) fprintf(csv, "%.4f", startup_ms);
+                fprintf(csv, ",%.4f,", std::chrono::duration<double, std::milli>(now - input).count());
+            } else fprintf(csv, ",,,");
+            fprintf(csv, "%.4f\n", prof.last_frame_ms);
+        }
+        if (++frame == 5 * frames_per_view) {
+            int status = fclose(csv);
+            csv = nullptr;
+            return status == 0;
+        }
+        if (frame % frames_per_view == 0) {
+            SDL_Event key = {};
+            key.type = SDL_KEYDOWN;
+            key.key.keysym.sym = SDLK_1 + frame / frames_per_view;
+            key.key.keysym.scancode = SDL_GetScancodeFromKey(key.key.keysym.sym);
+            input = Clock::now();
+            if (SDL_PushEvent(&key) != 1) return false;
+        }
+        return true;
+    }
+};
+
 int main(int argc, char **argv) {
+    ViewBench bench;
     const char *path = nullptr;
     const char *script_path = nullptr;
     const char *diff_path = nullptr;
     const char *prof_out = nullptr;
-    bool headless_check = false;
+    bool headless_check = false, check_spike = false;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--headless-check")) headless_check = true;
+        else if (!strcmp(argv[i], "--check-spike")) check_spike = true;
         else if (!strcmp(argv[i], "--script") && i + 1 < argc) script_path = argv[++i];
         else if (!strcmp(argv[i], "--diff") && i + 1 < argc) diff_path = argv[++i];
         else if (!strcmp(argv[i], "--prof-out") && i + 1 < argc) prof_out = argv[++i];
@@ -751,7 +830,7 @@ int main(int argc, char **argv) {
     }
 
     ViewerState st;
-    WorkPool *work_pool = work_pool_create(3, 0);
+    WorkPool *work_pool = headless_check ? nullptr : work_pool_create(3, 0);
     BgIndexer bg_indexer;
     bg_indexer.pool = work_pool;
     viewer_load_recents(st);
@@ -784,6 +863,13 @@ int main(int argc, char **argv) {
             return 1;
         }
         int rc = run_headless_check(st);
+        if (check_spike) {
+            McProfiler &prof = McProfiler::get();
+            prof.begin_frame();
+            { MC_PROF_SCOPE("injected_hitch"); SDL_Delay(60); }
+            prof.end_frame();
+            log_spike(stdout, st, prof);
+        }
         work_pool_shutdown(work_pool);
         viewer_stop_git_history();
         core_free(&st.idx);
@@ -866,6 +952,13 @@ int main(int argc, char **argv) {
         viewer_request_open_dialog(st);
     }
 
+    FILE *spikes = nullptr;
+    if (*mc_prof_path()) {
+        fs::path log = fs::path(mc_prof_path()).parent_path() / "last_spikes.txt";
+        spikes = fopen(log.c_str(), "w");
+        if (!spikes) perror("last_spikes.txt");
+    }
+    int exit_code = 0;
     bool first_frame = true;
     bool running = true;
     int idle_frames = 0;
@@ -895,6 +988,7 @@ int main(int argc, char **argv) {
         }
 
         McProfiler::get().begin_frame();
+        st.drawn_cards = st.drawn_edges = 0;
         work_pool_drain_ui(work_pool);
         int ev_count = 0;
         while (has_first_ev || SDL_PollEvent(&ev)) {
@@ -1203,16 +1297,25 @@ int main(int argc, char **argv) {
             ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
         }
         McProfiler::get().end_frame();
+        log_spike(spikes, st, McProfiler::get());
+#ifdef MC_COZ
+        COZ_PROGRESS_NAMED("frame");
+#endif
 
         /* Execute one script step per frame after rendering (so screenshots capture the rendered frame) */
-        if (script.active) {
+        if (script.active && !bench.csv) {
             if (script.wait_frames > 0) {
                 script.wait_frames--;
             } else if (script.pc < script.lines.size()) {
                 std::istringstream iss(script.lines[script.pc++]);
                 std::string cmd;
                 iss >> cmd;
-                if (cmd == "wait") {
+                if (cmd == "bench_views") {
+                    std::string csv; iss >> csv;
+                    bench.csv = fopen(csv.c_str(), "w");
+                    if (!bench.csv) { perror("bench_views"); running = false; exit_code = 1; }
+                    else fprintf(bench.csv, "view,layout_ms,first_frame_ms,input_ms,frame_ms\n");
+                } else if (cmd == "wait") {
                     int n = 1; iss >> n;
                     script.wait_frames = std::max(0, n - 1);
                 } else if (cmd == "screenshot") {
@@ -1305,7 +1408,7 @@ int main(int argc, char **argv) {
                         }
                         fprintf(df, "index: %s\n", st.index_path.c_str());
                         fprintf(df, "view_mode: %s  cam_zoom: %.3f\n",
-                                st.view_mode == ViewMode::FileTU ? "FileTU" : "StructPrimacy", st.cam.zoom);
+                                viewer_mode_name(st.view_mode), st.cam.zoom);
                         fprintf(df, "nodes: %zu  agg_edges: %zu (raw %u)  containers: %zu\n",
                                 st.nodes.size(), st.agg_edges.size(), st.idx.edge_count, st.containers.size());
                         fprintf(df, "io_gateways: %d  unused_funcs: %d  max_fn_loc: %d\n",
@@ -1366,7 +1469,14 @@ int main(int argc, char **argv) {
             idle_frames++;
         }
         { MC_PROF_SCOPE("sdl_gl_swap"); SDL_GL_SwapWindow(window); }
+        if (bench.csv && !bench.advance(st, McProfiler::get())) {
+            fprintf(stderr, "bench_views failed at frame %d\n", bench.frame);
+            exit_code = 1;
+            running = false;
+        }
     }
+    if (spikes) fclose(spikes);
+    if (bench.csv) { fclose(bench.csv); exit_code = 1; }
 
     work_pool_shutdown(work_pool);
     viewer_stop_git_history();
@@ -1379,5 +1489,5 @@ int main(int argc, char **argv) {
     SDL_Quit();
     core_free(&st.idx);
     mc_prof_shutdown();
-    return 0;
+    return exit_code;
 }

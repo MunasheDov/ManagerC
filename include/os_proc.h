@@ -7,7 +7,7 @@
  * Replaces all popen()/system() calls:
  *  - Direct argv[] (no /bin/sh -c, no shell quoting, no 110 KB cmdlines)
  *  - Hard timeout_ms and max_bytes output cap
- *  - Optional atomic/volatile cancel_flag -> kills child process group immediately
+ *  - Optional atomic cancel_flag -> kills child process group immediately
  *  - Optional git_safe_env -> injects GIT_TERMINAL_PROMPT=0 & GIT_OPTIONAL_LOCKS=0
  */
 
@@ -17,13 +17,22 @@
 extern "C" {
 #endif
 
+/** A job owns this flag until its completion has been delivered. */
+typedef struct McCancel { int requested; } McCancel;
+static inline int mc_cancelled(const McCancel *c) {
+    return c && __atomic_load_n(&c->requested, __ATOMIC_RELAXED);
+}
+static inline void mc_cancel_set(McCancel *c, int value) {
+    __atomic_store_n(&c->requested, value, __ATOMIC_RELAXED);
+}
+
 typedef struct OsProcOpts {
     const char *cwd;            /* NULL = inherit current working directory */
     int         timeout_ms;     /* <= 0 means default 15000 ms */
     size_t      max_bytes;      /* 0 means default 8 MB */
     int         git_safe_env;   /* 1 = set GIT_TERMINAL_PROMPT=0 & GIT_OPTIONAL_LOCKS=0 */
     int         merge_stderr;   /* 0 = redirect stderr to /dev/null; 1 = merge into stdout */
-    const volatile int *cancel_flag; /* non-NULL: if *cancel_flag != 0, kill(-pgid, SIGKILL) */
+    const McCancel *cancel_flag; /* non-NULL: if cancelled, kill(-pgid, SIGKILL) */
 } OsProcOpts;
 
 typedef struct OsProcResult {

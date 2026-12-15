@@ -123,3 +123,26 @@
   - Eliminated 100% of compiler warnings across all C/C++ sources (0 warnings under -Wall -Wextra).
   - Added ASan arena poisoning to mc_base.h and automated ASan+UBSan stress suite (make test-stress: McArena/StrMap/Dtor, os_proc timeout+cap, WorkPool 100-job rapid cancel, --files-from + headless-check).
   Verdict: PASS — 0 warnings, all ASan/UBSan stress tests green, full 6-milestone refactor plan complete.
+
+[2026-12-15T08:33:26-08:00] Phase 0A baseline, 524816b + 0A working tree
+  make bench, cc/g++ -O2 -g -Werror, 4 CPUs. Isolated source copy, no Git history.
+  ManagerC 23 TUs, one warmup + 5 trials. Cold = empty TU cache, not cold disk.
+  Workload                 median ms   IQR ms    RSS median/IQR/peak MiB
+  cold (0 hits)             6048.608   376.640   478.270 / 7.078 / 484.734
+  warm (23 hits)             191.783     8.529   125.953 / 0.043 / 126.023
+  edit src/core.c (22 hits)  344.686    12.298   148.922 / 0.141 / 149.141
+  headless                    80.369    20.886    77.781 / 0.223 /  77.945
+  scripted GL session       1581.969   126.059   157.496 / 0.109 / 160.020
+  Headless decode 57.420 ms (IQR 16.300); mean per FileTU layout 5.450 (IQR 0.840).
+  First swap from main: 248.800 ms (IQR 7.888). Layout and hotkey-to-swap n=5;
+  active frames n=60 per view including switch, excluding swap and idle. All ms.
+  View          layout/IQR   input/IQR     frame/IQR    p95    p99=worst
+  FileTU        4.915/.171   25.040/8.389  3.157/4.235  8.968  13.753
+  StructPrimacy 5.345/.539   20.892/3.098  4.069/4.493 10.204  17.354
+  Classes       4.919/.250   24.719/5.892  5.851/4.402  8.604  21.333
+  Codepath      3.348/.096   17.648/3.383  4.505/4.376  7.622  15.352
+  Activity      4.338/.481   21.201/4.285  4.314/3.949  7.144  12.925
+  Not measured: perf counters and Coz unavailable; Ramshackle outside checkout.
+  Unity fixture exercised non-TU benchmark only; not a substitute for Ramshackle.
+  Verdict: NEW BASELINE, not a regression pass. Earlier 17-TU timings are not
+  comparable. Decode dominates headless wall time; profile before parallelizing layout.

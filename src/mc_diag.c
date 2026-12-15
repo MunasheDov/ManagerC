@@ -7,6 +7,7 @@
 
 #include <execinfo.h>
 #include <fcntl.h>
+#include <link.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -32,24 +33,6 @@ static void write_str(int fd, const char *s) {
         s += w;
         n -= (size_t)w;
     }
-}
-
-static void write_hex_u64(int fd, uint64_t v) {
-    char buf[20];
-    buf[0] = '0';
-    buf[1] = 'x';
-    static const char hex[] = "0123456789abcdef";
-    int pos = 2;
-    int started = 0;
-    for (int shift = 60; shift >= 0; shift -= 4) {
-        int d = (int)((v >> shift) & 0xF);
-        if (d || started || shift == 0) {
-            buf[pos++] = hex[d];
-            started = 1;
-        }
-    }
-    buf[pos] = '\0';
-    write_str(fd, buf);
 }
 
 static const char *sig_name(int sig) {
@@ -83,6 +66,18 @@ static void format_hex_buf(uint64_t v, char out[20]) {
     out[pos] = '\0';
 }
 
+/* addr2line's /proc/self/exe is addr2line, not the waiting process.
+ * The main ELF image comes first; its load bias is zero for non-PIE. */
+static char g_exe[64];
+static uintptr_t g_bias;
+
+static int main_image(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    (void)data;
+    g_bias = info->dlpi_addr;
+    return 1;
+}
+
 /* Best-effort addr2line resolution via fork+execvp (no malloc in parent). */
 static void try_addr2line(int fd, void *const *frames, int nframes) {
     if (nframes <= 0) return;
@@ -93,7 +88,7 @@ static void try_addr2line(int fd, void *const *frames, int nframes) {
     int ac = 0;
     argv[ac++] = (char *)"addr2line";
     argv[ac++] = (char *)"-e";
-    argv[ac++] = (char *)"/proc/self/exe";
+    argv[ac++] = g_exe;
     argv[ac++] = (char *)"-f";
     argv[ac++] = (char *)"-C";
     argv[ac++] = (char *)"-p";
@@ -101,7 +96,7 @@ static void try_addr2line(int fd, void *const *frames, int nframes) {
         /* Subtract 1 from return address (except frame 0) to point inside call instruction. */
         uintptr_t pc = (uintptr_t)frames[i];
         if (i > 0 && pc > 0) pc -= 1;
-        format_hex_buf((uint64_t)pc, addrs[i]);
+        format_hex_buf(pc - g_bias, addrs[i]);
         argv[ac++] = addrs[i];
     }
     argv[ac] = NULL;
@@ -168,7 +163,9 @@ static void mc_diag_handler(int sig) {
         write_str(fd, "--- Resolved (addr2line) ---\n");
         try_addr2line(fd, frames, nframes);
         write_str(fd, "--- End stacktrace (");
-        write_hex_u64(fd, (uint64_t)nframes);
+        char count[20];
+        format_hex_buf((uint64_t)nframes, count);
+        write_str(fd, count);
         write_str(fd, " frames) ---\n");
     }
 
@@ -182,6 +179,8 @@ static void mc_diag_handler(int sig) {
 }
 
 void mc_diag_install(const char *app_name) {
+    snprintf(g_exe, sizeof(g_exe), "/proc/%ld/exe", (long)getpid());
+    dl_iterate_phdr(main_image, NULL);
     if (app_name && app_name[0]) {
         snprintf(g_app_name, sizeof(g_app_name), "%s", app_name);
     }
@@ -189,6 +188,12 @@ void mc_diag_install(const char *app_name) {
     if (home && home[0]) {
         char dir[480];
         snprintf(dir, sizeof(dir), "%s/.local/state/managerc", home);
+        for (char *p = dir + 1; *p; p++) {
+            if (*p != '/') continue;
+            *p = 0;
+            mkdir(dir, 0755);
+            *p = '/';
+        }
         mkdir(dir, 0755);
         snprintf(g_crash_path, sizeof(g_crash_path), "%s/last_crash.txt", dir);
     }

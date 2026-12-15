@@ -21,6 +21,9 @@
  *   asserts) grouped by target with ?/↻ context flags.
  * Thread/process boundary colouring and clustering are Phase 2.
  */
+#ifdef MC_COZ
+#include <coz.h>
+#endif
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1279,7 +1282,8 @@ static enum CXChildVisitResult field_visitor(CXCursor cur, CXCursor parent, void
         /* Re-fetch sr (arrays may have realloc'd). */
         sr = &b->structs[fc->struct_idx];
         copy_trunc(fr->name, sizeof(fr->name), fb);
-        snprintf(fr->sid, sizeof(fr->sid), "field:%s.%s", sr->name, fb);
+        snprintf(fr->sid, sizeof(fr->sid), "field:%s.%.*s", sr->name,
+                 (int)sizeof(fr->sid) - 8 - (int)strlen(sr->name), fb);
         CXType ft = clang_getCursorType(cur);
         CXString fts = clang_getTypeSpelling(ft);
         copy_trunc(fr->type_spelling, sizeof(fr->type_spelling), clang_getCString(fts));
@@ -1371,7 +1375,7 @@ static void register_function(AstCtx *ac, CXCursor cur, int in_main_file) {
         }
         FuncRow *fr = &b->funcs[fi];
         copy_trunc(fr->name, sizeof(fr->name), namebuf);
-        snprintf(fr->sid, sizeof(fr->sid), "fn:%s", namebuf);
+        snprintf(fr->sid, sizeof(fr->sid), "fn:%.252s", namebuf);
         char rel[PATH_MAX];
         char *canon = canon_path(li.file, NULL);
         make_rel(ac->src_root, canon, rel, sizeof(rel));
@@ -2251,7 +2255,7 @@ static int tucache_load(const char *cache_path, Builder *out_b) {
 static void tucache_save(const char *cache_path, uint32_t job_idx,
                          const DepList *deps, const Builder *b) {
     if (!cache_path || !cache_path[0]) return;
-    char tmp_path[PATH_MAX];
+    char tmp_path[PATH_MAX + 48];
     snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld.%u", cache_path, (long)getpid(), job_idx);
     FILE *f = fopen(tmp_path, "wb");
     if (!f) return;
@@ -2392,6 +2396,9 @@ static void *parse_worker(void *arg) {
         printf("introspect: progress %u/%u\n", pool->done_jobs, pool->njobs);
         fflush(stdout);
         pthread_mutex_unlock(&pool->mu);
+#ifdef MC_COZ
+        COZ_PROGRESS_NAMED("tu");
+#endif
     }
     return NULL;
 }
@@ -2912,7 +2919,9 @@ int main(int argc, char **argv) {
     idx.generated_at = (uint32_t)time(NULL);
 
     char err[256]; err[0] = '\0';
-    if (!core_write_index(out_path, &idx, err, sizeof(err))) {
+    int written = core_write_index(out_path, &idx, err, sizeof(err));
+    builder_free(&b); /* idx borrows its tables; only the counts are needed below. */
+    if (!written) {
         fprintf(stderr, "introspect: write failed: %s\n", err[0] ? err : "unknown error");
         return 1;
     }

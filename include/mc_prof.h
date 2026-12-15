@@ -17,6 +17,7 @@ extern "C" {
 #endif
 
 int         mc_prof_init(const char *path); /* NULL -> ~/.local/state/managerc/last_run.spall */
+/* Workers flush on exit. Join them before shutdown on the initializing thread. */
 void        mc_prof_shutdown(void);
 void        mc_prof_thread_name(const char *name);
 void        mc_prof_begin(const char *name);

@@ -1,0 +1,5 @@
+2 struct:State size 4->8 align 4->4 fields 1->2
+3 fn:update int (struct State *, int)
+0 struct:State edge:fn:update->field:State.count:MUTATE:5
+0 fn:update edge:fn:update->field:State.count:MUTATE:5
+1 fn:update edge:fn:update->clamp:CALL:5

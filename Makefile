@@ -2,7 +2,7 @@
 # docs/c_codebase_introspection_spatial_prompting_design_doc.md)
 #
 #   make            -> bin/introspect, bin/viewer, bin/mc_dump
-#   make test       -> introspect on samples/packet_demo + dump check
+#   make test       -> semantic fixtures, profiler and sanitizer checks
 #
 # Vendored deps (see third_party/VENDORED.md):
 #   Marshall  — third_party/marshal (FastC's libunravel source set)
@@ -15,6 +15,8 @@ CXX     ?= clang++
 CFLAGS  ?= -O2 -g -Wall -Wextra -Wno-unused-parameter
 CXXFLAGS ?= -O2 -g -std=c++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics -Wall -Wextra -Wno-unused-parameter
 LDFLAGS ?= -rdynamic
+CFLAGS += -Werror $(INSTRUMENT)
+CXXFLAGS += -Werror $(INSTRUMENT)
 INC     := -Iinclude -Ithird_party/marshal -Ithird_party -Ithird_party/stb
 IMGUI_INC := -Ithird_party/imgui -Ithird_party/imgui/backends
 SDL_CFLAGS := $(shell pkg-config --cflags sdl2 2>/dev/null)
@@ -70,26 +72,26 @@ $(LIBMARS): $(MARS_OBJ)
 
 $(BUILD)/core.o: src/core.c include/core.h include/schema.h third_party/marshal/marshal.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) $(INC) -c $< -o $@
+	$(CC) $(CFLAGS) $(INC) -MMD -MP -c $< -o $@
 
 $(BUILD)/mc_prof.o: src/mc_prof.c include/mc_prof.h third_party/spall.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) $(INC) -c $< -o $@
+	$(CC) $(CFLAGS) $(INC) -MMD -MP -c $< -o $@
 
 $(BUILD)/mc_diag.o: src/mc_diag.c include/mc_diag.h include/mc_prof.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) $(INC) -c $< -o $@
+	$(CC) $(CFLAGS) $(INC) -MMD -MP -c $< -o $@
 
 $(BUILD)/os_proc.o: src/os_proc.c include/os_proc.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CFLAGS) $(INC) -c $< -o $@
+	$(CC) $(CFLAGS) $(INC) -MMD -MP -c $< -o $@
 
 FRONTEND_SRCS := src/frontends/fe_asm.c src/frontends/fe_python.c src/frontends/fe_csharp.c
 FRONTEND_OBJ  := $(patsubst src/frontends/%.c,$(BUILD)/frontends/%.o,$(FRONTEND_SRCS))
 
 $(BUILD)/frontends/%.o: src/frontends/%.c include/frontend.h include/schema.h
 	@mkdir -p $(BUILD)/frontends
-	$(CC) $(CFLAGS) $(INC) -c $< -o $@
+	$(CC) $(CFLAGS) $(INC) -MMD -MP -c $< -o $@
 
 $(BIN)/introspect: src/introspect.c $(FRONTEND_OBJ) $(CORE_OBJ) $(LIBMARS)
 	@mkdir -p $(BIN)
@@ -97,11 +99,11 @@ $(BIN)/introspect: src/introspect.c $(FRONTEND_OBJ) $(CORE_OBJ) $(LIBMARS)
 
 $(BUILD)/imgui/%.o: third_party/imgui/%.cpp
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -w $(IMGUI_INC) $(SDL_CFLAGS) -c $< -o $@
+	$(CXX) $(CXXFLAGS) -w $(IMGUI_INC) $(SDL_CFLAGS) -MMD -MP -c $< -o $@
 
 $(BUILD)/viewer/%.o: src/viewer/%.cpp src/viewer/viewer_state.h src/viewer/git_history.h include/core.h include/schema.h include/mc_prof.h
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(INC) $(IMGUI_INC) $(SDL_CFLAGS) -c $< -o $@
+	$(CXX) $(CXXFLAGS) $(INC) $(IMGUI_INC) $(SDL_CFLAGS) -MMD -MP -c $< -o $@
 
 $(BIN)/viewer: $(VIEWER_OBJ) $(IMGUI_OBJ) $(CORE_OBJ) $(LIBMARS)
 	@mkdir -p $(BIN)
@@ -119,25 +121,49 @@ $(BIN)/mc_prof_dump: src/mc_prof_dump.c third_party/spall.h
 	@mkdir -p $(BIN)
 	$(CC) $(CFLAGS) $(INC) -o $@ src/mc_prof_dump.c
 
-test: all
-	@mkdir -p $(BUILD)/test
-	./bin/introspect --files samples/packet_demo/sim.c samples/packet_demo/ui.c --out $(BUILD)/test/packet_demo.marshal
-	./bin/mc_dump $(BUILD)/test/packet_demo.marshal --fn sim_step
-	./bin/mc_dump $(BUILD)/test/packet_demo.marshal --fn ui_render
-	./bin/viewer $(BUILD)/test/packet_demo.marshal --headless-check
+-include $(CORE_OBJ:.o=.d) $(FRONTEND_OBJ:.o=.d) $(VIEWER_OBJ:.o=.d) $(IMGUI_OBJ:.o=.d)
+$(BIN)/introspect $(BIN)/mc_dump $(BIN)/diff_contracts: $(wildcard include/*.h)
+$(CORE_OBJ) $(FRONTEND_OBJ) $(VIEWER_OBJ) $(BIN)/mc_prof_dump: Makefile
 
-test-stress: all
-	@mkdir -p $(BUILD)/test
-	$(CC) -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -Wall -Wextra -Wno-unused-parameter $(INC) -c src/os_proc.c -o $(BUILD)/test/os_proc_asan.o
-	$(CC) -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -Wall -Wextra -Wno-unused-parameter $(INC) -c src/mc_prof.c -o $(BUILD)/test/mc_prof_asan.o
-	$(CXX) -O1 -g -std=c++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics -fno-omit-frame-pointer \
-		-fsanitize=address,undefined -Wall -Wextra -Wno-unused-parameter \
-		$(INC) $(SDL_CFLAGS) -o $(BUILD)/test/stress_test \
-		tests/stress_test.cpp src/viewer/work_pool.cpp $(BUILD)/test/os_proc_asan.o $(BUILD)/test/mc_prof_asan.o $(SDL_LIBS) -lpthread
-	ASAN_OPTIONS=detect_leaks=0 $(BUILD)/test/stress_test
-	printf "samples/packet_demo/sim.c\nsamples/packet_demo/ui.c\n" > $(BUILD)/test/files_from.txt
-	./bin/introspect --files-from $(BUILD)/test/files_from.txt --out $(BUILD)/test/packet_demo_from.marshal
-	./bin/viewer $(BUILD)/test/packet_demo_from.marshal --headless-check
+$(BIN)/check_graph: tests/check_graph.c $(CORE_OBJ) $(LIBMARS)
+	@mkdir -p $(BIN)
+	$(CC) $(CFLAGS) $(INC) -o $@ $^ -lm -lpthread -ldl
+
+$(BIN)/prof_test: tests/prof_test.c $(BUILD)/mc_prof.o $(BUILD)/mc_diag.o
+	@mkdir -p $(BIN)
+	$(CC) $(CFLAGS) -g $(INC) $(LDFLAGS) -o $@ $^ -pthread -ldl
+
+$(BIN)/stress_test: tests/stress_test.cpp $(BUILD)/viewer/work_pool.o $(BUILD)/os_proc.o $(BUILD)/mc_prof.o include/mc_base.h
+	@mkdir -p $(BIN)
+	$(CXX) $(CXXFLAGS) $(INC) $(SDL_CFLAGS) -o $@ $(filter-out %.h,$^) $(SDL_LIBS) -lpthread
+
+.PHONY: gate check stress test-tsan bench prof-coz
+# Keep instrumented objects separate; an incremental gate must rerun the tests.
+test gate: check
+	$(MAKE) test-stress
+
+check: all $(BIN)/check_graph $(BIN)/prof_test
+	MC_NO_CACHE=1 python3 tests/check_graph.py $(BIN) $(BUILD)/test
+	timeout 20s $(BIN)/prof_test $(BIN)/mc_prof_dump
+
+stress: $(BIN)/stress_test
+	timeout 30s $(BIN)/stress_test
+
+SAN_FLAGS = -O1 -fno-pie -no-pie -fno-omit-frame-pointer -fno-sanitize-recover=all
+test-stress:
+	$(MAKE) BUILD=build/san BIN=build/san/bin INSTRUMENT="$(SAN_FLAGS) -fsanitize=address,undefined" check stress
+	python3 tests/check_sanitizers.py build/san/bin/stress_test
+
+test-tsan:
+	$(MAKE) BUILD=build/tsan BIN=build/tsan/bin INSTRUMENT="$(SAN_FLAGS) -fsanitize=thread" stress
+
+bench: all
+	python3 scripts/bench_gate.py --build '$(CC) $(CFLAGS)' $(BENCH_ARGS)
+
+prof-coz:
+	@command -v coz >/dev/null || { echo 'Requires coz and coz.h'; exit 1; }
+	$(MAKE) BUILD=build/coz BIN=build/coz/bin INSTRUMENT=-DMC_COZ all
+	coz run --- build/coz/bin/$(or $(PROGRAM),introspect) $(ARGS)
 
 clean:
 	rm -rf $(BUILD) $(BIN)

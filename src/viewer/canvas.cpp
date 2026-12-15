@@ -1420,6 +1420,7 @@ void viewer_draw_canvas(ViewerState &st) {
                 if (ce.mutate_count > 0) snprintf(elbl, sizeof(elbl), "%dC·%dW", ce.call_count, ce.mutate_count);
                 else if (ce.call_count > 0) snprintf(elbl, sizeof(elbl), "%dC", ce.call_count);
                 else snprintf(elbl, sizeof(elbl), "%dR", ce.read_count);
+                st.drawn_edges++;
                 draw_curved_edge(dl, p0, p1, col, thick, ce.is_backedge,
                                  incident ? elbl : nullptr, incident, nullptr, sf, edge_prog);
             }
@@ -1558,6 +1559,7 @@ void viewer_draw_canvas(ViewerState &st) {
                 float thick = (incident || is_hov_fe || diff_active)
                             ? std::min(4.0f, (is_hov_fe ? 2.6f : 1.9f) + std::log2f(1.0f + (float)fe.total_weight) * 0.45f)
                             : std::min(2.8f, 1.1f + std::log2f(1.0f + (float)fe.total_weight) * 0.30f);
+                st.drawn_edges++;
                 draw_curved_edge(dl, p0, p1, col, thick, draw_dashed, nullptr, incident || is_hov_fe || diff_active,
                                  nullptr, nullptr, draw_prog, draw_severed);
             }
@@ -1618,7 +1620,8 @@ void viewer_draw_canvas(ViewerState &st) {
                 if (tl_flash > 0.05f) {
                     border = IM_COL32(255, 224, 96, (int)(255 * std::min(1.0f, 0.5f + tl_flash)));
                 }
-                bool draw_mod_pill = c_mod && cw >= 80.0f && ch >= 32.0f;
+                st.drawn_cards++;
+            bool draw_mod_pill = c_mod && cw >= 80.0f && ch >= 32.0f;
 
                 SdfRectInstance ri = {};
                 ri.x0 = p0.x; ri.y0 = p0.y; ri.x1 = p1.x; ri.y1 = p1.y;
@@ -1670,6 +1673,7 @@ void viewer_draw_canvas(ViewerState &st) {
                                 cfid < st.timeline.file_touched.size() && !st.timeline.file_touched[cfid];
                 if (dim_this) alpha = std::min(alpha, fg ? (int)(145 + 80 * tl_ea_smooth) : 112);
             }
+            st.drawn_cards++;
             bool draw_mod_pill = c_mod && cw >= 80.0f && ch >= 32.0f;
             bool draw_lang_pill = (clk != LangKind::Unknown && cw >= 84.0f && ch >= 58.0f);
 
@@ -2642,6 +2646,7 @@ void viewer_draw_canvas(ViewerState &st) {
             }
         }
         std::string epill = has_note ? format_note_pill(en_it->second.first_note, en_it->second.count) : "";
+        st.drawn_edges++;
         draw_curved_edge(dl, p0, p1, col, thick, dashed, lbl, incident || diff_act || is_sel || is_hov_e || has_note,
                          has_note ? epill.c_str() : nullptr, sub_font, draw_prog, severed);
     };
@@ -2710,6 +2715,7 @@ void viewer_draw_canvas(ViewerState &st) {
         bool show_node_mod_pill = !show_tl_diff_pill && is_mod && bw > 68.0f && bh >= 34.0f;
 
         if (pass != NodeDrawPass::OverlayOnly) {
+            st.drawn_cards++;
             ImU32 fill, border, accent = 0;
             if (n.is_unused) {
                 fill   = IM_COL32(26, 28, 34, alpha);

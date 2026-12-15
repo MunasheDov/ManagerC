@@ -1,0 +1,5 @@
+file:start.asm
+fn file:start.asm start
+fn file:start.asm clear
+fields 0
+CALL start 4 clear

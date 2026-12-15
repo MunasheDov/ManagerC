@@ -12,12 +12,18 @@ annotations into token-lean Markdown prompts.
 
 ```sh
 make            # bin/introspect, bin/viewer, bin/mc_dump, bin/diff_contracts
-make test       # introspect samples/packet_demo + mc_dump + viewer headless check
+make -j2 gate   # same as make test: graph, diff, headless viewer, profiler, ASan/UBSan
+make test-tsan  # separate ThreadSanitizer run for worker cancellation
+make bench      # one warmup, five measured trials; prints results, doesn't edit history
 ```
 
 Needs: `clang`/`gcc`/`g++`, `libclang` runtime (`/usr/lib/llvm-14/lib/libclang.so.1`;
 headers are vendored in `third_party/clang-c/`), SDL2 (`pkg-config sdl2`), and OpenGL (`-lGL`).
 Dear ImGui (`v1.91.8`), Marshall, and `stb` headers are vendored in `third_party/`.
+
+The gate also needs Python 3, `timeout`, `addr2line` and sanitizer runtimes. It does not open a window. The benchmark uses a temporary source copy without Git history. Set `RAMSHACKLE` to a local Unity checkout to include it. Use `BENCH_ARGS=--no-gui` to omit scripted OpenGL view switches. Cold means empty TU cache, not cold disk. Frame timings exclude idle waits and swaps; input latency includes the first swap after a synthetic view hotkey. Startup measures entry to `main` through first swap. `perf stat` counters are optional. With Coz and `coz.h` installed, use `make prof-coz PROGRAM=viewer ARGS=path/to/index.marshal` for progress-point experiments.
+
+The viewer records active frames over 50 ms in `last_spikes.txt` alongside the Spall trace. The top scope is inclusive, not proof of causality. Use `bin/mc_prof_dump <trace.spall> --spikes 50` to inspect the surrounding work.
 
 ## Use
 
@@ -34,7 +40,7 @@ Dear ImGui (`v1.91.8`), Marshall, and `stb` headers are vendored in `third_party
 
 # Inspect an index or diff two snapshots from the CLI:
 ./bin/mc_dump codebase_index.marshal [--fn NAME]
-./bin/diff_contracts old.marshal new.marshal [--out diff.txt]
+./bin/diff_contracts old.marshal new.marshal diff.marshal
 ```
 
 ## Viewer Features

@@ -1,15 +1,14 @@
 /*
  * src/mc_prof.c — Always-on Spall binary profiler wrapper for ManagerC.
  *
- * - Zero-lock per-thread 256 KB SpallBuffer (pre-faulted on first use).
+ * - Zero-lock per-thread 256 KB SpallBuffer.
  * - Monotonic nanosecond timestamps via clock_gettime(CLOCK_MONOTONIC),
  *   timestamp_unit = 1.0 (Spall v3 uses nanoseconds).
  * - Writes append-only chunked .spall stream to:
  *       $HOME/.local/state/managerc/last_run.spall
  *   (rotating previous run to prev_run.spall), or a custom path via mc_prof_init().
  * - Mutex is ONLY acquired during the rare 256 KB buffer flush or shutdown.
- * - Thread-safe across UI thread + background worker threads; tracks all
- *   active thread buffers so mc_prof_shutdown() flushes every thread cleanly.
+ * - Workers flush and free their own buffers at thread exit.
  */
 #define _GNU_SOURCE
 #include "mc_prof.h"
@@ -18,6 +17,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,26 +27,17 @@
 #include <unistd.h>
 
 #define MC_PROF_BUF_BYTES (256 * 1024)
-#define MC_PROF_MAX_THREADS 64
 
-typedef struct {
-    SpallBuffer buf;
-    uint8_t    *mem;
-    int         inited;
-    uint32_t    tid;
-} McProfThreadSlot;
+static SpallProfile    g_spall;
+static int             g_fd = -1;
+static atomic_bool     g_enabled;
+static uint32_t        g_pid;
+static char            g_path[512];
+static pthread_mutex_t g_flush_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_key_t   g_key;
+static int             g_key_ready;
 
-static SpallProfile      g_spall;
-static int               g_fd = -1;
-static int               g_enabled = 0;
-static uint32_t          g_pid = 0;
-static uint32_t          g_main_tid = 0;
-static char              g_path[512] = {0};
-static pthread_mutex_t   g_flush_mu = PTHREAD_MUTEX_INITIALIZER;
-static McProfThreadSlot *g_slots[MC_PROF_MAX_THREADS];
-static int               g_slot_count = 0;
-
-static __thread McProfThreadSlot *t_slot = NULL;
+static __thread SpallBuffer *t_slot;
 static __thread int               t_is_main = 0;
 static __thread const char       *t_zone_stack[32];
 static __thread int               t_zone_depth = 0;
@@ -67,14 +58,13 @@ static uint64_t mc_now_ns(void) {
 
 static SPALL_NOINSTRUMENT bool mc_spall_write(SpallProfile *self, const void *data, size_t length) {
     (void)self;
-    if (g_fd < 0) return false;
     pthread_mutex_lock(&g_flush_mu);
     const uint8_t *p = (const uint8_t *)data;
     size_t rem = length;
     while (rem > 0) {
         ssize_t n = write(g_fd, p, rem);
-        if (n < 0) {
-            if (errno == EINTR) continue;
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
             pthread_mutex_unlock(&g_flush_mu);
             return false;
         }
@@ -114,42 +104,38 @@ static void mkdir_p_parent(const char *path) {
     }
 }
 
-static McProfThreadSlot *mc_prof_get_slot(void) {
+/* The pthread key owns the allocation; TLS avoids a lookup on every event. */
+static void mc_prof_release(void *slot) {
+    SpallBuffer *s = slot;
+    t_slot = NULL;
+    if (s->head > sizeof(SpallBufferHeader)) spall_buffer_quit(&g_spall, s);
+    free(s);
+}
+
+static SpallBuffer *mc_prof_get_slot(void) {
     if (!g_enabled) return NULL;
     if (t_slot) return t_slot;
 
-    McProfThreadSlot *s = (McProfThreadSlot *)calloc(1, sizeof(McProfThreadSlot));
+    SpallBuffer *s = calloc(1, sizeof(*s) + MC_PROF_BUF_BYTES);
     if (!s) return NULL;
-    s->mem = (uint8_t *)malloc(MC_PROF_BUF_BYTES);
-    if (!s->mem) {
-        free(s);
-        return NULL;
-    }
-    /* Pre-fault pages so first events don't hit minor page faults. */
-    memset(s->mem, 0, MC_PROF_BUF_BYTES);
+    s->data = s + 1;
+    s->length = MC_PROF_BUF_BYTES;
+    s->pid = g_pid;
     s->tid = mc_get_tid();
-    s->buf.data   = s->mem;
-    s->buf.length = MC_PROF_BUF_BYTES;
-    s->buf.pid    = g_pid;
-    s->buf.tid    = s->tid;
-    if (!spall_buffer_init(&g_spall, &s->buf)) {
-        free(s->mem);
+    if (!spall_buffer_init(&g_spall, s) || pthread_setspecific(g_key, s) != 0) {
         free(s);
         return NULL;
     }
-    s->inited = 1;
     t_slot = s;
-
-    pthread_mutex_lock(&g_flush_mu);
-    if (g_slot_count < MC_PROF_MAX_THREADS) {
-        g_slots[g_slot_count++] = s;
-    }
-    pthread_mutex_unlock(&g_flush_mu);
     return s;
 }
 
 int mc_prof_init(const char *path) {
     if (g_enabled) return 1;
+    if (!g_key_ready) {
+        if (pthread_key_create(&g_key, mc_prof_release) != 0) return 0;
+        g_key_ready = 1;
+    }
 
     if (path && path[0]) {
         snprintf(g_path, sizeof(g_path), "%s", path);
@@ -167,79 +153,79 @@ int mc_prof_init(const char *path) {
     }
     mkdir_p_parent(g_path);
 
-    g_fd = open(g_path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0644);
+    g_fd = open(g_path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
     if (g_fd < 0) return 0;
 
     g_pid      = (uint32_t)getpid();
-    g_main_tid = mc_get_tid();
-    t_is_main  = 1;
 
     if (!spall_init_callbacks(1.0, mc_spall_write, mc_spall_flush, mc_spall_close, NULL, &g_spall)) {
-        close(g_fd);
-        g_fd = -1;
         return 0;
     }
 
+    t_is_main = 1;
     g_enabled = 1;
 
     /* Name the process and main UI thread. */
-    McProfThreadSlot *s = mc_prof_get_slot();
+    SpallBuffer *s = mc_prof_get_slot();
     if (s) {
         const char *pname = "managerc_viewer";
-        spall_buffer_name_process(&g_spall, &s->buf, pname, (int32_t)strlen(pname));
+        spall_buffer_name_process(&g_spall, s, pname, (int32_t)strlen(pname));
         const char *tname = "UI";
-        spall_buffer_name_thread(&g_spall, &s->buf, tname, (int32_t)strlen(tname));
+        spall_buffer_name_thread(&g_spall, s, tname, (int32_t)strlen(tname));
     }
     return 1;
 }
 
 void mc_prof_thread_name(const char *name) {
-    if (!g_enabled || !name) return;
-    McProfThreadSlot *s = mc_prof_get_slot();
+    if (!name) return;
+    SpallBuffer *s = mc_prof_get_slot();
     if (!s) return;
-    spall_buffer_name_thread(&g_spall, &s->buf, name, (int32_t)strlen(name));
+    /* Spall checks room for the fixed header only on a name event. */
+    if (s->head + sizeof(SpallNameContainerEventMax) > s->length &&
+        !spall_buffer_flush(&g_spall, s)) return;
+    spall_buffer_name_thread(&g_spall, s, name, (int32_t)strlen(name));
 }
 
 void mc_prof_begin(const char *name) {
     if (t_zone_depth < 32) t_zone_stack[t_zone_depth++] = name;
-    if (!g_enabled || !name) return;
-    McProfThreadSlot *s = mc_prof_get_slot();
+    if (!name) return;
+    SpallBuffer *s = mc_prof_get_slot();
     if (!s) return;
-    spall_buffer_begin(&g_spall, &s->buf, name, (int32_t)strlen(name), mc_now_ns());
+    spall_buffer_begin(&g_spall, s, name, (int32_t)strlen(name), mc_now_ns());
 }
 
 void mc_prof_begin_args(const char *name, const char *args) {
     if (t_zone_depth < 32) t_zone_stack[t_zone_depth++] = name;
-    if (!g_enabled || !name) return;
-    McProfThreadSlot *s = mc_prof_get_slot();
+    if (!name) return;
+    SpallBuffer *s = mc_prof_get_slot();
     if (!s) return;
     if (!args) args = "";
-    spall_buffer_begin_args(&g_spall, &s->buf, name, (int32_t)strlen(name),
+    spall_buffer_begin_args(&g_spall, s, name, (int32_t)strlen(name),
                             args, (int32_t)strlen(args), mc_now_ns());
 }
 
 void mc_prof_end(void) {
     if (t_zone_depth > 0) t_zone_depth--;
     if (!g_enabled) return;
-    McProfThreadSlot *s = t_slot;
+    SpallBuffer *s = t_slot;
     if (!s) return;
-    spall_buffer_end(&g_spall, &s->buf, mc_now_ns());
+    spall_buffer_end(&g_spall, s, mc_now_ns());
 }
 
 void mc_prof_emergency_flush(void) {
     /* Best-effort async-signal-safe flush of the crashing/interrupted thread's buffer. */
     if (!g_enabled || g_fd < 0) return;
-    McProfThreadSlot *s = t_slot;
-    if (!s || !s->inited || s->buf.head <= sizeof(SpallBufferHeader)) return;
+    SpallBuffer *s = t_slot;
+    if (!s || s->head <= sizeof(SpallBufferHeader)) return;
     SpallBufferHeader hdr;
-    hdr.size     = (uint32_t)(s->buf.head - sizeof(SpallBufferHeader));
-    hdr.pid      = s->buf.pid;
-    hdr.tid      = s->buf.tid;
-    hdr.first_ts = s->buf.first_ts;
-    memcpy(s->buf.data, &hdr, sizeof(hdr));
-    ssize_t unused = write(g_fd, s->buf.data, s->buf.head);
+    hdr.size     = (uint32_t)(s->head - sizeof(SpallBufferHeader));
+    hdr.pid      = s->pid;
+    hdr.tid      = s->tid;
+    hdr.first_ts = s->first_ts;
+    memcpy(s->data, &hdr, sizeof(hdr));
+    ssize_t unused = write(g_fd, s->data, s->head);
     (void)unused;
-    s->buf.head = sizeof(SpallBufferHeader);
+    s->head = sizeof(SpallBufferHeader);
 }
 
 const char *mc_prof_current_zone(void) {
@@ -249,23 +235,23 @@ const char *mc_prof_current_zone(void) {
 
 void mc_prof_flush(void) {
     if (!g_enabled) return;
-    McProfThreadSlot *s = t_slot;
-    if (!s || s->buf.head <= sizeof(SpallBufferHeader)) return;
-    spall_buffer_flush(&g_spall, &s->buf);
+    SpallBuffer *s = t_slot;
+    if (!s || s->head <= sizeof(SpallBufferHeader)) return;
+    spall_buffer_flush(&g_spall, s);
 }
 
 void mc_prof_shutdown(void) {
     if (!g_enabled) return;
     g_enabled = 0;
 
-    /* Flush all registered thread buffers. */
-    for (int i = 0; i < g_slot_count; i++) {
-        McProfThreadSlot *s = g_slots[i];
-        if (s && s->inited && s->buf.head > sizeof(SpallBufferHeader)) {
-            spall_buffer_quit(&g_spall, &s->buf);
-        }
+    if (t_slot) {
+        pthread_setspecific(g_key, NULL);
+        mc_prof_release(t_slot);
     }
-    spall_quit(&g_spall);
+    t_is_main = 0;
+    t_zone_depth = 0;
+    /* Keep callbacks valid even for a late thread destructor. */
+    mc_spall_close(&g_spall);
 }
 
 const char *mc_prof_path(void) {

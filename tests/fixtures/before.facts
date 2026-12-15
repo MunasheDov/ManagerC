@@ -1,0 +1,8 @@
+file:clamp.c
+file:before/state.c
+fn file:clamp.c clamp
+fn file:before/state.c update
+fields 1
+struct file:before/state.c State
+field State.count int
+READ update 4 State.count

@@ -11,41 +11,50 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define MAX_THREADS 64
-#define MAX_STACK   64
-#define MAX_ZONES   512
-
 typedef struct {
-    char     name[128];
+    char     name[256];
     uint64_t calls;
     double   total_ms;
     double   max_ms;
 } ZoneStat;
 
 typedef struct {
-    char     name[128];
-    char     args[128];
+    char     name[256];
+    char     args[256];
     uint64_t t0;
 } StackFrame;
 
 typedef struct {
     uint32_t   tid;
-    char       name[64];
-    StackFrame stack[MAX_STACK];
-    int        depth;
-    ZoneStat   zones[MAX_ZONES];
-    int        n_zones;
+    char       name[256];
+    StackFrame *stack;
+    size_t     depth, stack_cap;
+    ZoneStat  *zones;
+    size_t     n_zones, zone_cap;
     uint64_t   events;
 } ThreadState;
 
-static ThreadState g_threads[MAX_THREADS];
-static int         g_nthreads = 0;
+/* A long trace can have far more thread IDs than live workers. */
+static ThreadState *g_threads;
+static size_t g_nthreads, g_thread_cap;
+
+static void *grow(void *data, size_t *cap, size_t stride) {
+    size_t n = *cap ? 2 * *cap : 4;
+    void *p = n <= SIZE_MAX / stride ? realloc(data, n * stride) : NULL;
+    if (!p) {
+        fprintf(stderr, "Cannot allocate trace statistics\n");
+        exit(1);
+    }
+    *cap = n;
+    return p;
+}
 
 static ThreadState *get_thread(uint32_t tid) {
-    for (int i = 0; i < g_nthreads; i++) {
+    for (size_t i = 0; i < g_nthreads; i++) {
         if (g_threads[i].tid == tid) return &g_threads[i];
     }
-    if (g_nthreads >= MAX_THREADS) return NULL;
+    if (g_nthreads == g_thread_cap)
+        g_threads = grow(g_threads, &g_thread_cap, sizeof(*g_threads));
     ThreadState *t = &g_threads[g_nthreads++];
     memset(t, 0, sizeof(*t));
     t->tid = tid;
@@ -54,10 +63,11 @@ static ThreadState *get_thread(uint32_t tid) {
 }
 
 static ZoneStat *get_zone(ThreadState *t, const char *name) {
-    for (int i = 0; i < t->n_zones; i++) {
+    for (size_t i = 0; i < t->n_zones; i++) {
         if (strcmp(t->zones[i].name, name) == 0) return &t->zones[i];
     }
-    if (t->n_zones >= MAX_ZONES) return NULL;
+    if (t->n_zones == t->zone_cap)
+        t->zones = grow(t->zones, &t->zone_cap, sizeof(*t->zones));
     ZoneStat *z = &t->zones[t->n_zones++];
     memset(z, 0, sizeof(*z));
     snprintf(z->name, sizeof(z->name), "%s", name);
@@ -133,35 +143,33 @@ int main(int argc, char **argv) {
         SpallBufferHeader bh;
         memcpy(&bh, buf + pos, sizeof(bh));
         pos += sizeof(bh);
-        if (pos + bh.size > (size_t)fsize) break;
+        if (pos + bh.size > (size_t)fsize) goto malformed;
         size_t chunk_end = pos + bh.size;
         chunks++;
 
         ThreadState *t = get_thread(bh.tid);
-        while (pos < chunk_end && t) {
+        while (pos < chunk_end) {
             uint8_t type = buf[pos];
             if (type == SpallEventType_Begin) {
-                if (pos + sizeof(SpallBeginEvent) > chunk_end) break;
+                if (pos + sizeof(SpallBeginEvent) > chunk_end) goto malformed;
                 SpallBeginEvent ev;
                 memcpy(&ev, buf + pos, sizeof(ev));
                 pos += sizeof(ev);
-                if (pos + ev.name_length + ev.args_length > chunk_end) break;
+                if (pos + ev.name_length + ev.args_length > chunk_end) goto malformed;
                 if (ev.when < t_min) t_min = ev.when;
                 if (ev.when > t_max) t_max = ev.when;
-                if (t->depth < MAX_STACK) {
-                    StackFrame *sf = &t->stack[t->depth++];
-                    size_t nl = ev.name_length < sizeof(sf->name) - 1 ? ev.name_length : sizeof(sf->name) - 1;
-                    size_t al = ev.args_length < sizeof(sf->args) - 1 ? ev.args_length : sizeof(sf->args) - 1;
-                    memcpy(sf->name, buf + pos, nl);
-                    sf->name[nl] = '\0';
-                    memcpy(sf->args, buf + pos + ev.name_length, al);
-                    sf->args[al] = '\0';
-                    sf->t0 = ev.when;
-                }
+                if (t->depth == t->stack_cap)
+                    t->stack = grow(t->stack, &t->stack_cap, sizeof(*t->stack));
+                StackFrame *sf = &t->stack[t->depth++];
+                memcpy(sf->name, buf + pos, ev.name_length);
+                sf->name[ev.name_length] = '\0';
+                memcpy(sf->args, buf + pos + ev.name_length, ev.args_length);
+                sf->args[ev.args_length] = '\0';
+                sf->t0 = ev.when;
                 pos += ev.name_length + ev.args_length;
                 t->events++;
             } else if (type == SpallEventType_End) {
-                if (pos + sizeof(SpallEndEvent) > chunk_end) break;
+                if (pos + sizeof(SpallEndEvent) > chunk_end) goto malformed;
                 SpallEndEvent ev;
                 memcpy(&ev, buf + pos, sizeof(ev));
                 pos += sizeof(ev);
@@ -170,11 +178,9 @@ int main(int argc, char **argv) {
                     StackFrame *sf = &t->stack[--t->depth];
                     double dur_ms = (ev.when >= sf->t0) ? (double)(ev.when - sf->t0) * ts_to_ms : 0.0;
                     ZoneStat *z = get_zone(t, sf->name);
-                    if (z) {
-                        z->calls++;
-                        z->total_ms += dur_ms;
-                        if (dur_ms > z->max_ms) z->max_ms = dur_ms;
-                    }
+                    z->calls++;
+                    z->total_ms += dur_ms;
+                    if (dur_ms > z->max_ms) z->max_ms = dur_ms;
                     if (spike_ms >= 0.0 && dur_ms >= spike_ms &&
                         (!zone_filter || strstr(sf->name, zone_filter))) {
                         double rel_ms = (t_min != UINT64_MAX && sf->t0 >= t_min)
@@ -186,40 +192,41 @@ int main(int argc, char **argv) {
                 }
                 t->events++;
             } else if (type == SpallEventType_NameThread || type == SpallEventType_NameProcess) {
-                if (pos + sizeof(SpallNameContainerEvent) > chunk_end) break;
+                if (pos + sizeof(SpallNameContainerEvent) > chunk_end) goto malformed;
                 SpallNameContainerEvent ev;
                 memcpy(&ev, buf + pos, sizeof(ev));
                 pos += sizeof(ev);
-                if (pos + ev.name_length > chunk_end) break;
+                if (pos + ev.name_length > chunk_end) goto malformed;
                 if (type == SpallEventType_NameThread) {
-                    size_t nl = ev.name_length < sizeof(t->name) - 1 ? ev.name_length : sizeof(t->name) - 1;
-                    memcpy(t->name, buf + pos, nl);
-                    t->name[nl] = '\0';
+                    memcpy(t->name, buf + pos, ev.name_length);
+                    t->name[ev.name_length] = '\0';
                 }
                 pos += ev.name_length;
             } else if (type == SpallEventType_Pad_Skip) {
-                if (pos + sizeof(SpallPadSkipEvent) > chunk_end) break;
+                if (pos + sizeof(SpallPadSkipEvent) > chunk_end) goto malformed;
                 SpallPadSkipEvent ev;
                 memcpy(&ev, buf + pos, sizeof(ev));
-                pos += sizeof(ev) + ev.size;
+                pos += sizeof(ev);
+                if (ev.size > chunk_end - pos) goto malformed;
+                pos += ev.size;
             } else {
-                break;
+                goto malformed;
             }
         }
-        pos = chunk_end;
     }
+    if (pos != (size_t)fsize) goto malformed;
 
     double span_ms = (t_min != UINT64_MAX && t_max >= t_min) ? (double)(t_max - t_min) * ts_to_ms : 0.0;
-    printf("\n=== Spall Trace: %s (%.1f KB, %d chunks, %.1f ms span, %d threads) ===\n",
+    printf("\n=== Spall Trace: %s (%.1f KB, %d chunks, %.1f ms span, %zu threads) ===\n",
            path, (double)fsize / 1024.0, chunks, span_ms, g_nthreads);
 
-    for (int i = 0; i < g_nthreads; i++) {
+    for (size_t i = 0; i < g_nthreads; i++) {
         ThreadState *t = &g_threads[i];
-        qsort(t->zones, (size_t)t->n_zones, sizeof(ZoneStat), cmp_zone_total);
+        if (t->n_zones > 1) qsort(t->zones, t->n_zones, sizeof(ZoneStat), cmp_zone_total);
         printf("\nThread [%s] (tid=%u, %llu events):\n",
                t->name, t->tid, (unsigned long long)t->events);
         printf("  %-30s  %7s  %9s  %8s  %8s\n", "Zone", "Calls", "Total ms", "Avg ms", "Max ms");
-        for (int k = 0; k < t->n_zones; k++) {
+        for (size_t k = 0; k < t->n_zones; k++) {
             ZoneStat *z = &t->zones[k];
             if (zone_filter && !strstr(z->name, zone_filter)) continue;
             printf("  %-30s  %7llu  %9.2f  %8.2f  %8.2f\n",
@@ -228,6 +235,17 @@ int main(int argc, char **argv) {
         }
     }
 
+    int status = 0;
+    goto cleanup;
+malformed:
+    fprintf(stderr, "Malformed or truncated trace at byte %zu\n", pos);
+    status = 1;
+cleanup:
+    for (size_t i = 0; i < g_nthreads; i++) {
+        free(g_threads[i].stack);
+        free(g_threads[i].zones);
+    }
+    free(g_threads);
     free(buf);
-    return 0;
+    return status;
 }

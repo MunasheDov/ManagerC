@@ -99,7 +99,7 @@ int os_proc_run(const char *const *argv, const OsProcOpts *opts, OsProcResult *r
 
     int timeout_ms   = (opts && opts->timeout_ms > 0) ? opts->timeout_ms : 15000;
     size_t max_bytes = (opts && opts->max_bytes > 0)  ? opts->max_bytes  : (8u * 1024u * 1024u);
-    const volatile int *cancel = opts ? opts->cancel_flag : NULL;
+    const McCancel *cancel = opts ? opts->cancel_flag : NULL;
 
     int rfd = -1;
     pid_t pid = spawn_child(argv, opts, &rfd);
@@ -117,7 +117,7 @@ int os_proc_run(const char *const *argv, const OsProcOpts *opts, OsProcResult *r
     int killed = 0;
 
     for (;;) {
-        if (cancel && *cancel) {
+        if (mc_cancelled(cancel)) {
             res->cancelled = 1;
             killed = 1;
             break;
@@ -199,7 +199,7 @@ int os_proc_run_lines(const char *const *argv, const OsProcOpts *opts,
     if (!argv || !argv[0]) return 0;
 
     int timeout_ms = (opts && opts->timeout_ms > 0) ? opts->timeout_ms : 600000; /* 10 min default for introspect */
-    const volatile int *cancel = opts ? opts->cancel_flag : NULL;
+    const McCancel *cancel = opts ? opts->cancel_flag : NULL;
 
     int rfd = -1;
     pid_t pid = spawn_child(argv, opts, &rfd);
@@ -211,7 +211,7 @@ int os_proc_run_lines(const char *const *argv, const OsProcOpts *opts,
     int killed = 0;
 
     for (;;) {
-        if (cancel && *cancel) {
+        if (mc_cancelled(cancel)) {
             killed = 1;
             break;
         }

@@ -13,16 +13,18 @@
  *    SDL_PushEvent(wakeup_event_type).
  */
 
+#include "os_proc.h"
 #include <stdint.h>
 
-typedef void (*WorkFn)(void *job, const volatile int *cancel_flag);
+typedef void (*WorkFn)(void *job, const McCancel *cancel_flag);
 typedef void (*WorkDoneFn)(void *job, int cancelled);
 
 struct WorkPool;
 
 WorkPool *work_pool_create(int num_threads, uint32_t sdl_wakeup_event);
 void      work_pool_set_wakeup_event(WorkPool *wp, uint32_t sdl_wakeup_event);
-void      work_pool_shutdown(WorkPool *wp); /* signals cancel + stops accepting; never joins! */
+/** Relinquish the pool. Drain completed jobs first; never use wp after this call. */
+void      work_pool_shutdown(WorkPool *wp);
 
 /* Cancel all currently queued/running jobs in a lane (e.g. lane 0 = index/layout, lane 1 = git_history, lane 2 = git_diff, lane 3 = blame). */
 uint64_t  work_pool_cancel_lane(WorkPool *wp, int lane);

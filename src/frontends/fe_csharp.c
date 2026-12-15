@@ -149,7 +149,7 @@ typedef struct {
 } CsClass;
 
 typedef struct {
-    char full_name[160];
+    char full_name[192];
     char short_name[96];
     char sig[256];
     uint32_t file_slot;

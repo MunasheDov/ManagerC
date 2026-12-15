@@ -15,7 +15,13 @@ int main(int argc, char **argv) {
     const char *grep = NULL, *fnname = NULL;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--grep") && i + 1 < argc) grep = argv[++i];
-        else if (!strcmp(argv[i], "--fn") && i + 1 < argc) fnname = argv[++i];
+        else if (!strcmp(argv[i], "--fn")) {
+            if (++i == argc) {
+                fprintf(stderr, "mc_dump: --fn requires a name\n");
+                return 2;
+            }
+            fnname = argv[i];
+        }
     }
     CodebaseIndex idx;
     char err[256];
@@ -32,7 +38,11 @@ int main(int argc, char **argv) {
 
     if (fnname) {
         uint32_t fi = core_find_func(&idx, fnname);
-        if (fi == INDEX_INVALID_IDX) { printf("(no function %s)\n", fnname); return 0; }
+        if (fi == INDEX_INVALID_IDX) {
+            fprintf(stderr, "mc_dump: no function %s\n", fnname);
+            core_free(&idx);
+            return 1;
+        }
         const FuncRow *f = &idx.funcs[fi];
         printf("fn %s\n  sig: %s\n  file: %s:%u-%u public=%u static=%u def=%u\n",
                f->name, f->signature, f->file_sid, f->line, f->end_line,
@@ -56,6 +66,7 @@ int main(int argc, char **argv) {
                 printf(" field=%s", idx.fields[ed->field_idx].sid);
             printf("\n");
         }
+        core_free(&idx);
         return 0;
     }
 

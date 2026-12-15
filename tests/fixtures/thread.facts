@@ -1,0 +1,12 @@
+file:thread.c
+fn file:thread.c thrd_create decl
+fn file:thread.c unused static
+fn file:thread.c worker static
+fn file:thread.c main
+fields 1
+struct file:thread.c Shared
+field Shared.value int
+MUTATE worker 6 Shared.value
+CALL main 8 thrd_create
+INDIRECT main 8 worker
+MUTATE main 9 Shared.value

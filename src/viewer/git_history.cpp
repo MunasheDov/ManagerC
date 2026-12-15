@@ -88,7 +88,7 @@ struct GitHistoryJob {
     std::mutex mu;
     std::atomic<bool> running{false};
     std::atomic<bool> completed{false};
-    std::atomic<int>  cancel_flag{0};
+    McCancel cancel_flag{};
     uint64_t gen = 0;
     GitHistoryState result;
 };
@@ -225,7 +225,7 @@ static void blame_worker_loop() {
 struct TlDiffState {
     std::mutex mu;
     std::atomic<uint64_t> gen{0};
-    std::atomic<int> cancel_flag{0};
+    McCancel cancel_flag{};
     std::atomic<bool> completed{false};
     uint64_t done_gen = 0;
     int done_cursor = -1;
@@ -237,7 +237,7 @@ static TlDiffState g_tldiff;
 
 void viewer_stop_timeline_node_diff() {
     g_tldiff.gen.fetch_add(1);
-    g_tldiff.cancel_flag.store(1);
+    mc_cancel_set(&g_tldiff.cancel_flag, 1);
     g_tldiff.completed.store(false);
 }
 
@@ -350,7 +350,7 @@ void viewer_request_timeline_node_diff(ViewerState &st) {
     tl.node_deltas_anchor = anc;
 
     /* Cancel any prior in-flight diff immediately */
-    g_tldiff.cancel_flag.store(1);
+    mc_cancel_set(&g_tldiff.cancel_flag, 1);
     uint64_t my_gen = g_tldiff.gen.fetch_add(1) + 1;
     g_tldiff.completed.store(false);
 
@@ -507,7 +507,7 @@ void viewer_request_timeline_node_diff(ViewerState &st) {
 
     tl.node_deltas_loading = true;
     tl.node_deltas_ready = false;
-    g_tldiff.cancel_flag.store(0);
+    mc_cancel_set(&g_tldiff.cancel_flag, 0);
 
     std::thread([git_root, older_hash, newer_hash, is_root, cur, anc, my_gen,
                  touched_files = std::move(touched_files),
@@ -561,7 +561,7 @@ void viewer_request_timeline_node_diff(ViewerState &st) {
         opts.timeout_ms = 3500;
         opts.max_bytes = 4u * 1024u * 1024u;
         opts.git_safe_env = 1;
-        opts.cancel_flag = (const volatile int *)&g_tldiff.cancel_flag;
+        opts.cancel_flag = &g_tldiff.cancel_flag;
 
         OsProcResult res;
         if (os_proc_run(argv.data(), &opts, &res)) {
@@ -712,7 +712,7 @@ void viewer_stop_git_history() {
     /* Non-blocking cancel: never join worker threads on the UI thread! */
     viewer_stop_timeline_node_diff();
     g_hist_gen.fetch_add(1);
-    g_hist_job.cancel_flag.store(1);
+    mc_cancel_set(&g_hist_job.cancel_flag, 1);
     g_hist_job.completed.store(false);
     {
         std::lock_guard<std::mutex> lk(g_blame.mu);
@@ -931,7 +931,7 @@ void viewer_compute_timeline_stats(const ViewerState &st, int cursor, std::vecto
 void viewer_start_git_history(ViewerState &st, int max_commits) {
     /* Non-blocking cancel of any prior history/blame job (zero .join() on UI thread!) */
     reset_blame_queue_nonblocking();
-    g_hist_job.cancel_flag.store(1);
+    mc_cancel_set(&g_hist_job.cancel_flag, 1);
     g_hist_job.completed.store(false);
 
     st.git_history = GitHistoryState();
@@ -965,7 +965,7 @@ void viewer_start_git_history(ViewerState &st, int max_commits) {
         std::lock_guard<std::mutex> lk(g_hist_job.mu);
         g_hist_job.gen = my_gen;
     }
-    g_hist_job.cancel_flag.store(0);
+    mc_cancel_set(&g_hist_job.cancel_flag, 0);
     g_hist_job.completed.store(false);
     g_hist_job.running.store(true);
     st.git_history.loading = true;
@@ -987,7 +987,7 @@ void viewer_start_git_history(ViewerState &st, int max_commits) {
         base_opts.timeout_ms = 5000;
         base_opts.max_bytes = 64 * 1024;
         base_opts.git_safe_env = 1;
-        base_opts.cancel_flag = reinterpret_cast<const volatile int *>(&g_hist_job.cancel_flag);
+        base_opts.cancel_flag = &g_hist_job.cancel_flag;
 
         /* 1. Find git repo top-level */
         {

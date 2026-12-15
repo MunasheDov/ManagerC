@@ -115,10 +115,10 @@ static int test_work_pool_cancel() {
     for (int i = 0; i < N; i++) {
         CancelJob *j = new CancelJob{ i, &completed, &cancelled_cnt };
         work_pool_submit(wp, WORK_LANE_INDEX, /*cancel_prev=*/1,
-            [](void *vp, const volatile int *cancel) {
+            [](void *vp, const McCancel *cancel) {
                 (void)vp;
                 for (int k = 0; k < 20; k++) {
-                    if (cancel && *cancel) return;
+                    if (mc_cancelled(cancel)) return;
                     usleep(500);
                 }
             },
@@ -148,7 +148,19 @@ static int test_work_pool_cancel() {
     return 0;
 }
 
-int main() {
+int main(int argc, char **argv) {
+    /* Run each intentional fault in its own child. The harness checks the diagnostic. */
+    if (argc == 2) {
+        volatile int n = 1;
+        if (!strcmp(argv[1], "--asan")) {
+            volatile int *a = new int[n];
+            a[n] = 1;
+            delete[] a;
+        } else if (!strcmp(argv[1], "--ubsan")) {
+            n += INT32_MAX;
+        }
+        return 0;
+    }
     if (test_arena_and_strmap() != 0) return 1;
     if (test_os_proc() != 0) return 1;
     if (test_work_pool_cancel() != 0) return 1;

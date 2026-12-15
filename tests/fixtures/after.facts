@@ -1,0 +1,11 @@
+file:clamp.c
+file:after/state.c
+fn file:clamp.c clamp
+fn file:after/state.c update
+fields 2
+struct file:after/state.c State
+field State.count int
+field State.limit int
+MUTATE update 5 State.count
+CALL update 5 clamp
+READ update 6 State.count

@@ -32,7 +32,7 @@ static const char *diff_scope_label(DiffScope sc) {
 struct GitDiffHunk { uint32_t s, e; int del_count; };
 
 static std::string run_git_trim(const std::string &dir, const char *const *argv,
-                                const volatile int *cancel_flag, int timeout_ms = 5000) {
+                                const McCancel *cancel_flag, int timeout_ms = 5000) {
     OsProcOpts opts = {};
     opts.cwd = dir.c_str();
     opts.timeout_ms = timeout_ms;
@@ -64,7 +64,7 @@ static void for_each_line(const char *buf, size_t len, Fn &&cb) {
     }
 }
 
-void viewer_refresh_git_diff_cancellable(ViewerState &st, const volatile int *cancel_flag) {
+void viewer_refresh_git_diff_cancellable(ViewerState &st, const McCancel *cancel_flag) {
     st.file_changed.assign(st.idx.file_count, 0);
     st.node_changed.assign(st.nodes.size(), 0);
     st.node_blast_radius.assign(st.nodes.size(), 0);
@@ -88,7 +88,7 @@ void viewer_refresh_git_diff_cancellable(ViewerState &st, const volatile int *ca
         const char *argv[] = { "git", "--no-optional-locks", "rev-parse", "--show-toplevel", nullptr };
         git_root = run_git_trim(dir, argv, cancel_flag, 3000);
     }
-    if (git_root.empty() || (cancel_flag && *cancel_flag)) return;
+    if (git_root.empty() || (mc_cancelled(cancel_flag))) return;
 
     std::error_code ec;
     fs::path root_p = fs::weakly_canonical(fs::path(git_root), ec);
@@ -155,7 +155,7 @@ void viewer_refresh_git_diff_cancellable(ViewerState &st, const volatile int *ca
             os_proc_free(&res);
         }
     }
-    if (cancel_flag && *cancel_flag) return;
+    if (mc_cancelled(cancel_flag)) return;
 
     /* 2. Unified=0 hunks (skip on partial clones for historical scopes to avoid blob network fetches) */
     bool skip_hunks = st.git_history.is_partial_clone && (st.diff_scope != DiffScope::WorkingTree);
@@ -207,7 +207,7 @@ void viewer_refresh_git_diff_cancellable(ViewerState &st, const volatile int *ca
             os_proc_free(&res);
         }
     }
-    if (cancel_flag && *cancel_flag) return;
+    if (mc_cancelled(cancel_flag)) return;
 
     /* 3. WorkingTree mode: also include untracked files (fast --untracked-files=normal) */
     if (st.diff_scope == DiffScope::WorkingTree) {

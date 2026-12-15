@@ -9,7 +9,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
-#include <atomic>
 
 struct WorkItem {
     int        lane;
@@ -18,7 +17,7 @@ struct WorkItem {
     WorkDoneFn done_fn;
     void      *job_data;
     int        cancelled;
-    std::atomic<int> *cancel_flag; /* owned by WorkItem; freed after done_fn */
+    McCancel cancel_flag;
     WorkItem  *next;
 };
 
@@ -26,10 +25,11 @@ struct WorkPool {
     pthread_mutex_t mu;
     pthread_cond_t  cv;
     int             stopping;
+    int             workers; /* Last detached worker retires a drained pool. */
     uint32_t        sdl_wakeup_event;
 
     uint64_t        lane_gen[WORK_LANE_COUNT];
-    std::atomic<int> *active_cancel[WORK_LANE_COUNT]; /* latest cancel flag per lane */
+    McCancel *active_cancel[WORK_LANE_COUNT]; /* latest cancel flag per lane */
 
     WorkItem       *q_head;
     WorkItem       *q_tail;
@@ -60,22 +60,28 @@ static void *worker_thread_main(void *arg) {
             pthread_cond_wait(&wp->cv, &wp->mu);
         }
         if (wp->stopping) {
+            bool retire = --wp->workers == 0 && !wp->q_head && !wp->done_head;
             pthread_mutex_unlock(&wp->mu);
+            if (retire) {
+                pthread_cond_destroy(&wp->cv);
+                pthread_mutex_destroy(&wp->mu);
+                free(wp);
+            }
             break;
         }
         it = wp->q_head;
         wp->q_head = it->next;
         if (!wp->q_head) wp->q_tail = nullptr;
         it->next = nullptr;
-        int stale = (it->gen != wp->lane_gen[it->lane]) || it->cancel_flag->load();
+        int stale = (it->gen != wp->lane_gen[it->lane]) || mc_cancelled(&it->cancel_flag);
         pthread_mutex_unlock(&wp->mu);
 
         if (!stale && it->run_fn) {
-            it->run_fn(it->job_data, reinterpret_cast<const volatile int *>(it->cancel_flag));
+            it->run_fn(it->job_data, &it->cancel_flag);
         }
 
         pthread_mutex_lock(&wp->mu);
-        it->cancelled = (it->gen != wp->lane_gen[it->lane]) || it->cancel_flag->load() || wp->stopping;
+        it->cancelled = (it->gen != wp->lane_gen[it->lane]) || mc_cancelled(&it->cancel_flag) || wp->stopping;
         if (wp->done_tail) wp->done_tail->next = it;
         else               wp->done_head = it;
         wp->done_tail = it;
@@ -112,6 +118,7 @@ WorkPool *work_pool_create(int num_threads, uint32_t sdl_wakeup_event) {
         wa->worker_idx = i;
         pthread_t th;
         if (pthread_create(&th, nullptr, worker_thread_main, wa) == 0) {
+            wp->workers++;
             pthread_detach(th);
         } else {
             free(wa);
@@ -133,7 +140,7 @@ void work_pool_shutdown(WorkPool *wp) {
     wp->stopping = 1;
     for (int i = 0; i < WORK_LANE_COUNT; i++) {
         wp->lane_gen[i]++;
-        if (wp->active_cancel[i]) wp->active_cancel[i]->store(1);
+        if (wp->active_cancel[i]) mc_cancel_set(wp->active_cancel[i], 1);
     }
     pthread_cond_broadcast(&wp->cv);
     pthread_mutex_unlock(&wp->mu);
@@ -145,7 +152,7 @@ uint64_t work_pool_cancel_lane(WorkPool *wp, int lane) {
     pthread_mutex_lock(&wp->mu);
     wp->lane_gen[lane]++;
     if (wp->active_cancel[lane]) {
-        wp->active_cancel[lane]->store(1);
+        mc_cancel_set(wp->active_cancel[lane], 1);
         wp->active_cancel[lane] = nullptr;
     }
     uint64_t g = wp->lane_gen[lane];
@@ -169,16 +176,15 @@ uint64_t work_pool_submit(WorkPool *wp, int lane, int cancel_prev,
     it->run_fn = run_fn;
     it->done_fn = done_fn;
     it->job_data = job_data;
-    it->cancel_flag = new std::atomic<int>(0);
 
     pthread_mutex_lock(&wp->mu);
     if (cancel_prev) {
         wp->lane_gen[lane]++;
         if (wp->active_cancel[lane]) {
-            wp->active_cancel[lane]->store(1);
+            mc_cancel_set(wp->active_cancel[lane], 1);
         }
     }
-    wp->active_cancel[lane] = it->cancel_flag;
+    wp->active_cancel[lane] = &it->cancel_flag;
     it->gen = wp->lane_gen[lane];
     if (wp->q_tail) wp->q_tail->next = it;
     else            wp->q_head = it;
@@ -205,14 +211,13 @@ int work_pool_drain_ui(WorkPool *wp) {
 
         /* Clear active_cancel pointer if it still points to this completed item. */
         pthread_mutex_lock(&wp->mu);
-        if (wp->active_cancel[it->lane] == it->cancel_flag) {
+        if (wp->active_cancel[it->lane] == &it->cancel_flag) {
             wp->active_cancel[it->lane] = nullptr;
         }
         int stale = it->cancelled || (it->gen != wp->lane_gen[it->lane]);
         pthread_mutex_unlock(&wp->mu);
 
         if (it->done_fn) it->done_fn(it->job_data, stale);
-        delete it->cancel_flag;
         free(it);
         count++;
     }

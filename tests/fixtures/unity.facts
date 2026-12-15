@@ -1,0 +1,9 @@
+file:Meter.cs
+fn file:Meter.cs Meter.Update
+fn file:Meter.cs Meter.Tick
+fields 2
+struct file:Meter.cs Meter
+field Meter.[UnityRefs] "1P 0S 0A: Hud"
+field Meter.score int [SF]
+CALL Meter.Update 9 Meter.Tick
+MUTATE Meter.Tick 14 Meter.score
