@@ -10,7 +10,9 @@
  * - Mutex is ONLY acquired during the rare 256 KB buffer flush or shutdown.
  * - Workers flush and free their own buffers at thread exit.
  */
+#ifndef _WIN32
 #define _GNU_SOURCE
+#endif
 #include "mc_prof.h"
 #include "spall.h"
 
@@ -22,9 +24,19 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <sys/syscall.h>
 #include <time.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <direct.h>
+#include <io.h>
+#else
+#include <sys/syscall.h>
 #include <unistd.h>
+#endif
 
 #define MC_PROF_BUF_BYTES (256 * 1024)
 
@@ -43,7 +55,9 @@ static __thread const char       *t_zone_stack[32];
 static __thread int               t_zone_depth = 0;
 
 static uint32_t mc_get_tid(void) {
-#ifdef SYS_gettid
+#ifdef _WIN32
+    return (uint32_t)GetCurrentThreadId();
+#elif defined(SYS_gettid)
     return (uint32_t)syscall(SYS_gettid);
 #else
     return (uint32_t)(uintptr_t)pthread_self();
@@ -51,9 +65,20 @@ static uint32_t mc_get_tid(void) {
 }
 
 static uint64_t mc_now_ns(void) {
+#ifdef _WIN32
+    static LARGE_INTEGER freq;
+    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER cnt;
+    QueryPerformanceCounter(&cnt);
+    if (freq.QuadPart <= 0) return 0;
+    uint64_t sec = (uint64_t)(cnt.QuadPart / freq.QuadPart);
+    uint64_t rem = (uint64_t)(cnt.QuadPart % freq.QuadPart);
+    return sec * 1000000000ULL + (rem * 1000000000ULL) / (uint64_t)freq.QuadPart;
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+#endif
 }
 
 static SPALL_NOINSTRUMENT bool mc_spall_write(SpallProfile *self, const void *data, size_t length) {
@@ -62,7 +87,12 @@ static SPALL_NOINSTRUMENT bool mc_spall_write(SpallProfile *self, const void *da
     const uint8_t *p = (const uint8_t *)data;
     size_t rem = length;
     while (rem > 0) {
+#ifdef _WIN32
+        int chunk = (rem > 0x7fffffffU) ? 0x7fffffff : (int)rem;
+        int n = _write(g_fd, p, (unsigned int)chunk);
+#else
         ssize_t n = write(g_fd, p, rem);
+#endif
         if (n <= 0) {
             if (n < 0 && errno == EINTR) continue;
             pthread_mutex_unlock(&g_flush_mu);
@@ -77,14 +107,18 @@ static SPALL_NOINSTRUMENT bool mc_spall_write(SpallProfile *self, const void *da
 
 static SPALL_NOINSTRUMENT bool mc_spall_flush(SpallProfile *self) {
     (void)self;
-    return true; /* unbuffered POSIX write() already commits to OS page cache */
+    return true; /* unbuffered OS write() already commits to OS page cache */
 }
 
 static SPALL_NOINSTRUMENT void mc_spall_close(SpallProfile *self) {
     (void)self;
     pthread_mutex_lock(&g_flush_mu);
     if (g_fd >= 0) {
+#ifdef _WIN32
+        _close(g_fd);
+#else
         close(g_fd);
+#endif
         g_fd = -1;
     }
     pthread_mutex_unlock(&g_flush_mu);
@@ -96,10 +130,18 @@ static void mkdir_p_parent(const char *path) {
     if (n == 0 || n >= sizeof(tmp)) return;
     memcpy(tmp, path, n + 1);
     for (char *p = tmp + 1; *p; p++) {
-        if (*p == '/') {
+        if (*p == '/' || *p == '\\') {
+#ifdef _WIN32
+            if (p > tmp && p[-1] == ':') continue;
+            char saved = *p;
+            *p = '\0';
+            _mkdir(tmp);
+            *p = saved;
+#else
             *p = '\0';
             mkdir(tmp, 0755);
             *p = '/';
+#endif
         }
     }
 }
@@ -140,6 +182,19 @@ int mc_prof_init(const char *path) {
     if (path && path[0]) {
         snprintf(g_path, sizeof(g_path), "%s", path);
     } else {
+#ifdef _WIN32
+        const char *base = getenv("LOCALAPPDATA");
+        if (!base || !base[0]) base = getenv("TEMP");
+        if (base && base[0]) {
+            snprintf(g_path, sizeof(g_path), "%s\\managerc\\last_run.spall", base);
+            char prev[512];
+            snprintf(prev, sizeof(prev), "%s\\managerc\\prev_run.spall", base);
+            mkdir_p_parent(g_path);
+            MoveFileExA(g_path, prev, MOVEFILE_REPLACE_EXISTING);
+        } else {
+            snprintf(g_path, sizeof(g_path), "managerc_last_run.spall");
+        }
+#else
         const char *home = getenv("HOME");
         if (home && home[0]) {
             snprintf(g_path, sizeof(g_path), "%s/.local/state/managerc/last_run.spall", home);
@@ -150,13 +205,19 @@ int mc_prof_init(const char *path) {
         } else {
             snprintf(g_path, sizeof(g_path), "/tmp/managerc_last_run.spall");
         }
+#endif
     }
     mkdir_p_parent(g_path);
 
+#ifdef _WIN32
+    g_fd = _open(g_path, _O_WRONLY | _O_CREAT | _O_TRUNC | _O_APPEND | _O_BINARY, _S_IREAD | _S_IWRITE);
+    if (g_fd < 0) return 0;
+    g_pid = (uint32_t)GetCurrentProcessId();
+#else
     g_fd = open(g_path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
     if (g_fd < 0) return 0;
-
-    g_pid      = (uint32_t)getpid();
+    g_pid = (uint32_t)getpid();
+#endif
 
     if (!spall_init_callbacks(1.0, mc_spall_write, mc_spall_flush, mc_spall_close, NULL, &g_spall)) {
         return 0;
@@ -223,7 +284,11 @@ void mc_prof_emergency_flush(void) {
     hdr.tid      = s->tid;
     hdr.first_ts = s->first_ts;
     memcpy(s->data, &hdr, sizeof(hdr));
+#ifdef _WIN32
+    int unused = _write(g_fd, s->data, (unsigned int)s->head);
+#else
     ssize_t unused = write(g_fd, s->data, s->head);
+#endif
     (void)unused;
     s->head = sizeof(SpallBufferHeader);
 }

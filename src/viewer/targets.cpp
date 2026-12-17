@@ -191,7 +191,7 @@ void viewer_discover_targets(ViewerState &st) {
     if (fs::exists(mk)) {
         McMappedFile mf;
         std::vector<std::string> raw_lines;
-        if (mc_mmap_open(mk.c_str(), &mf)) {
+        if (mc_mmap_open(mk.string().c_str(), &mf)) {
             const char *cur = mf.data;
             const char *end = mf.data + mf.size;
             const char *lp = nullptr;

@@ -11,6 +11,7 @@
 #include <coz.h>
 #endif
 #include <ctime>
+#define SDL_MAIN_HANDLED
 #include <SDL.h>
 #include <SDL_opengl.h>
 #include <algorithm>
@@ -128,8 +129,13 @@ static bool build_introspect_argv(const char *argv0, const std::string &dir_str,
     out_argv.clear();
     fs::path dir = fs::weakly_canonical(fs::path(dir_str));
     fs::path exe_dir = fs::weakly_canonical(fs::path(argv0)).parent_path();
+#ifdef _WIN32
+    fs::path introspect_bin = exe_dir / "introspect.exe";
+    if (!fs::exists(introspect_bin)) introspect_bin = "introspect.exe";
+#else
     fs::path introspect_bin = exe_dir / "introspect";
     if (!fs::exists(introspect_bin)) introspect_bin = "introspect";
+#endif
 
     out_total_tus = 0;
     fs::path cc_json = dir / "compile_commands.json";
@@ -160,7 +166,7 @@ static bool build_introspect_argv(const char *argv0, const std::string &dir_str,
     }
     if (src_files.empty()) src_files = std::move(h_files);
     if (src_files.empty()) {
-        fprintf(stderr, "viewer: no supported source files found in '%s'\n", dir.c_str());
+        fprintf(stderr, "viewer: no supported source files found in '%s'\n", dir.string().c_str());
         return false;
     }
     out_total_tus = (int)src_files.size();
@@ -217,7 +223,7 @@ static bool index_directory_sync(const char *argv0, const std::string &dir_str, 
     cargv.reserve(args.size() + 1);
     for (const auto &a : args) cargv.push_back(a.c_str());
     cargv.push_back(nullptr);
-    printf("viewer: indexing %s ...\n", dir.c_str());
+    printf("viewer: indexing %s ...\n", dir.string().c_str());
     int rc = -1;
     OsProcOpts opts = {};
     opts.timeout_ms = 600000;
@@ -925,12 +931,24 @@ int main(int argc, char **argv) {
 
     /* Bake 4 discrete crisp UI font sizes (11, 14, 18, 24px) + crisp monospace code font */
     const char *ui_fonts[] = {
+#ifdef _WIN32
+        "C:/Windows/Fonts/segoeui.ttf",
+        "C:/Windows/Fonts/arial.ttf",
+        "C:/Windows/Fonts/tahoma.ttf",
+        "C:/Windows/Fonts/LiberationSans-Regular.ttf",
+#endif
         "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
         "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         nullptr
     };
     const char *mono_fonts[] = {
+#ifdef _WIN32
+        "C:/Windows/Fonts/consola.ttf",
+        "C:/Windows/Fonts/lucon.ttf",
+        "C:/Windows/Fonts/cour.ttf",
+        "C:/Windows/Fonts/LiberationMono-Regular.ttf",
+#endif
         "/usr/share/fonts/truetype/ubuntu/UbuntuMono-R.ttf",
         "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
@@ -964,7 +982,7 @@ int main(int argc, char **argv) {
     FILE *spikes = nullptr;
     if (*mc_prof_path()) {
         fs::path log = fs::path(mc_prof_path()).parent_path() / "last_spikes.txt";
-        spikes = fopen(log.c_str(), "w");
+        spikes = fopen(log.string().c_str(), "w");
         if (!spikes) perror("last_spikes.txt");
     }
     int exit_code = 0;

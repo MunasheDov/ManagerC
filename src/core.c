@@ -6,10 +6,17 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#endif
 #include "core.h"
 #include "marshal.h"
 
@@ -214,6 +221,21 @@ int core_load_index(const char *path, CodebaseIndex *out, char *errmsg, size_t e
 
 /** Replacing the name rather than truncating the file protects active readers. */
 static int publish_index(MarshalHandleHeader *h, const char *path) {
+#ifdef _WIN32
+    static volatile LONG s_seq = 0;
+    LONG seq = InterlockedIncrement(&s_seq);
+    size_t n = strlen(path) + 48;
+    char *tmp = (char *)malloc(n);
+    if (!tmp) return 0;
+    snprintf(tmp, n, "%s.%lu.%ld.tmp", path, (unsigned long)GetCurrentProcessId(), (long)seq);
+    FILE *f = fopen(tmp, "wb");
+    int ok = f && marshal_handle_write_to_handle(h, f);
+    if (f && fclose(f) != 0) ok = 0;
+    if (ok) ok = MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING) != 0;
+    if (!ok) DeleteFileA(tmp);
+    free(tmp);
+    return ok;
+#else
     size_t n = strlen(path) + sizeof ".XXXXXX";
     char *tmp = malloc(n);
     if (!tmp) return 0;
@@ -227,6 +249,7 @@ static int publish_index(MarshalHandleHeader *h, const char *path) {
     if (!ok && fd >= 0) unlink(tmp);
     free(tmp);
     return ok;
+#endif
 }
 
 int core_write_index(const char *path, const CodebaseIndex *idx, char *errmsg, size_t ecap) {
@@ -594,6 +617,23 @@ long core_estimate_tokens(const char *text) {
 }
 
 int core_clipboard_copy(const char *text) {
+#ifdef _WIN32
+    if (!text) return 0;
+    size_t len = strlen(text) + 1;
+    if (!OpenClipboard(NULL)) return 0;
+    EmptyClipboard();
+    HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, len);
+    if (!hmem) { CloseClipboard(); return 0; }
+    void *dst = GlobalLock(hmem);
+    if (dst) {
+        memcpy(dst, text, len);
+        GlobalUnlock(hmem);
+    }
+    int ok = SetClipboardData(CF_TEXT, hmem) != NULL;
+    if (!ok) GlobalFree(hmem);
+    CloseClipboard();
+    return ok;
+#else
     /* Try common clipboard tools in order; first success wins. */
     static const char *cmds[] = {
         "wl-copy", "xclip -selection clipboard", "xsel --clipboard --input", "pbcopy", NULL
@@ -612,6 +652,7 @@ int core_clipboard_copy(const char *text) {
     }
     unlink(tmpl);
     return 0;
+#endif
 }
 
 /* ------------------------------------------------------------------ */
@@ -623,6 +664,40 @@ int mc_mmap_open(const char *path, McMappedFile *out) {
     memset(out, 0, sizeof(*out));
     if (!path || !path[0]) return 0;
 
+#ifdef _WIN32
+    HANDLE hf = CreateFileA(path, GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return 0;
+    BY_HANDLE_FILE_INFORMATION info;
+    if (!GetFileInformationByHandle(hf, &info) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        CloseHandle(hf);
+        return 0;
+    }
+    LARGE_INTEGER fsz;
+    if (!GetFileSizeEx(hf, &fsz)) {
+        CloseHandle(hf);
+        return 0;
+    }
+    if (fsz.QuadPart <= 0) {
+        CloseHandle(hf);
+        out->data = "";
+        out->size = 0;
+        out->is_mmap = 0;
+        return 1;
+    }
+    HANDLE hm = CreateFileMappingA(hf, NULL, PAGE_READONLY, 0, 0, NULL);
+    CloseHandle(hf);
+    if (!hm) return 0;
+    void *addr = MapViewOfFile(hm, FILE_MAP_READ, 0, 0, 0);
+    CloseHandle(hm);
+    if (!addr) return 0;
+    out->data = (const char *)addr;
+    out->size = (size_t)fsz.QuadPart;
+    out->is_mmap = 1;
+    return 1;
+#else
     int fd = open(path, O_RDONLY);
     if (fd < 0) return 0;
 
@@ -649,12 +724,17 @@ int mc_mmap_open(const char *path, McMappedFile *out) {
     out->size = sz;
     out->is_mmap = 1;
     return 1;
+#endif
 }
 
 void mc_mmap_close(McMappedFile *mf) {
     if (!mf) return;
     if (mf->is_mmap && mf->data && mf->size > 0) {
+#ifdef _WIN32
+        UnmapViewOfFile(mf->data);
+#else
         munmap((void *)mf->data, mf->size);
+#endif
     }
     memset(mf, 0, sizeof(*mf));
 }

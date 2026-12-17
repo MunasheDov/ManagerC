@@ -31,11 +31,23 @@
 #include <stdarg.h>
 #include <stdint.h>
 #include <time.h>
-#include <unistd.h>
 #include <pthread.h>
 #include <limits.h>
-#include <libgen.h>
 #include <sys/stat.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <direct.h>
+#include <io.h>
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+#else
+#include <unistd.h>
+#include <libgen.h>
+#endif
 #include <clang-c/Index.h>
 #include "core.h"
 #include "frontend.h"
@@ -48,7 +60,33 @@
 static void *xmalloc(size_t n) { void *p = malloc(n ? n : 1); if (!p) { fprintf(stderr, "introspect: out of memory\n"); exit(1); } return p; }
 static void *xrealloc(void *p, size_t n) { void *q = realloc(p, n ? n : 1); if (!q) { fprintf(stderr, "introspect: out of memory\n"); exit(1); } return q; }
 static char *xstrdup(const char *s) { char *p = strdup(s ? s : ""); if (!p) { fprintf(stderr, "introspect: out of memory\n"); exit(1); } return p; }
-static char *xstrndup(const char *s, size_t n) { char *p = strndup(s, n); if (!p) { fprintf(stderr, "introspect: out of memory\n"); exit(1); } return p; }
+static char *xstrndup(const char *s, size_t n) {
+    if (!s) s = "";
+    size_t len = 0;
+    while (len < n && s[len]) len++;
+    char *p = (char *)malloc(len + 1);
+    if (!p) { fprintf(stderr, "introspect: out of memory\n"); exit(1); }
+    if (len) memcpy(p, s, len);
+    p[len] = '\0';
+    return p;
+}
+
+static void stat_mtime_parts(const struct stat *st, int64_t *sec, int64_t *nsec) {
+#ifdef _WIN32
+    *sec = (int64_t)st->st_mtime;
+    *nsec = 0;
+#else
+    *sec = (int64_t)st->st_mtim.tv_sec;
+    *nsec = (int64_t)st->st_mtim.tv_nsec;
+#endif
+}
+
+static void normalize_slashes(char *s) {
+    if (!s) return;
+    for (char *p = s; *p; p++) {
+        if (*p == '\\') *p = '/';
+    }
+}
 
 static void copy_trunc(char *dst, size_t cap, const char *src) {
     if (!src) src = "";
@@ -114,8 +152,21 @@ static const McMappedLines *read_file_lines_cached(const char *path) {
     return res;
 }
 
-/* Canonical absolute path (realpath, falling back to cwd-join). */
+/* Canonical absolute path (realpath/_fullpath, falling back to cwd-join). */
 static char *canon_path(const char *path, const char *base_dir) {
+#ifdef _WIN32
+    char joined[PATH_MAX];
+    int is_abs = (path[0] == '/' || path[0] == '\\' ||
+                  (isalpha((unsigned char)path[0]) && path[1] == ':'));
+    if (is_abs || !base_dir || !base_dir[0])
+        snprintf(joined, sizeof(joined), "%s", path);
+    else
+        snprintf(joined, sizeof(joined), "%s/%s", base_dir, path);
+    char full[PATH_MAX];
+    char *out = _fullpath(full, joined, sizeof(full)) ? xstrdup(full) : xstrdup(joined);
+    normalize_slashes(out);
+    return out;
+#else
     char *rp = realpath(path, NULL);
     if (rp) return rp;
     char joined[PATH_MAX];
@@ -141,6 +192,7 @@ static char *canon_path(const char *path, const char *base_dir) {
     }
     free(taildup);
     return out;
+#endif
 }
 
 static int has_suffix(const char *s, const char *suf) {
@@ -511,6 +563,7 @@ static void loc_of(CXCursor cur, LocInfo *li) {
     if (f) {
         CXString fs = clang_getFileName(f);
         li->file = xstrdup(clang_getCString(fs));
+        normalize_slashes(li->file);
         clang_disposeString(fs);
     } else {
         li->file = xstrdup("");
@@ -523,6 +576,7 @@ static void loc_of_loc(CXSourceLocation loc, LocInfo *li) {
     if (f) {
         CXString fn = clang_getFileName(f);
         li->file = xstrdup(clang_getCString(fn) ? clang_getCString(fn) : "");
+        normalize_slashes(li->file);
         clang_disposeString(fn);
     } else {
         li->file = xstrdup("");
@@ -1075,11 +1129,20 @@ typedef struct {
     int    last_skip_val;
 } AstCtx;
 
+static int path_has_prefix(const char *path, const char *prefix, size_t n) {
+#ifdef _WIN32
+    if (_strnicmp(path, prefix, n) != 0) return 0;
+#else
+    if (strncmp(path, prefix, n) != 0) return 0;
+#endif
+    return path[n] == '/' || path[n] == '\0';
+}
+
 /* Relative-or-absolute display path for a canonical file path. */
 static void make_rel(const char *src_root, const char *canon, char *out, size_t cap) {
     if (src_root && src_root[0]) {
         size_t n = strlen(src_root);
-        if (!strncmp(canon, src_root, n) && canon[n] == '/') {
+        if (path_has_prefix(canon, src_root, n) && canon[n] == '/') {
             copy_trunc(out, cap, canon + n + 1);
             return;
         }
@@ -1093,11 +1156,17 @@ static int is_system_path(const char *path) {
     if (!strncmp(path, "/usr/include/", 13)) return 1;
     if (!strncmp(path, "/usr/lib/llvm", 13)) return 1;
     if (!strncmp(path, "/usr/lib/clang/", 15)) return 1;
+    if (strstr(path, "/lib/clang/") != NULL) return 1;
     if (strstr(path, "/clang/14.") != NULL) return 1;
     if (strstr(path, "/11.4.0/include/") != NULL) return 1;
     /* Compiler-versioned glibc: /usr/lib/gcc/x86_64-linux-gnu/11/include/... */
     if (!strncmp(path, "/usr/lib/gcc/", 13)) return 1;
     if (strstr(path, "/x86_64-linux-gnu/bits/") != NULL) return 1;
+#ifdef _WIN32
+    if (strstr(path, "/Windows Kits/") != NULL) return 1;
+    if (strstr(path, "/Microsoft Visual Studio/") != NULL) return 1;
+    if (strstr(path, "/mingw64/include/") != NULL || strstr(path, "/ucrt64/include/") != NULL) return 1;
+#endif
     return 0;
 }
 
@@ -1109,7 +1178,7 @@ static int is_vendored_path(const char *path) {
     const char *check = path;
     if (g_src_root[0]) {
         size_t rl = strlen(g_src_root);
-        if (!strncmp(path, g_src_root, rl) && (path[rl] == '/' || path[rl] == '\0')) {
+        if (path_has_prefix(path, g_src_root, rl)) {
             check = (path[rl] == '/') ? (path + rl + 1) : "";
         }
     }
@@ -2208,10 +2277,15 @@ static int tucache_load(const char *cache_path, Builder *out_b) {
         p += rec.path_len;
 
         struct stat st;
-        if (stat(dpath, &st) != 0 ||
-            (int64_t)st.st_size != rec.size ||
-            (int64_t)st.st_mtim.tv_sec != rec.mtime_sec ||
-            (int64_t)st.st_mtim.tv_nsec != rec.mtime_nsec) {
+        int64_t m_sec = 0, m_nsec = 0;
+        if (stat(dpath, &st) != 0) {
+            mc_mmap_close(&mf);
+            return 0;
+        }
+        stat_mtime_parts(&st, &m_sec, &m_nsec);
+        if ((int64_t)st.st_size != rec.size ||
+            m_sec != rec.mtime_sec ||
+            m_nsec != rec.mtime_nsec) {
             mc_mmap_close(&mf);
             return 0;
         }
@@ -2256,7 +2330,11 @@ static void tucache_save(const char *cache_path, uint32_t job_idx,
                          const DepList *deps, const Builder *b) {
     if (!cache_path || !cache_path[0]) return;
     char tmp_path[PATH_MAX + 48];
+#ifdef _WIN32
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%lu.%u", cache_path, (unsigned long)GetCurrentProcessId(), job_idx);
+#else
     snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld.%u", cache_path, (long)getpid(), job_idx);
+#endif
     FILE *f = fopen(tmp_path, "wb");
     if (!f) return;
 
@@ -2273,8 +2351,7 @@ static void tucache_save(const char *cache_path, uint32_t job_idx,
     for (uint32_t i = 0; i < deps->n; i++) {
         struct stat st;
         if (stat(deps->paths[i], &st) != 0) continue;
-        recs[nvalid].mtime_sec  = (int64_t)st.st_mtim.tv_sec;
-        recs[nvalid].mtime_nsec = (int64_t)st.st_mtim.tv_nsec;
+        stat_mtime_parts(&st, &recs[nvalid].mtime_sec, &recs[nvalid].mtime_nsec);
         recs[nvalid].size       = (int64_t)st.st_size;
         recs[nvalid].path_len   = (uint32_t)strlen(deps->paths[i]);
         valid_idx[nvalid] = i;
@@ -2312,8 +2389,16 @@ static void tucache_save(const char *cache_path, uint32_t job_idx,
     fclose(f);
     free(recs);
     free(valid_idx);
+#ifdef _WIN32
+    if (ok) {
+        if (!MoveFileExA(tmp_path, cache_path, MOVEFILE_REPLACE_EXISTING)) DeleteFileA(tmp_path);
+    } else {
+        DeleteFileA(tmp_path);
+    }
+#else
     if (ok) rename(tmp_path, cache_path);
     else    unlink(tmp_path);
+#endif
 }
 
 typedef struct {
@@ -2324,6 +2409,7 @@ typedef struct {
     Builder local_b;
     int ok;
     int cache_hit;
+    int parse_err;
 } ParseJob;
 
 typedef struct {
@@ -2367,7 +2453,7 @@ static void *parse_worker(void *arg) {
             enum CXErrorCode pec = clang_parseTranslationUnit2(
                 cx_index, job->canon, job->clang_argv, (int)job->nf_args, NULL, 0,
                 CXTranslationUnit_None, &tu);
-            (void)pec;
+            job->parse_err = (int)pec;
 
             if (tu) {
                 AstCtx ac; memset(&ac, 0, sizeof(ac));
@@ -2759,9 +2845,64 @@ int main(int argc, char **argv) {
             }
             nf_args = w;
         }
-        const char **clang_argv = xmalloc((nf_args + 1) * sizeof(char *));
-        for (uint32_t r = 0; r < nf_args; r++) clang_argv[r] = fargs[r];
-        clang_argv[nf_args] = NULL;
+        const char **clang_argv = xmalloc((nf_args + 5) * sizeof(char *));
+        uint32_t ca = 0;
+        int has_res_dir = 0;
+        for (uint32_t r = 0; r < nf_args; r++) {
+            clang_argv[ca++] = fargs[r];
+            if (!strcmp(fargs[r], "-resource-dir")) has_res_dir = 1;
+        }
+#ifdef _WIN32
+        static char s_res_dir[PATH_MAX] = {0};
+        static char s_res_inc[PATH_MAX] = {0};
+        static int s_res_checked = 0;
+        if (!s_res_checked) {
+            s_res_checked = 1;
+            char exe_p[PATH_MAX];
+            if (GetModuleFileNameA(NULL, exe_p, sizeof(exe_p)) > 0) {
+                normalize_slashes(exe_p);
+                char *sl = strrchr(exe_p, '/');
+                if (sl) *sl = '\0';
+                const char *bases[2] = { exe_p, NULL };
+                char parent[PATH_MAX];
+                snprintf(parent, sizeof(parent), "%s", exe_p);
+                char *psl = strrchr(parent, '/');
+                if (psl) { *psl = '\0'; bases[1] = parent; }
+                for (int bi = 0; bi < 2 && !s_res_dir[0]; bi++) {
+                    if (!bases[bi]) continue;
+                    char glob[PATH_MAX];
+                    snprintf(glob, sizeof(glob), "%s/lib/clang/*", bases[bi]);
+                    WIN32_FIND_DATAA fd;
+                    HANDLE fh = FindFirstFileA(glob, &fd);
+                    if (fh != INVALID_HANDLE_VALUE) {
+                        do {
+                            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && fd.cFileName[0] != '.') {
+                                char probe[PATH_MAX];
+                                snprintf(probe, sizeof(probe), "%s/lib/clang/%s/include/stdint.h", bases[bi], fd.cFileName);
+                                struct stat stp;
+                                if (stat(probe, &stp) == 0) {
+                                    snprintf(s_res_dir, sizeof(s_res_dir), "%s/lib/clang/%s", bases[bi], fd.cFileName);
+                                    snprintf(s_res_inc, sizeof(s_res_inc), "%s/lib/clang/%s/include", bases[bi], fd.cFileName);
+                                    break;
+                                }
+                            }
+                        } while (FindNextFileA(fh, &fd));
+                        FindClose(fh);
+                    }
+                }
+            }
+        }
+        if (!has_res_dir && s_res_dir[0]) {
+            clang_argv[ca++] = "-resource-dir";
+            clang_argv[ca++] = s_res_dir;
+            clang_argv[ca++] = "-isystem";
+            clang_argv[ca++] = s_res_inc;
+        }
+#else
+        (void)has_res_dir;
+#endif
+        clang_argv[ca] = NULL;
+        nf_args = ca;
 
         jobs[njobs].canon = canon;
         jobs[njobs].fargs = fargs;
@@ -2771,7 +2912,13 @@ int main(int argc, char **argv) {
     }
 
     /* Stream parse -> walk -> dispose -> cache in parallel across worker threads. */
+#ifdef _WIN32
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    long ncpu = (long)si.dwNumberOfProcessors;
+#else
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
     uint32_t nworkers = (ncpu > 1) ? (uint32_t)ncpu : 1u;
     if (nworkers > 8u) nworkers = 8u;
     if (nworkers > njobs) nworkers = njobs;
@@ -2781,9 +2928,20 @@ int main(int argc, char **argv) {
     int use_cache = (getenv("MC_NO_CACHE") == NULL || getenv("MC_NO_CACHE")[0] == '\0' || getenv("MC_NO_CACHE")[0] == '0');
     if (use_cache && out_path && out_path[0]) {
         char *out_dup = xstrdup(out_path);
-        char *odir = dirname(out_dup);
-        snprintf(cache_dir, sizeof(cache_dir), "%s/.managerc_tucache", odir ? odir : ".");
+        normalize_slashes(out_dup);
+        char *last_sep = strrchr(out_dup, '/');
+        const char *odir = ".";
+        if (last_sep) {
+            if (last_sep == out_dup) out_dup[1] = '\0';
+            else *last_sep = '\0';
+            odir = out_dup;
+        }
+        snprintf(cache_dir, sizeof(cache_dir), "%s/.managerc_tucache", odir);
+#ifdef _WIN32
+        _mkdir(cache_dir);
+#else
         mkdir(cache_dir, 0755);
+#endif
         free(out_dup);
     }
 
@@ -2791,7 +2949,7 @@ int main(int argc, char **argv) {
     memset(&pool, 0, sizeof(pool));
     pool.jobs = jobs;
     pool.njobs = njobs;
-    pool.src_root = src_root ? src_root : "";
+    pool.src_root = g_src_root[0] ? g_src_root : (src_root ? src_root : "");
     pool.cache_dir = cache_dir;
     pool.use_cache = use_cache;
     pthread_mutex_init(&pool.mu, NULL);
@@ -2817,7 +2975,7 @@ int main(int argc, char **argv) {
         free(job->fargs);
         free(job->clang_argv);
         if (!job->ok) {
-            fprintf(stderr, "introspect: warning: failed to parse %s\n", job->canon);
+            fprintf(stderr, "introspect: warning: failed to parse %s (CXError=%d)\n", job->canon, job->parse_err);
             builder_free(&job->local_b);
             free(job->canon);
             continue;

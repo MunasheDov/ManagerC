@@ -18,7 +18,15 @@
 #include <stdlib.h>
 #include <stdio.h>
 
-#ifdef __linux__
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#elif defined(__linux__)
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -75,7 +83,15 @@ typedef struct McArena {
 } McArena;
 
 static inline iz mc_os_page_size(void) {
-#ifdef __linux__
+#ifdef _WIN32
+    static iz cached = 0;
+    if (!cached) {
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        cached = (si.dwPageSize > 0) ? (iz)si.dwPageSize : 4096;
+    }
+    return cached;
+#elif defined(__linux__)
     static iz cached = 0;
     if (!cached) {
         long ps = sysconf(_SC_PAGESIZE);
@@ -93,7 +109,15 @@ static inline McArena mc_arena_init(iz reserve_bytes) {
     if (reserve_bytes <= 0) reserve_bytes = 64 * 1024 * 1024;
     iz page = mc_os_page_size();
     reserve_bytes = (iz)MC_ALIGN_UP((uz)reserve_bytes, (uz)page);
-#ifdef __linux__
+#ifdef _WIN32
+    void *p = VirtualAlloc(NULL, (SIZE_T)reserve_bytes, MEM_RESERVE, PAGE_NOACCESS);
+    if (!p) {
+        fprintf(stderr, "mc_arena_init: VirtualAlloc reserve %td bytes failed\n", reserve_bytes);
+        abort();
+    }
+    a.base = (u8 *)p;
+    a.reserved = reserve_bytes;
+#elif defined(__linux__)
     void *p = mmap(NULL, (size_t)reserve_bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (p == MAP_FAILED) {
         fprintf(stderr, "mc_arena_init: mmap reserve %td bytes failed\n", reserve_bytes);
@@ -121,7 +145,17 @@ static inline void mc_arena_run_dtors(McArena *a) {
 static inline void mc_arena_reset(McArena *a) {
     if (!a || !a->base) return;
     mc_arena_run_dtors(a);
-#ifdef __linux__
+#ifdef _WIN32
+    iz keep = 256 * 1024;
+    if (a->committed > keep) {
+        iz page = mc_os_page_size();
+        iz keep_aligned = (iz)MC_ALIGN_UP((uz)keep, (uz)page);
+        if (a->committed > keep_aligned) {
+            VirtualFree(a->base + keep_aligned, (SIZE_T)(a->committed - keep_aligned), MEM_DECOMMIT);
+            a->committed = keep_aligned;
+        }
+    }
+#elif defined(__linux__)
     /* Release physical pages above a 256 KB warm floor so repeated resets stay fast & lean. */
     iz keep = 256 * 1024;
     if (a->committed > keep) {
@@ -139,7 +173,9 @@ static inline void mc_arena_reset(McArena *a) {
 static inline void mc_arena_free(McArena *a) {
     if (!a || !a->base) return;
     mc_arena_run_dtors(a);
-#ifdef __linux__
+#ifdef _WIN32
+    VirtualFree(a->base, 0, MEM_RELEASE);
+#elif defined(__linux__)
     munmap(a->base, (size_t)a->reserved);
 #else
     free(a->base);
@@ -157,7 +193,16 @@ static inline void *mc_arena_alloc_aligned(McArena *a, iz size, iz align) {
         abort();
     }
     if (end > a->committed) {
-#ifdef __linux__
+#ifdef _WIN32
+        iz chunk = 64 * 1024;
+        iz new_commit = (iz)MC_ALIGN_UP((uz)end, (uz)chunk);
+        if (new_commit > a->reserved) new_commit = a->reserved;
+        if (!VirtualAlloc(a->base + a->committed, (SIZE_T)(new_commit - a->committed), MEM_COMMIT, PAGE_READWRITE)) {
+            fprintf(stderr, "mc_arena_alloc: VirtualAlloc commit failed\n");
+            abort();
+        }
+        a->committed = new_commit;
+#elif defined(__linux__)
         iz chunk = 64 * 1024;
         iz new_commit = (iz)MC_ALIGN_UP((uz)end, (uz)chunk);
         if (new_commit > a->reserved) new_commit = a->reserved;

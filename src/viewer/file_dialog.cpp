@@ -24,6 +24,12 @@ static constexpr size_t MAX_RECENTS = 16;
 /* ---------- Recent projects persistence ---------- */
 
 static fs::path recents_file_path() {
+#ifdef _WIN32
+    const char *appdata = std::getenv("LOCALAPPDATA");
+    if (appdata && appdata[0]) return fs::path(appdata) / "managerc" / "recent.txt";
+    const char *profile = std::getenv("USERPROFILE");
+    if (profile && profile[0]) return fs::path(profile) / ".config" / "managerc" / "recent.txt";
+#endif
     const char *xdg = std::getenv("XDG_CONFIG_HOME");
     if (xdg && xdg[0]) return fs::path(xdg) / "managerc" / "recent.txt";
     const char *home = std::getenv("HOME");
@@ -35,7 +41,7 @@ void viewer_load_recents(ViewerState &st) {
     st.recent_paths.clear();
     fs::path p = recents_file_path();
     McMappedFile mf;
-    if (!mc_mmap_open(p.c_str(), &mf)) return;
+    if (!mc_mmap_open(p.string().c_str(), &mf)) return;
     const char *cur = mf.data;
     const char *end = mf.data + mf.size;
     const char *lp = nullptr;

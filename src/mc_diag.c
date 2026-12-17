@@ -1,18 +1,103 @@
 /*
  * src/mc_diag.c — Crash & force-close stacktrace handler + Spall flush.
  */
+#ifndef _WIN32
 #define _GNU_SOURCE
+#endif
 #include "mc_diag.h"
 #include "mc_prof.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <direct.h>
+
+static char g_app_name[64]    = "managerc";
+static char g_crash_path[512] = "managerc_last_crash.txt";
+static char g_ctx_str[256]    = "";
+
+static void mkdir_p_win(const char *path) {
+    char tmp[512];
+    size_t n = strlen(path);
+    if (n == 0 || n >= sizeof(tmp)) return;
+    memcpy(tmp, path, n + 1);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/' || *p == '\\') {
+            if (p > tmp && p[-1] == ':') continue;
+            char saved = *p;
+            *p = '\0';
+            _mkdir(tmp);
+            *p = saved;
+        }
+    }
+    _mkdir(tmp);
+}
+
+static LONG WINAPI mc_win_exception_filter(EXCEPTION_POINTERS *ep) {
+    mc_prof_emergency_flush();
+
+    void *frames[48];
+    USHORT nframes = CaptureStackBackTrace(0, 48, frames, NULL);
+    DWORD code = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionCode : 0;
+    const char *zone = mc_prof_current_zone();
+    const char *ppath = mc_prof_path();
+
+    FILE *outs[2];
+    outs[0] = stderr;
+    outs[1] = fopen(g_crash_path, "wb");
+
+    for (int i = 0; i < 2; i++) {
+        FILE *f = outs[i];
+        if (!f) continue;
+        fprintf(f, "\n=== %s EXCEPTION 0x%08lx ===\n", g_app_name, (unsigned long)code);
+        if (zone && zone[0]) fprintf(f, "Active zone: %s\n", zone);
+        if (g_ctx_str[0])    fprintf(f, "Context:     %s\n", g_ctx_str);
+        if (ppath && ppath[0]) fprintf(f, "Spall trace: %s\n", ppath);
+        fprintf(f, "--- Raw stack frames ---\n");
+        for (USHORT k = 0; k < nframes; k++) {
+            fprintf(f, "  #%02u: %p\n", (unsigned)k, frames[k]);
+        }
+        fprintf(f, "--- End stacktrace (%u frames) ---\n", (unsigned)nframes);
+        fflush(f);
+    }
+    if (outs[1]) fclose(outs[1]);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+void mc_diag_install(const char *app_name) {
+    if (app_name && app_name[0]) {
+        snprintf(g_app_name, sizeof(g_app_name), "%s", app_name);
+    }
+    const char *base = getenv("LOCALAPPDATA");
+    if (!base || !base[0]) base = getenv("TEMP");
+    if (base && base[0]) {
+        char dir[480];
+        snprintf(dir, sizeof(dir), "%s\\managerc", base);
+        mkdir_p_win(dir);
+        snprintf(g_crash_path, sizeof(g_crash_path), "%s\\last_crash.txt", dir);
+    }
+    SetUnhandledExceptionFilter(mc_win_exception_filter);
+}
+
+void mc_diag_set_context(const char *ctx_str) {
+    if (!ctx_str) { g_ctx_str[0] = '\0'; return; }
+    snprintf(g_ctx_str, sizeof(g_ctx_str), "%s", ctx_str);
+}
+
+#else /* POSIX / Linux */
 
 #include <execinfo.h>
 #include <fcntl.h>
 #include <link.h>
 #include <signal.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -228,3 +313,5 @@ void mc_diag_set_context(const char *ctx_str) {
     }
     snprintf(g_ctx_str, sizeof(g_ctx_str), "%s", ctx_str);
 }
+
+#endif /* _WIN32 */
