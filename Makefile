@@ -42,7 +42,7 @@ SYS_LIBS := -lm -Wl,-Bstatic,--whole-archive -lwinpthread -Wl,--no-whole-archive
 SDL_CFLAGS := -I$(WIN_SDL2)/include -I$(WIN_SDL2)/include/SDL2
 SDL_LIBS   := $(WIN_SDL2)/lib/libSDL2.dll.a
 GL_LIBS    := -lopengl32
-LIBCLANG   := $(WIN_LLVM)/lib/libclang.lib
+LIBCLANG   := $(if $(wildcard $(WIN_LLVM)/lib/libclang.lib),$(WIN_LLVM)/lib/libclang.lib,$(WIN_LLVM)/lib/libclang.dll.a)
 LIBCLANG_INC :=
 else
 CC      ?= clang
@@ -255,7 +255,7 @@ win-deps:
 	fi
 
 win:
-	@if [ -z "$(WIN_SDL2)" ] || [ -z "$(WIN_LLVM)" ]; then $(MAKE) win-deps; fi
+	@if [ ! -f "$(or $(WIN_SDL2),$(WIN_DEPS_DIR)/sdl2/x86_64-w64-mingw32)/bin/SDL2.dll" ] || [ ! -f "$(or $(WIN_LLVM),$(WIN_DEPS_DIR)/llvm)/bin/libclang.dll" ]; then $(MAKE) win-deps; fi
 	$(MAKE) TARGET=win64 all
 
 WINE ?= wine64

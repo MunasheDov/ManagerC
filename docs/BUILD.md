@@ -26,16 +26,18 @@ make win-test            # Smoke-tests introspect, mc_dump, diff_contracts, view
 
 ## Windows 64-bit (native MSYS2 MinGW64)
 
-In an MSYS2 MinGW64 shell with `mingw-w64-x86_64-gcc`, `make`, `curl`, and `p7zip` (or preinstalled SDL2/LLVM):
+In an **MSYS2 MinGW64** shell (not `cmd.exe` or PowerShell):
 
 ```bash
-make -j$(nproc)          # Auto-detects Windows_NT and builds bin/win64/*.exe
+pacman -S mingw-w64-x86_64-gcc make curl p7zip
+make -j$(nproc) win      # Auto-fetches SDL2 + LLVM 14 libclang and builds bin/win64/*.exe
+make win-test            # Runs smoke tests natively
 ```
 
-Override preinstalled Windows dependencies instead of downloading:
+Or use preinstalled MSYS2/LLVM packages instead of downloading:
 
 ```bash
-make win WIN_SDL2=/mingw64 WIN_LLVM="C:/Program Files/LLVM"
+make -j$(nproc) win WIN_SDL2=/mingw64 WIN_LLVM="C:/Program Files/LLVM"
 ```
 
 ## Cleanup
