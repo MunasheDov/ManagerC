@@ -19,7 +19,7 @@ static Doc snapshot(uint32 pin, char *note)
     CHECK(d.n && d.n <= sizeof d.data);
     marshal_handle_write_buffer(h, d.data);
     marshal_handle_free(h);
-    h = marshal_handle_read_buffer(d.data, d.n, 0, MARSHAL_VL_VERIFY_SILENT);
+    h = marshal_handle_read_buffer(d.data, d.n, 0, MARSHAL_VL_VERIFY);
     CHECK(h && marshal_uint32_root_get(h, "pin", 0, NULL) == pin);
     char *text = marshal_text_root_get(h, "note", NULL, NULL);
     CHECK(text && !strcmp(text, note));
@@ -71,10 +71,60 @@ static void history(int variable)
     printf("review %s: snapshots=%zu base+edits=%zu bytes\n", variable ? "notes" : "pins", whole, delta);
 }
 
+/* Regression: marshal_handle_memory_allocate page-boundary overflow when
+   min_size % 4096 falls in 4080..4095 (header size = 16). */
+static void pool_page_boundary(void)
+{
+    for (size_t rem = 4064; rem < 4096; rem++) {
+        MarshalHandleHeader *h = marshal_handle_create_root(4096, "PoolBoundary", 0, NULL);
+        CHECK(h);
+        MarshalStructMember m = {0};
+        m.name = "b";
+        m.type = MARSHAL_TYPE_UINT8;
+        m.vector = 1;
+        MarshalTypeID t = marshal_struct_allocate(h, "ByteRow", NULL, 0, 1, &m);
+        CHECK(t);
+        /* id0 fits in base_pointer, id1 overflows into section->inserts (like files + fields on large repos). */
+        MarshalAllocationID id0 = MARSHAL_ALLOCATION_NULL;
+        uint8 *p0 = marshal_allocation_allocate(h, 200, t, &id0, NULL, 0, TRUE);
+        CHECK(p0 && id0);
+        memset(p0, 0x3C, 200);
+        size_t sz1 = 4096 + rem;
+        MarshalAllocationID id1 = MARSHAL_ALLOCATION_NULL, id2 = MARSHAL_ALLOCATION_NULL;
+        uint8 *p1 = marshal_allocation_allocate(h, sz1, t, &id1, NULL, 0, TRUE);
+        CHECK(p1 && id1);
+        memset(p1, 0xA5, sz1);
+        /* A second allocation immediately exercises pool->allocated - pool->used. */
+        uint8 *p2 = marshal_allocation_allocate(h, 4096, t, &id2, NULL, 0, TRUE);
+        CHECK(p2 && id2);
+        memset(p2, 0x5A, 4096);
+        CHECK(marshal_pointer_root_set_create(h, "z", id0) <= MARSHAL_ARC_SUCCESS_CREATED);
+        CHECK(marshal_pointer_root_set_create(h, "a", id1) <= MARSHAL_ARC_SUCCESS_CREATED);
+        CHECK(marshal_pointer_root_set_create(h, "b", id2) <= MARSHAL_ARC_SUCCESS_CREATED);
+        size_t total = marshal_handle_write_buffer_size(h);
+        uint8 *buf = (uint8 *)malloc(total);
+        CHECK(buf);
+        marshal_handle_write_buffer(h, buf);
+        marshal_handle_free(h);
+        MarshalHandleHeader *r = marshal_handle_read_buffer(buf, total, 0, MARSHAL_VL_VERIFY_SILENT);
+        CHECK(r);
+        size_t rsz0 = 0, rsz1 = 0, rsz2 = 0;
+        uint8 *rp0 = marshal_allocation_get(r, id0, &rsz0, NULL, NULL, NULL);
+        uint8 *rp1 = marshal_allocation_get(r, id1, &rsz1, NULL, NULL, NULL);
+        uint8 *rp2 = marshal_allocation_get(r, id2, &rsz2, NULL, NULL, NULL);
+        CHECK(rp0 && rsz0 == 200 && rp0[0] == 0x3C && rp0[199] == 0x3C);
+        CHECK(rp1 && rsz1 == sz1 && rp1[0] == 0xA5 && rp1[sz1 - 1] == 0xA5);
+        CHECK(rp2 && rsz2 == 4096 && rp2[0] == 0x5A && rp2[4095] == 0x5A);
+        marshal_handle_free(r);
+        free(buf);
+    }
+}
+
 int main(void)
 {
     history(0);
     history(1);
+    pool_page_boundary();
     MarshalHandleHeader *h = marshal_handle_create_root(1024, "Diagnostic", 0, NULL);
     CHECK(h && marshal_uint32_root_set_create(h, "pin", 4217) <= MARSHAL_ARC_SUCCESS_CREATED);
     char *out = NULL;

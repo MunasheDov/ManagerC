@@ -12,3 +12,16 @@ text or enum members. tests/index_contract.c checks the boundary.
 marshal_api_struct.c
 Looking up sid reported 268 bytes for a 524-byte FileRow. Both named
 lookups skipped the matched member when summing the struct size. Include it.
+
+marshal_handle.c / marshal_pack_allocation.c / marshal_verify.c
+- marshal_handle_memory_allocate: account for sizeof(MarshalPoolHeader) (16 B)
+  when rounding pool size up to 4 KiB pages so min_size % 4096 in 4080..4095
+  cannot overflow the pool or underflow pool->allocated - pool->used; fix
+  signed shift UB ((1 << 31), 4096 << count) and (1 < 31) in marshal_handle_free.
+- marshal_handle_add_to_end & marshal_handle_parse_grow_all: never append into
+  base_pointer once inserts exist, and only shift trailing inserts in-place
+  when growing the allocation at the end of base_pointer (otherwise growing the
+  root struct after base + insert allocations corrupted the first table).
+- marshal_handle_read_buffer: check for NULL from marshal_handle_create_static.
+- marshal_pack_allocation_validate & marshal_verify: unpack content_size (not
+  header+content) before adding header size again, and pass remaining bytes.

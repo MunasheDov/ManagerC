@@ -4,16 +4,22 @@
 #include "mc_prof.h"
 #include "mc_diag.h"
 #include "sdf_renderer.h"
+#include "embedded_fonts.h"
 #include "imgui.h"
+#include "imgui_freetype.h"
 #include "imgui_impl_sdl2.h"
 #include "imgui_impl_opengl3.h"
 #ifdef MC_COZ
 #include <coz.h>
 #endif
+#include <cmath>
 #include <ctime>
 #define SDL_MAIN_HANDLED
 #include <SDL.h>
 #include <SDL_opengl.h>
+#ifdef _WIN32
+#include <SDL_syswm.h>
+#endif
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -90,21 +96,52 @@ struct ScriptPlayer {
 };
 
 
+static std::string to_lower_ascii(std::string s) {
+    for (char &c : s) {
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+    }
+    return s;
+}
+
 static bool skip_scan_dir(const fs::path &root_dir, const std::string &name) {
-    if (name == ".git" || name == ".managerc_tucache" || name == "build" || name == "bin" ||
-        name == ".gradle" || name == "gradle" || name == "target" || name == ".idea" ||
-        name == "third_party" || name == "node_modules" ||
-        name == "Library" || name == "Temp" || name == "Obj" ||
-        name == "Logs" || name == "UserSettings" || name == "steamworks-sdk") return true;
+    std::string lo = to_lower_ascii(name);
+    if (lo == ".git" || lo == ".managerc_tucache" || lo == "build" || lo == "builds" ||
+        lo == "bin" || lo == "obj" || lo == "exportedobj" ||
+        lo == ".gradle" || lo == "gradle" || lo == "target" ||
+        lo == ".idea" || lo == ".vs" || lo == ".vscode" || lo == ".consulo" ||
+        lo == ".external-build-work" || lo == ".venv" || lo == "venv" || lo == "__pycache__" ||
+        lo == "third_party" || lo == "node_modules" ||
+        lo == "library" || lo == "library_external" || lo == "temp" ||
+        lo == "logs" || lo == "usersettings" || lo == "memorycaptures" ||
+        lo == "profilercaptures" || lo == "recordings" || lo == "artifacts" ||
+        lo == "codecoverage" || lo == "serverdata" || lo == "steamworks-sdk") return true;
     std::error_code ec;
-    if (name == "samples" && fs::is_directory(root_dir / "src", ec)) return true;
+    if (lo == "samples" && fs::is_directory(root_dir / "src", ec)) return true;
     /* In Unity projects (has Assets/), skip vendored Asset Store / plugin folders by default */
     if (fs::is_directory(root_dir / "Assets", ec)) {
-        if (name == "_Packages" || name == "Plugins" || name == "unity-ui-extensions" ||
-            name == "IngameDebugConsole" || name == "ShaderControl" || name == "Packages")
+        if (lo == "_packages" || lo == "plugins" || lo == "unity-ui-extensions" ||
+            lo == "ingamedebugconsole" || lo == "shadercontrol" || lo == "packages")
             return true;
     }
     return false;
+}
+
+static bool is_supported_src_ext(const std::string &ext_raw, bool *out_is_c_like = nullptr) {
+    std::string ext = to_lower_ascii(ext_raw);
+    if (ext == ".c" || ext == ".cpp" || ext == ".cc" || ext == ".cxx") {
+        if (out_is_c_like) *out_is_c_like = true;
+        return true;
+    }
+    if (ext == ".asm" || ext == ".inc" || ext == ".s" || ext == ".uasm" ||
+        ext == ".py" || ext == ".cs" || ext == ".java") {
+        return true;
+    }
+    return false;
+}
+
+static bool is_supported_hdr_ext(const std::string &ext_raw) {
+    std::string ext = to_lower_ascii(ext_raw);
+    return ext == ".h" || ext == ".hpp";
 }
 
 static bool is_index_fresh(const fs::path &dir, const fs::path &marshal_path) {
@@ -114,18 +151,16 @@ static bool is_index_fresh(const fs::path &dir, const fs::path &marshal_path) {
     if (ec) return false;
     for (auto it = fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied, ec);
          !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
-        if (it->is_directory(ec)) {
+        std::error_code eec;
+        if (it->is_directory(eec)) {
             if (skip_scan_dir(dir, it->path().filename().string())) it.disable_recursion_pending();
             continue;
         }
-        if (it->is_regular_file(ec)) {
+        if (it->is_regular_file(eec)) {
             std::string ext = it->path().extension().string();
-            if (ext == ".c" || ext == ".cpp" || ext == ".cc" || ext == ".cxx" ||
-                ext == ".h" || ext == ".hpp" ||
-                ext == ".asm" || ext == ".inc" || ext == ".s" || ext == ".S" ||
-                ext == ".uasm" || ext == ".py" || ext == ".cs" || ext == ".java") {
-                auto ft = it->last_write_time(ec);
-                if (!ec && ft > idx_time) return false;
+            if (is_supported_src_ext(ext) || is_supported_hdr_ext(ext)) {
+                auto ft = it->last_write_time(eec);
+                if (!eec && ft > idx_time) return false;
             }
         }
     }
@@ -169,6 +204,7 @@ static bool build_introspect_argv(const char *argv0, const std::string &dir_str,
     }
 
     std::vector<std::string> src_files, h_files;
+    bool has_c_like = false;
     ec.clear();
     for (auto it = fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied, ec);
          !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
@@ -179,18 +215,21 @@ static bool build_introspect_argv(const char *argv0, const std::string &dir_str,
         }
         if (it->is_regular_file(eec)) {
             std::string ext = it->path().extension().string();
-            if (ext == ".c" || ext == ".cpp" || ext == ".cc" || ext == ".cxx" ||
-                ext == ".asm" || ext == ".inc" || ext == ".s" || ext == ".S" ||
-                ext == ".uasm" || ext == ".py" || ext == ".cs" || ext == ".java") {
+            bool c_like = false;
+            if (is_supported_src_ext(ext, &c_like)) {
+                if (c_like) has_c_like = true;
                 src_files.push_back(it->path().generic_string());
-            } else if (ext == ".h" || ext == ".hpp") {
+            } else if (is_supported_hdr_ext(ext)) {
                 h_files.push_back(it->path().generic_string());
             }
         }
     }
-    if (src_files.empty()) src_files = std::move(h_files);
+    if (src_files.empty() && !h_files.empty()) {
+        src_files = std::move(h_files);
+        has_c_like = true;
+    }
     if (src_files.empty()) {
-        fprintf(stderr, "viewer: no supported source files found in '%s'\n", dir.string().c_str());
+        fprintf(stderr, "ManagerC: no supported source files found in '%s'\n", dir.string().c_str());
         return false;
     }
     out_total_tus = (int)src_files.size();
@@ -212,35 +251,38 @@ static bool build_introspect_argv(const char *argv0, const std::string &dir_str,
     out_argv.push_back("--src-root");
     out_argv.push_back(dir.generic_string());
 
-    std::vector<std::string> inc_dirs;
-    auto add_inc = [&](const fs::path &p) {
-        std::error_code iec;
-        if (fs::is_directory(p, iec)) inc_dirs.push_back(p.generic_string());
-    };
-    add_inc(dir);
-    ec.clear();
-    for (auto it = fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, ec);
-         !ec && it != fs::directory_iterator(); it.increment(ec)) {
-        std::error_code eec;
-        if (!it->is_directory(eec)) continue;
-        std::string name = it->path().filename().string();
-        if (name == ".git" || name == "build" || name == "bin" || name == "node_modules") continue;
-        add_inc(it->path());
-        if (name == "third_party" || name == "src") {
-            std::error_code sec;
-            for (auto sit = fs::directory_iterator(it->path(), fs::directory_options::skip_permission_denied, sec);
-                 !sec && sit != fs::directory_iterator(); sit.increment(sec)) {
-                std::error_code seec;
-                if (sit->is_directory(seec)) {
-                    add_inc(sit->path());
-                    if (fs::is_directory(sit->path() / "backends", seec)) add_inc(sit->path() / "backends");
+    if (has_c_like) {
+        std::vector<std::string> inc_dirs;
+        auto add_inc = [&](const fs::path &p) {
+            if (inc_dirs.size() >= 60) return;
+            std::error_code iec;
+            if (fs::is_directory(p, iec)) inc_dirs.push_back(p.generic_string());
+        };
+        add_inc(dir);
+        ec.clear();
+        for (auto it = fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, ec);
+             !ec && it != fs::directory_iterator(); it.increment(ec)) {
+            std::error_code eec;
+            if (!it->is_directory(eec)) continue;
+            std::string name = it->path().filename().string();
+            if (skip_scan_dir(dir, name)) continue;
+            add_inc(it->path());
+            if (name == "third_party" || name == "src") {
+                std::error_code sec;
+                for (auto sit = fs::directory_iterator(it->path(), fs::directory_options::skip_permission_denied, sec);
+                     !sec && sit != fs::directory_iterator(); sit.increment(sec)) {
+                    std::error_code seec;
+                    if (sit->is_directory(seec)) {
+                        add_inc(sit->path());
+                        if (fs::is_directory(sit->path() / "backends", seec)) add_inc(sit->path() / "backends");
+                    }
                 }
             }
         }
+        for (const auto &id : inc_dirs) out_argv.push_back("-I" + id);
+        std::error_code sdl_ec;
+        if (fs::is_directory("/usr/include/SDL2", sdl_ec)) out_argv.push_back("-I/usr/include/SDL2");
     }
-    for (const auto &id : inc_dirs) out_argv.push_back("-I" + id);
-    std::error_code sdl_ec;
-    if (fs::is_directory("/usr/include/SDL2", sdl_ec)) out_argv.push_back("-I/usr/include/SDL2");
     return true;
 }
 
@@ -257,15 +299,24 @@ static bool index_directory_sync(const char *argv0, const std::string &dir_str, 
     cargv.reserve(args.size() + 1);
     for (const auto &a : args) cargv.push_back(a.c_str());
     cargv.push_back(nullptr);
-    printf("viewer: indexing %s ...\n", dir.string().c_str());
+    printf("ManagerC: indexing %s ...\n", dir.string().c_str());
     int rc = -1;
+    std::string last_diag;
+    auto on_sync_line = [](const char *line, size_t, void *ctx) {
+        if (line && line[0] && strncmp(line, "introspect: progress ", 21) != 0 &&
+            strncmp(line, "introspect: louvain ", 20) != 0) {
+            *(std::string *)ctx = line;
+        }
+    };
     OsProcOpts opts = {};
     opts.timeout_ms = 600000;
-    os_proc_run_lines(cargv.data(), &opts, nullptr, nullptr, &rc);
+    opts.merge_stderr = 1;
+    os_proc_run_lines(cargv.data(), &opts, on_sync_line, &last_diag, &rc);
     std::error_code rm_ec;
     fs::remove(flist, rm_ec);
     if (rc != 0) {
-        fprintf(stderr, "viewer: introspect failed (exit %d)\n", rc);
+        fprintf(stderr, "ManagerC: introspect failed (exit %d)%s%s\n", rc,
+                last_diag.empty() ? "" : ": ", last_diag.c_str());
         return false;
     }
     return true;
@@ -315,13 +366,50 @@ struct BgIndexer {
     std::unique_ptr<ViewerState> staged;
 };
 
+struct IntrospectLineCtx {
+    BgIndexer *bg = nullptr;
+    std::string last_diag;
+};
+
 static void bg_on_introspect_line(const char *line, size_t, void *ctx) {
-    BgIndexer *self = (BgIndexer *)ctx;
+    IntrospectLineCtx *lc = (IntrospectLineCtx *)ctx;
     int d = 0, t = 0;
     if (sscanf(line, "introspect: progress %d/%d", &d, &t) == 2) {
-        self->done.store(d);
-        self->total.store(t);
+        if (lc->bg) {
+            lc->bg->done.store(d);
+            lc->bg->total.store(t);
+        }
+        return;
     }
+    if (line && line[0] &&
+        strncmp(line, "introspect: louvain ", 20) != 0) {
+        lc->last_diag = line;
+    }
+}
+
+static bool install_temp_file(const std::string &tmp_p, const std::string &final_p, std::string &out_err) {
+#ifdef _WIN32
+    for (int attempt = 0; attempt < 10; attempt++) {
+        if (MoveFileExA(tmp_p.c_str(), final_p.c_str(), MOVEFILE_REPLACE_EXISTING) != 0)
+            return true;
+        DWORD e = GetLastError();
+        if (e != ERROR_SHARING_VIOLATION && e != ERROR_ACCESS_DENIED) {
+            out_err = "Win32 error " + std::to_string((unsigned long)e);
+            return false;
+        }
+        Sleep(50);
+    }
+    out_err = "sharing/access violation after retries";
+    return false;
+#else
+    std::error_code rn_ec;
+    fs::rename(tmp_p, final_p, rn_ec);
+    if (rn_ec) {
+        out_err = rn_ec.message();
+        return false;
+    }
+    return true;
+#endif
 }
 
 static void bg_index_job_run(void *vp, const McCancel *cancel) {
@@ -358,27 +446,33 @@ static void bg_index_job_run(void *vp, const McCancel *cancel) {
         cargv.push_back(nullptr);
 
         int rc = -1;
+        IntrospectLineCtx lctx;
+        lctx.bg = self;
         {
             MC_PROF_SCOPE("bg_indexer_run_introspect");
             OsProcOpts opts = {};
             opts.timeout_ms = 600000;
+            opts.merge_stderr = 1;
             opts.cancel_flag = cancel;
-            os_proc_run_lines(cargv.data(), &opts, bg_on_introspect_line, self, &rc);
+            os_proc_run_lines(cargv.data(), &opts, bg_on_introspect_line, &lctx, &rc);
         }
         fs::remove(j->flist_p, f_ec);
         if (mc_cancelled(cancel)) { fs::remove(j->tmp_p, f_ec); return; }
         if (rc != 0) {
             fs::remove(j->tmp_p, f_ec);
             j->job_err = "introspect failed (exit " + std::to_string(rc) + ")";
+            if (!lctx.last_diag.empty()) j->job_err += ": " + lctx.last_diag;
+            fprintf(stderr, "ManagerC: %s\n", j->job_err.c_str());
             return;
         }
-        std::error_code rn_ec;
+        std::string rn_err;
+        bool installed = false;
         {
             MC_PROF_SCOPE("bg_indexer_rename");
-            fs::rename(j->tmp_p, j->final_p, rn_ec);
+            installed = install_temp_file(j->tmp_p, j->final_p, rn_err);
         }
-        if (rn_ec) {
-            j->job_err = "Failed to install index: " + rn_ec.message();
+        if (!installed) {
+            j->job_err = "Failed to install index: " + rn_err;
             return;
         }
     }
@@ -465,7 +559,7 @@ static bool bg_indexer_start(BgIndexer *bg, const char *argv0, const std::string
 
     IndexJob *j = new IndexJob();
     j->self = bg;
-    j->argv0_s = argv0 ? argv0 : "viewer";
+    j->argv0_s = argv0 ? argv0 : "ManagerC";
     j->dir_str = dir.string();
     j->tmp_p = tmp_p;
     j->final_p = final_p;
@@ -714,10 +808,11 @@ static void draw_profiler_hud(const ViewerState &st, float canvas_w) {
     McProfiler &p = McProfiler::get();
     if (!p.show_hud) return;
 
+    float us = viewer_ui_scale(st);
     ImGuiViewport *vp = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + std::max(16.0f, canvas_w - 390.0f), vp->Pos.y + 58.0f),
+    ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + std::max(16.0f * us, canvas_w - 390.0f * us), vp->Pos.y + 58.0f * us),
                             ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSize(ImVec2(380.0f, 0.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(380.0f * us, 0.0f), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowBgAlpha(0.90f);
     if (!ImGui::Begin("Profiler (F3)###mc_prof_hud", &p.show_hud,
                       ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings)) {
@@ -749,16 +844,16 @@ static void draw_profiler_hud(const ViewerState &st, float canvas_w) {
         ordered[i] = p.frame_hist[(p.hist_pos + i) % McProfiler::HIST_LEN];
     }
     ImGui::PlotLines("##prof_plot", ordered, McProfiler::HIST_LEN, 0,
-                     "CPU ms / frame (0..33ms)", 0.0f, 33.3f, ImVec2(360.0f, 48.0f));
+                     "CPU ms / frame (0..33ms)", 0.0f, 33.3f, ImVec2(360.0f * us, 48.0f * us));
 
     if (ImGui::BeginTable("##prof_zones", 5,
                           ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_RowBg |
                           ImGuiTableFlags_SizingFixedFit)) {
         ImGui::TableSetupColumn("Zone",  ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("Last",  ImGuiTableColumnFlags_WidthFixed, 54.0f);
-        ImGui::TableSetupColumn("EMA",   ImGuiTableColumnFlags_WidthFixed, 54.0f);
-        ImGui::TableSetupColumn("Max",   ImGuiTableColumnFlags_WidthFixed, 54.0f);
-        ImGui::TableSetupColumn("Calls", ImGuiTableColumnFlags_WidthFixed, 40.0f);
+        ImGui::TableSetupColumn("Last",  ImGuiTableColumnFlags_WidthFixed, 54.0f * us);
+        ImGui::TableSetupColumn("EMA",   ImGuiTableColumnFlags_WidthFixed, 54.0f * us);
+        ImGui::TableSetupColumn("Max",   ImGuiTableColumnFlags_WidthFixed, 54.0f * us);
+        ImGui::TableSetupColumn("Calls", ImGuiTableColumnFlags_WidthFixed, 40.0f * us);
         ImGui::TableHeadersRow();
 
         int order[McProfiler::MAX_ZONES];
@@ -925,6 +1020,33 @@ int main(int argc, char **argv) {
 
     if (diff_path && loaded_initial) viewer_load_diff(st, diff_path);
 
+#ifdef _WIN32
+    /* Enable Per-Monitor-V2 DPI awareness before SDL_Init so Windows renders crisp native pixels. */
+    {
+        HMODULE u32 = GetModuleHandleA("user32.dll");
+        bool ok_dpi = false;
+        if (u32) {
+            typedef BOOL (WINAPI *PFN_SetProcessDpiAwarenessContext)(HANDLE);
+            auto pSetCtx = (PFN_SetProcessDpiAwarenessContext)(void *)GetProcAddress(u32, "SetProcessDpiAwarenessContext");
+            if (pSetCtx && pSetCtx((HANDLE)(intptr_t)-4)) ok_dpi = true; /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 */
+        }
+        if (!ok_dpi) {
+            HMODULE shc = LoadLibraryA("shcore.dll");
+            if (shc) {
+                typedef HRESULT (WINAPI *PFN_SetProcessDpiAwareness)(int);
+                auto pSetAware = (PFN_SetProcessDpiAwareness)(void *)GetProcAddress(shc, "SetProcessDpiAwareness");
+                if (pSetAware && SUCCEEDED(pSetAware(2))) ok_dpi = true; /* PROCESS_PER_MONITOR_DPI_AWARE */
+            }
+        }
+        if (!ok_dpi && u32) {
+            typedef BOOL (WINAPI *PFN_SetProcessDPIAware)(void);
+            auto pLegacy = (PFN_SetProcessDPIAware)(void *)GetProcAddress(u32, "SetProcessDPIAware");
+            if (pLegacy) pLegacy();
+        }
+    }
+    SDL_SetHint("SDL_WINDOWS_DPI_AWARENESS", "permonitorv2");
+#endif
+
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_TIMER) != 0) {
         fprintf(stderr, "viewer: SDL_Init failed: %s\n", SDL_GetError());
         core_free(&st.idx);
@@ -932,6 +1054,82 @@ int main(int argc, char **argv) {
     }
     uint32_t sdl_wakeup_ev = SDL_RegisterEvents(1);
     work_pool_set_wakeup_event(work_pool, sdl_wakeup_ev);
+
+    auto query_window_scales = [](SDL_Window *win, float &out_dpi, float &out_fb) {
+        out_dpi = 1.0f;
+        out_fb  = 1.0f;
+        if (!win) return;
+        int win_w = 0, win_h = 0, draw_w = 0, draw_h = 0;
+        SDL_GetWindowSize(win, &win_w, &win_h);
+        SDL_GL_GetDrawableSize(win, &draw_w, &draw_h);
+        if (win_w > 0 && draw_w > 0) {
+            out_fb = std::max(1.0f, std::min(4.0f, (float)draw_w / (float)win_w));
+        }
+        if (const char *env_s = getenv("MANAGERC_DPI_SCALE")) {
+            float v = (float)atof(env_s);
+            if (v >= 0.75f && v <= 4.0f) {
+                out_dpi = v;
+                return;
+            }
+        }
+        /* Framebuffer-scaled HiDPI (Wayland / macOS Retina): logical units stay 1.0,
+           RasterizerDensity = out_fb rasterizes native physical glyphs. */
+        if (out_fb > 1.05f) {
+            out_dpi = 1.0f;
+            return;
+        }
+#ifdef _WIN32
+        float dpi_val = 0.0f;
+        SDL_SysWMinfo wmi;
+        SDL_VERSION(&wmi.version);
+        if (SDL_GetWindowWMInfo(win, &wmi) && wmi.subsystem == SDL_SYSWM_WINDOWS) {
+            HMODULE u32 = GetModuleHandleA("user32.dll");
+            if (u32) {
+                typedef UINT (WINAPI *PFN_GetDpiForWindow)(HWND);
+                auto pGetDpi = (PFN_GetDpiForWindow)(void *)GetProcAddress(u32, "GetDpiForWindow");
+                if (pGetDpi) {
+                    UINT d = pGetDpi(wmi.info.win.window);
+                    if (d >= 72 && d <= 480) dpi_val = (float)d;
+                }
+            }
+        }
+        if (dpi_val <= 0.0f) {
+            int disp = SDL_GetWindowDisplayIndex(win);
+            float ddpi = 96.0f, hdpi = 96.0f, vdpi = 96.0f;
+            if (disp >= 0 && SDL_GetDisplayDPI(disp, &ddpi, &hdpi, &vdpi) == 0 && ddpi >= 72.0f && ddpi <= 480.0f) {
+                dpi_val = ddpi;
+            }
+        }
+        if (dpi_val > 0.0f) {
+            float raw = dpi_val / 96.0f;
+            out_dpi = (raw < 1.10f) ? 1.0f : std::min(3.0f, std::floor(raw * 20.0f + 0.5f) / 20.0f);
+        }
+#else
+        float env_scale = 0.0f;
+        if (const char *qs = getenv("QT_SCALE_FACTOR")) {
+            float v = (float)atof(qs);
+            if (v >= 0.75f && v <= 4.0f) env_scale = v;
+        }
+        if (env_scale <= 0.0f) {
+            if (const char *gs = getenv("GDK_SCALE")) {
+                float v = (float)atof(gs);
+                if (v >= 1.0f && v <= 4.0f) env_scale = v;
+            }
+        }
+        if (env_scale > 0.0f) {
+            out_dpi = env_scale;
+        } else {
+            int disp = SDL_GetWindowDisplayIndex(win);
+            float ddpi = 96.0f, hdpi = 96.0f, vdpi = 96.0f;
+            if (disp >= 0 && SDL_GetDisplayDPI(disp, &ddpi, &hdpi, &vdpi) == 0 && ddpi >= 72.0f && ddpi <= 480.0f) {
+                float raw = ddpi / 96.0f;
+                if (raw >= 1.18f) {
+                    out_dpi = std::min(3.0f, std::floor(raw * 8.0f + 0.5f) / 8.0f);
+                }
+            }
+        }
+#endif
+    };
 
     const char *glsl_version = "#version 330 core";
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, 0);
@@ -946,66 +1144,141 @@ int main(int argc, char **argv) {
         1360, 840,
         SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
     if (!window) {
-        fprintf(stderr, "viewer: SDL_CreateWindow failed: %s\n", SDL_GetError());
+        fprintf(stderr, "ManagerC: SDL_CreateWindow failed: %s\n", SDL_GetError());
         SDL_Quit();
         core_free(&st.idx);
         return 1;
     }
-    SDL_SetWindowMinimumSize(window, 640, 420);
+    if (mc_icon_64_rgba_len == 64u * 64u * 4u) {
+        SDL_Surface *icon_surf = SDL_CreateRGBSurfaceFrom(
+            (void *)mc_icon_64_rgba, 64, 64, 32, 64 * 4,
+            0x000000FFu, 0x0000FF00u, 0x00FF0000u, 0xFF000000u);
+        if (icon_surf) {
+            SDL_SetWindowIcon(window, icon_surf);
+            SDL_FreeSurface(icon_surf);
+        }
+    }
 
     SDL_GLContext gl_ctx = SDL_GL_CreateContext(window);
     SDL_GL_MakeCurrent(window, gl_ctx);
     SDL_GL_SetSwapInterval(1);
 
+    query_window_scales(window, st.dpi_scale, st.fb_scale);
+    if (st.dpi_scale > 1.05f && !script_path) {
+        int disp = SDL_GetWindowDisplayIndex(window);
+        SDL_Rect bounds = { 0, 0, 1920, 1080 };
+        if (disp >= 0) SDL_GetDisplayUsableBounds(disp, &bounds);
+        int target_w = std::min((int)(bounds.w * 0.92f), (int)std::floor(1360.0f * st.dpi_scale + 0.5f));
+        int target_h = std::min((int)(bounds.h * 0.90f), (int)std::floor(840.0f * st.dpi_scale + 0.5f));
+        if (target_w > 1360 || target_h > 840) {
+            SDL_SetWindowSize(window, target_w, target_h);
+            SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+        }
+    }
+    SDL_SetWindowMinimumSize(window,
+                             (int)std::floor(640.0f * st.dpi_scale + 0.5f),
+                             (int)std::floor(420.0f * st.dpi_scale + 0.5f));
+
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO &io = ImGui::GetIO();
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-    viewer_apply_prospero_theme();
-
-    /* Bake 4 discrete crisp UI font sizes (11, 14, 18, 24px) + crisp monospace code font */
-    const char *ui_fonts[] = {
-#ifdef _WIN32
-        "C:/Windows/Fonts/segoeui.ttf",
-        "C:/Windows/Fonts/arial.ttf",
-        "C:/Windows/Fonts/tahoma.ttf",
-        "C:/Windows/Fonts/LiberationSans-Regular.ttf",
-#endif
-        "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
-        "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        nullptr
-    };
-    const char *mono_fonts[] = {
-#ifdef _WIN32
-        "C:/Windows/Fonts/consola.ttf",
-        "C:/Windows/Fonts/lucon.ttf",
-        "C:/Windows/Fonts/cour.ttf",
-        "C:/Windows/Fonts/LiberationMono-Regular.ttf",
-#endif
-        "/usr/share/fonts/truetype/ubuntu/UbuntuMono-R.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-        nullptr
-    };
-    const char *chosen_ui = nullptr;
-    std::error_code f_ec;
-    for (int i = 0; ui_fonts[i]; i++) { if (fs::exists(ui_fonts[i], f_ec)) { chosen_ui = ui_fonts[i]; break; } }
-    const char *chosen_mono = nullptr;
-    for (int i = 0; mono_fonts[i]; i++) { if (fs::exists(mono_fonts[i], f_ec)) { chosen_mono = mono_fonts[i]; break; } }
-
-    const float sizes[4] = { 12.0f, 16.0f, 22.0f, 32.0f };
-    if (chosen_ui) {
-        /* Default UI chrome font = 17px (fixed crisp chrome; st.ui_font_scale scales canvas card text) */
-        io.Fonts->AddFontFromFileTTF(chosen_ui, 17.0f);
-        for (int s = 0; s < 4; s++) st.fonts[s] = io.Fonts->AddFontFromFileTTF(chosen_ui, sizes[s]);
-    }
-    if (chosen_mono) {
-        st.code_font = io.Fonts->AddFontFromFileTTF(chosen_mono, 15.5f);
-    }
 
     ImGui_ImplSDL2_InitForOpenGL(window, gl_ctx);
     ImGui_ImplOpenGL3_Init(glsl_version);
+
+    auto rebuild_fonts_and_theme = [&]() {
+        MC_PROF_SCOPE("rebuild_fonts_freetype");
+        float us = viewer_ui_scale(st);
+        viewer_apply_prospero_theme(us);
+
+        io.Fonts->Clear();
+        io.Fonts->FontBuilderIO = ImGuiFreeType::GetBuilderForFreeType();
+        io.Fonts->FontBuilderFlags = ImGuiFreeTypeBuilderFlags_LightHinting;
+
+        static const ImWchar k_glyph_ranges[] = {
+            0x0020, 0x00FF, /* ASCII + Latin-1 (middle dot, multiply) */
+            0x2010, 0x203A, /* Dashes, bullets, ellipsis, angle quotes */
+            0x2190, 0x2193, /* Arrows */
+            0x25B2, 0x25BE, /* UI triangles */
+            0x2713, 0x2713, /* Checkmark */
+            0
+        };
+
+        auto make_cfg = [&](float &px) -> ImFontConfig {
+            ImFontConfig cfg;
+            cfg.FontDataOwnedByAtlas = false;
+            cfg.PixelSnapH = true;
+            cfg.OversampleH = 1;
+            cfg.OversampleV = 1;
+            cfg.FontBuilderFlags = ImGuiFreeTypeBuilderFlags_LightHinting;
+            cfg.RasterizerDensity = st.fb_scale;
+            float max_logical = 68.0f / std::max(1.0f, st.fb_scale);
+            px = std::max(8.0f, std::min(max_logical, std::floor(px + 0.5f)));
+            return cfg;
+        };
+
+        float ui_px   = 16.5f * us;
+        float code_px = 14.5f * us;
+        float tier_px[5] = { 11.5f * us, ui_px, 22.0f * us, 32.0f * us, 46.0f * us };
+
+        ImFontConfig ui_cfg = make_cfg(ui_px);
+        ImFont *ui_font = io.Fonts->AddFontFromMemoryTTF(
+            (void *)mc_font_roboto_regular_ttf, (int)mc_font_roboto_regular_ttf_len,
+            ui_px, &ui_cfg, k_glyph_ranges);
+        io.FontDefault = ui_font;
+
+        for (int s = 0; s < 5; s++) {
+            if (s == 1) {
+                st.fonts[s] = ui_font;
+                st.font_sizes[s] = ui_px;
+            } else {
+                ImFontConfig tcfg = make_cfg(tier_px[s]);
+                st.fonts[s] = io.Fonts->AddFontFromMemoryTTF(
+                    (void *)mc_font_roboto_regular_ttf, (int)mc_font_roboto_regular_ttf_len,
+                    tier_px[s], &tcfg, k_glyph_ranges);
+                st.font_sizes[s] = tier_px[s];
+            }
+        }
+
+        ImFontConfig mono_cfg = make_cfg(code_px);
+        st.code_font = io.Fonts->AddFontFromMemoryTTF(
+            (void *)mc_font_jetbrains_mono_ttf, (int)mc_font_jetbrains_mono_ttf_len,
+            code_px, &mono_cfg, k_glyph_ranges);
+
+        io.Fonts->Build();
+
+        /* FastC-style gamma-compensated dark-UI alpha LUT: restores crisp stroke weight
+           for light text blended over dark surfaces in sRGB without shader cost. */
+        unsigned char *rgba = nullptr;
+        int tw = 0, th = 0;
+        io.Fonts->GetTexDataAsRGBA32(&rgba, &tw, &th);
+        if (rgba && tw > 0 && th > 0) {
+            static unsigned char gamma_lut[256];
+            static bool lut_ready = false;
+            if (!lut_ready) {
+                for (int i = 0; i < 256; i++) {
+                    float a = (float)i / 255.0f;
+                    int v = (int)(std::pow(a, 1.0f / 1.42f) * 255.0f + 0.5f);
+                    gamma_lut[i] = (unsigned char)(v < 0 ? 0 : (v > 255 ? 255 : v));
+                }
+                lut_ready = true;
+            }
+            size_t npix = (size_t)tw * (size_t)th;
+            for (size_t i = 0; i < npix; i++) {
+                rgba[i * 4 + 3] = gamma_lut[rgba[i * 4 + 3]];
+            }
+        }
+        ImGui_ImplOpenGL3_DestroyFontsTexture();
+        ImGui_ImplOpenGL3_CreateFontsTexture();
+    };
+
+    float baked_dpi = -1.0f, baked_fb = -1.0f, baked_font = -1.0f;
+    rebuild_fonts_and_theme();
+    baked_dpi = st.dpi_scale;
+    baked_fb = st.fb_scale;
+    baked_font = st.ui_font_scale;
+
     sdf_renderer_init();
     update_window_title(window, st);
     if (!loaded_initial) {
@@ -1082,8 +1355,19 @@ int main(int argc, char **argv) {
                     viewer_request_open_dialog(st);
                 } else if (k == SDLK_r && ctrl) {
                     st.reindex_requested = true;
+                } else if ((k == SDLK_EQUALS || k == SDLK_PLUS || k == SDLK_KP_PLUS) && ctrl) {
+                    st.ui_font_scale = std::min(2.00f, std::floor((st.ui_font_scale + 0.10f) * 20.0f + 0.5f) / 20.0f);
+                } else if ((k == SDLK_MINUS || k == SDLK_KP_MINUS) && ctrl) {
+                    st.ui_font_scale = std::max(0.75f, std::floor((st.ui_font_scale - 0.10f) * 20.0f + 0.5f) / 20.0f);
+                } else if ((k == SDLK_0 || k == SDLK_KP_0) && ctrl) {
+                    st.ui_font_scale = 1.0f;
                 } else if (!io.WantTextInput && !st.open_dialog_shown && !st.cmd_palette_shown &&
                            !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId)) {
+                    auto fit_cur = [&]() {
+                        float fw = st.last_canvas_w > 10.0f ? st.last_canvas_w : 900.0f;
+                        float fh = st.last_canvas_h > 10.0f ? st.last_canvas_h : 640.0f;
+                        viewer_fit_view(st, fw, fh);
+                    };
                     if (k == SDLK_ESCAPE) {
                         if (st.focused_node >= 0 || st.selected_node >= 0) {
                             st.focused_node = -1;
@@ -1097,36 +1381,31 @@ int main(int argc, char **argv) {
                         viewer_nav_record_before_move(st);
                         st.view_mode = ViewMode::FileTU;
                         viewer_build_layout(st);
-                        int w, h; SDL_GetWindowSize(window, &w, &h);
-                        viewer_fit_view(st, (float)w - 440.0f, (float)h - 60.0f);
+                        fit_cur();
                         viewer_nav_record_after_move(st);
                     } else if (k == SDLK_2) {
                         viewer_nav_record_before_move(st);
                         st.view_mode = ViewMode::StructPrimacy;
                         viewer_build_layout(st);
-                        int w, h; SDL_GetWindowSize(window, &w, &h);
-                        viewer_fit_view(st, (float)w - 440.0f, (float)h - 60.0f);
+                        fit_cur();
                         viewer_nav_record_after_move(st);
                     } else if (k == SDLK_3) {
                         viewer_nav_record_before_move(st);
                         st.view_mode = ViewMode::Classes;
                         viewer_build_layout(st);
-                        int w, h; SDL_GetWindowSize(window, &w, &h);
-                        viewer_fit_view(st, (float)w - 440.0f, (float)h - 60.0f);
+                        fit_cur();
                         viewer_nav_record_after_move(st);
                     } else if (k == SDLK_4) {
                         viewer_nav_record_before_move(st);
                         st.view_mode = ViewMode::Codepath;
                         viewer_build_layout(st);
-                        int w, h; SDL_GetWindowSize(window, &w, &h);
-                        viewer_fit_view(st, (float)w - 440.0f, (float)h - 60.0f);
+                        fit_cur();
                         viewer_nav_record_after_move(st);
                     } else if (k == SDLK_5) {
                         viewer_nav_record_before_move(st);
                         st.view_mode = ViewMode::Buoyancy;
                         viewer_build_layout(st);
-                        int w, h; SDL_GetWindowSize(window, &w, &h);
-                        viewer_fit_view(st, (float)w - 440.0f, (float)h - 60.0f);
+                        fit_cur();
                         viewer_nav_record_after_move(st);
                     } else if (k == SDLK_e) st.show_all_edges = !st.show_all_edges;
                     else if (k == SDLK_t) st.timeline.open = !st.timeline.open;
@@ -1146,9 +1425,7 @@ int main(int argc, char **argv) {
                     else if (k == SDLK_SLASH) st.focus_search = true;
                     else if (k == SDLK_f) {
                         viewer_nav_record_before_move(st);
-                        int w, h;
-                        SDL_GetWindowSize(window, &w, &h);
-                        viewer_fit_view(st, (float)w - 380.0f, (float)h - 60.0f);
+                        fit_cur();
                         viewer_nav_record_after_move(st);
                     } else if (k == SDLK_c && ctrl) {
                         viewer_rebuild_prompt(st);
@@ -1157,12 +1434,6 @@ int main(int argc, char **argv) {
                             st.status_msg = ok ? "Copied prompt to clipboard" : "Clipboard copy failed";
                             st.status_time = ImGui::GetTime();
                         }
-                    } else if ((k == SDLK_EQUALS || k == SDLK_PLUS || k == SDLK_KP_PLUS) && ctrl) {
-                        st.ui_font_scale = std::min(1.80f, st.ui_font_scale + 0.10f);
-                    } else if ((k == SDLK_MINUS || k == SDLK_KP_MINUS) && ctrl) {
-                        st.ui_font_scale = std::max(0.75f, st.ui_font_scale - 0.10f);
-                    } else if ((k == SDLK_0 || k == SDLK_KP_0) && ctrl) {
-                        st.ui_font_scale = 1.0f;
                     }
                 }
             }
@@ -1176,6 +1447,29 @@ int main(int argc, char **argv) {
             }
         }
 
+        /* Detect live DPI / framebuffer scale changes (e.g. dragging window between monitors)
+           or user font-scale changes and re-bake the FreeType atlas cleanly before ImGui::NewFrame(). */
+        {
+            float cur_dpi = st.dpi_scale, cur_fb = st.fb_scale;
+            query_window_scales(window, cur_dpi, cur_fb);
+            if (std::fabs(cur_dpi - baked_dpi) > 0.01f ||
+                std::fabs(cur_fb - baked_fb) > 0.01f ||
+                std::fabs(st.ui_font_scale - baked_font) > 0.005f) {
+                if (std::fabs(cur_dpi - st.dpi_scale) > 0.01f) {
+                    SDL_SetWindowMinimumSize(window,
+                                             (int)std::floor(640.0f * cur_dpi + 0.5f),
+                                             (int)std::floor(420.0f * cur_dpi + 0.5f));
+                }
+                st.dpi_scale = cur_dpi;
+                st.fb_scale = cur_fb;
+                rebuild_fonts_and_theme();
+                baked_dpi = st.dpi_scale;
+                baked_fb = st.fb_scale;
+                baked_font = st.ui_font_scale;
+                idle_frames = 0;
+            }
+        }
+
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplSDL2_NewFrame();
         if (script.active && script.rec_remaining > 0 && script.rec_dt > 0.0f) {
@@ -1184,26 +1478,34 @@ int main(int argc, char **argv) {
         ImGui::NewFrame();
         sdf_begin_frame(io.DisplaySize.x, io.DisplaySize.y);
 
+        float ui_s = viewer_ui_scale(st);
         ImGuiViewport *vp = ImGui::GetMainViewport();
         ImGui::SetNextWindowPos(vp->Pos);
         ImGui::SetNextWindowSize(vp->Size);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0f);
-        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6.0f, 6.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(6.0f * st.dpi_scale, 6.0f * st.dpi_scale));
         ImGui::Begin("##main", nullptr,
                      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoBringToFrontOnFocus);
 
-        float min_canvas_w = std::min(320.0f, vp->Size.x * 0.55f);
-        float inspector_w = std::max(240.0f, std::min(460.0f, vp->Size.x * 0.30f));
-        if (vp->Size.x - inspector_w - 20.0f < min_canvas_w)
-            inspector_w = std::max(180.0f, vp->Size.x - min_canvas_w - 20.0f);
-        float canvas_w = std::max(120.0f, vp->Size.x - inspector_w - 20.0f);
+        float main_avail_w = std::max(200.0f, ImGui::GetContentRegionAvail().x);
+        float splitter_w   = std::max(6.0f, std::floor(7.0f * st.dpi_scale + 0.5f));
+        float min_canvas_w = std::min(280.0f * st.dpi_scale, main_avail_w * 0.45f);
+        float min_insp_w   = std::min(180.0f * st.dpi_scale, main_avail_w * 0.40f);
+        float max_insp_w   = std::max(min_insp_w, main_avail_w - min_canvas_w - splitter_w);
+        float inspector_w  = (st.inspector_w_dip > 0.0f)
+                           ? (st.inspector_w_dip * st.dpi_scale)
+                           : std::max(240.0f * ui_s, std::min(460.0f * ui_s, main_avail_w * 0.30f));
+        inspector_w = std::max(min_insp_w, std::min(max_insp_w, inspector_w));
+        float canvas_w = std::max(120.0f, main_avail_w - inspector_w - splitter_w);
         static float last_canvas_h = 0.0f;
-        float est_canvas_h = (last_canvas_h > 0.0f) ? last_canvas_h : std::max(120.0f, vp->Size.y - 96.0f);
+        float est_canvas_h = (last_canvas_h > 0.0f) ? last_canvas_h : std::max(120.0f, vp->Size.y - 96.0f * ui_s);
 
         viewer_draw_toolbar(st, canvas_w, est_canvas_h);
 
         float canvas_h = std::max(120.0f, ImGui::GetContentRegionAvail().y);
         last_canvas_h = canvas_h;
+        st.last_canvas_w = canvas_w;
+        st.last_canvas_h = canvas_h;
         if (first_frame) {
             viewer_fit_view(st, canvas_w, canvas_h);
             first_frame = false;
@@ -1213,7 +1515,45 @@ int main(int argc, char **argv) {
         viewer_draw_canvas(st);
         ImGui::EndChild();
 
-        ImGui::SameLine();
+        /* Draggable vertical splitter between main canvas and right Inspector pane */
+        ImGui::SameLine(0.0f, 0.0f);
+        ImGui::InvisibleButton("##vsplit", ImVec2(splitter_w, canvas_h));
+        bool split_hov = ImGui::IsItemHovered();
+        bool split_act = ImGui::IsItemActive();
+        if (split_hov || split_act) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+        }
+        if (split_hov && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
+            st.inspector_w_dip = 0.0f;
+        }
+        if (split_act && ImGui::IsMouseDragging(ImGuiMouseButton_Left, 0.0f)) {
+            float next_insp = std::max(min_insp_w, std::min(max_insp_w, inspector_w - io.MouseDelta.x));
+            st.inspector_w_dip = next_insp / std::max(0.5f, st.dpi_scale);
+        }
+        {
+            ImVec2 smin = ImGui::GetItemRectMin();
+            ImVec2 smax = ImGui::GetItemRectMax();
+            ImDrawList *mdl = ImGui::GetWindowDrawList();
+            float sx = std::floor((smin.x + smax.x) * 0.5f);
+            if (split_hov || split_act) {
+                mdl->AddRectFilled(ImVec2(smin.x + 1.0f, smin.y), ImVec2(smax.x - 1.0f, smax.y),
+                                   split_act ? IM_COL32(46, 88, 142, 115) : IM_COL32(42, 72, 112, 75), 2.0f);
+            }
+            ImU32 line_col = split_act ? IM_COL32(106, 180, 255, 255)
+                           : split_hov ? IM_COL32(82, 146, 224, 235)
+                                       : IM_COL32(52, 56, 68, 185);
+            mdl->AddLine(ImVec2(sx, smin.y + 4.0f), ImVec2(sx, smax.y - 4.0f), line_col,
+                         (split_hov || split_act) ? std::max(2.0f, 2.0f * st.dpi_scale) : 1.0f);
+            float cy = (smin.y + smax.y) * 0.5f;
+            float grip_h = 28.0f * st.dpi_scale;
+            float grip_hw = 1.5f * st.dpi_scale;
+            ImU32 grip_col = (split_hov || split_act) ? IM_COL32(165, 212, 255, 245) : IM_COL32(96, 104, 122, 185);
+            mdl->AddRectFilled(ImVec2(sx - grip_hw, cy - grip_h * 0.5f),
+                               ImVec2(sx + grip_hw, cy + grip_h * 0.5f),
+                               grip_col, 2.0f * st.dpi_scale);
+        }
+
+        ImGui::SameLine(0.0f, 0.0f);
         ImGui::BeginChild("##right_pane", ImVec2(0, 0), true);
         viewer_draw_inspector(st);
         viewer_draw_prompt_tray(st);
@@ -1231,7 +1571,7 @@ int main(int argc, char **argv) {
                 std::lock_guard<std::mutex> lk(bg_indexer.mu);
                 st.bg_index_stage = bg_indexer.stage;
             }
-            ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + canvas_w * 0.5f, vp->Pos.y + 62.0f),
+            ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + canvas_w * 0.5f, vp->Pos.y + 62.0f * ui_s),
                                     ImGuiCond_Always, ImVec2(0.5f, 0.0f));
             ImGui::Begin("##bg_idx_banner", nullptr,
                          ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
@@ -1246,7 +1586,7 @@ int main(int argc, char **argv) {
             else
                 snprintf(pbuf, sizeof(pbuf), "%s %s", st.bg_index_stage.c_str(), st.bg_index_label.c_str());
             ImGui::TextUnformatted(pbuf);
-            ImGui::ProgressBar(frac, ImVec2(260.0f, 8.0f), "");
+            ImGui::ProgressBar(frac, ImVec2(260.0f * ui_s, 8.0f * ui_s), "");
             ImGui::End();
         }
 
@@ -1366,10 +1706,12 @@ int main(int argc, char **argv) {
             }
         }
 
+        int fb_w = std::max(1, (int)(io.DisplaySize.x * io.DisplayFramebufferScale.x));
+        int fb_h = std::max(1, (int)(io.DisplaySize.y * io.DisplayFramebufferScale.y));
         {
             MC_PROF_SCOPE("imgui_render_gl");
             ImGui::Render();
-            glViewport(0, 0, (int)io.DisplaySize.x, (int)io.DisplaySize.y);
+            glViewport(0, 0, fb_w, fb_h);
             glClearColor(0.07f, 0.08f, 0.10f, 1.0f);
             glClear(GL_COLOR_BUFFER_BIT);
             ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
@@ -1385,8 +1727,7 @@ int main(int argc, char **argv) {
             if (script.rec_remaining > 0) {
                 char fpath[1024];
                 snprintf(fpath, sizeof(fpath), "%s/frame_%05d.png", script.rec_dir.c_str(), script.rec_idx++);
-                int dw = (int)io.DisplaySize.x, dh = (int)io.DisplaySize.y;
-                if (!save_screenshot_png(dw, dh, fpath)) {
+                if (!save_screenshot_png(fb_w, fb_h, fpath)) {
                     fprintf(stderr, "viewer: failed to save record frame %s\n", fpath);
                     script.rec_remaining = 0;
                 } else {
@@ -1416,9 +1757,8 @@ int main(int argc, char **argv) {
                     if (!st.git_history.ready && st.git_history.loading) script.wait_git = true;
                 } else if (cmd == "screenshot") {
                     std::string out_png; iss >> out_png;
-                    int dw = (int)io.DisplaySize.x, dh = (int)io.DisplaySize.y;
-                    if (save_screenshot_png(dw, dh, out_png))
-                        printf("viewer: saved screenshot %s (%dx%d)\n", out_png.c_str(), dw, dh);
+                    if (save_screenshot_png(fb_w, fb_h, out_png))
+                        printf("viewer: saved screenshot %s (%dx%d)\n", out_png.c_str(), fb_w, fb_h);
                     else
                         fprintf(stderr, "viewer: failed to save screenshot %s\n", out_png.c_str());
                 } else if (cmd == "record") {
@@ -1607,6 +1947,12 @@ int main(int argc, char **argv) {
                 } else if (cmd == "resize") {
                     int rw = 1280, rh = 720; iss >> rw >> rh;
                     if (rw >= 640 && rh >= 420) SDL_SetWindowSize(window, rw, rh);
+                } else if (cmd == "font_scale") {
+                    float fs_v = 1.0f; iss >> fs_v;
+                    st.ui_font_scale = std::max(0.75f, std::min(2.00f, fs_v));
+                } else if (cmd == "split") {
+                    float w_dip = 0.0f; iss >> w_dip;
+                    st.inspector_w_dip = std::max(0.0f, w_dip);
                 } else if (cmd == "sdf") {
                     int v = 1; iss >> v;
                     st.use_sdf_rects = (v != 0);

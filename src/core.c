@@ -231,7 +231,18 @@ static int publish_index(MarshalHandleHeader *h, const char *path) {
     FILE *f = fopen(tmp, "wb");
     int ok = f && marshal_handle_write_to_handle(h, f);
     if (f && fclose(f) != 0) ok = 0;
-    if (ok) ok = MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING) != 0;
+    if (ok) {
+        ok = 0;
+        for (int attempt = 0; attempt < 10; attempt++) {
+            if (MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING) != 0) {
+                ok = 1;
+                break;
+            }
+            DWORD e = GetLastError();
+            if (e != ERROR_SHARING_VIOLATION && e != ERROR_ACCESS_DENIED) break;
+            Sleep(50);
+        }
+    }
     if (!ok) DeleteFileA(tmp);
     free(tmp);
     return ok;

@@ -24,10 +24,12 @@ ifeq ($(OS),Windows_NT)
 CC      ?= gcc
 CXX     ?= g++
 AR      ?= ar
+WINDRES ?= windres
 else
 CC      := $(if $(shell command -v x86_64-w64-mingw32-gcc-posix 2>/dev/null),x86_64-w64-mingw32-gcc-posix,x86_64-w64-mingw32-gcc)
 CXX     := $(if $(shell command -v x86_64-w64-mingw32-g++-posix 2>/dev/null),x86_64-w64-mingw32-g++-posix,x86_64-w64-mingw32-g++)
 AR      := x86_64-w64-mingw32-ar
+WINDRES := x86_64-w64-mingw32-windres
 endif
 EXE     := .exe
 BUILD   := build/win64/obj
@@ -35,12 +37,16 @@ BIN     := bin/win64
 WIN_DEPS ?= build/win64/deps
 WIN_SDL2 ?= $(WIN_DEPS)/sdl2/x86_64-w64-mingw32
 WIN_LLVM ?= $(WIN_DEPS)/llvm
+WIN_FREETYPE ?= $(WIN_DEPS)/freetype
 CFLAGS   := -O2 -g -D_WIN32_WINNT=0x0601 -D__USE_MINGW_ANSI_STDIO=1 -Wall -Wextra -Wno-unused-parameter
 CXXFLAGS := -O2 -g -std=c++17 -D_WIN32_WINNT=0x0601 -D__USE_MINGW_ANSI_STDIO=1 -fno-exceptions -fno-rtti -fno-threadsafe-statics -Wall -Wextra -Wno-unused-parameter
-LDFLAGS  := -static-libgcc -static-libstdc++
+LDFLAGS  := -static-libgcc -static-libstdc++ -Wl,--stack,8388608
+VIEWER_LDFLAGS := -mwindows
 SYS_LIBS := -lm -Wl,-Bstatic,--whole-archive -lwinpthread -Wl,--no-whole-archive,-Bdynamic
 SDL_CFLAGS := -I$(WIN_SDL2)/include -I$(WIN_SDL2)/include/SDL2
 SDL_LIBS   := $(WIN_SDL2)/lib/libSDL2.dll.a
+FT_CFLAGS  := -DIMGUI_ENABLE_FREETYPE -I$(WIN_FREETYPE)/include -I$(WIN_FREETYPE)/include/freetype2
+FT_LIBS    := $(if $(wildcard $(WIN_FREETYPE)/lib/libfreetype.a),$(WIN_FREETYPE)/lib/libfreetype.a,$(WIN_FREETYPE)/lib/libfreetype.dll.a)
 GL_LIBS    := -lopengl32
 LIBCLANG   := $(if $(wildcard $(WIN_LLVM)/lib/libclang.lib),$(WIN_LLVM)/lib/libclang.lib,$(WIN_LLVM)/lib/libclang.dll.a)
 LIBCLANG_INC :=
@@ -54,9 +60,12 @@ BIN     ?= bin
 CFLAGS  ?= -O2 -g -Wall -Wextra -Wno-unused-parameter
 CXXFLAGS ?= -O2 -g -std=c++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics -Wall -Wextra -Wno-unused-parameter
 LDFLAGS ?= -rdynamic
+VIEWER_LDFLAGS :=
 SYS_LIBS := -lm -lpthread -ldl
 SDL_CFLAGS := $(shell pkg-config --cflags sdl2 2>/dev/null)
 SDL_LIBS   := $(shell pkg-config --libs sdl2 2>/dev/null || echo -lSDL2)
+FT_CFLAGS  := -DIMGUI_ENABLE_FREETYPE $(shell pkg-config --cflags freetype2 2>/dev/null || echo -I/usr/include/freetype2)
+FT_LIBS    := $(shell pkg-config --libs freetype2 2>/dev/null || echo -lfreetype)
 GL_LIBS    := $(shell pkg-config --libs gl 2>/dev/null || echo -lGL)
 # Link the system libclang runtime directly (only libclang.so.1 may be
 # installed without a -dev symlink). LIBCLANG_PATH is overridable.
@@ -74,7 +83,9 @@ endif
 CFLAGS += -Werror $(INSTRUMENT)
 CXXFLAGS += -Werror $(INSTRUMENT)
 INC     := -Iinclude -Ithird_party/marshal -Ithird_party -Ithird_party/stb
-IMGUI_INC := -Ithird_party/imgui -Ithird_party/imgui/backends
+IMGUI_INC := -Ithird_party/imgui -Ithird_party/imgui/backends -Ithird_party/imgui/misc/freetype
+HOST_CC ?= $(if $(filter Windows_NT,$(OS)),gcc,cc)
+HOST_EXE := $(if $(filter Windows_NT,$(OS)),.exe,)
 
 MARSHAL_SRCS := $(shell ls third_party/marshal/marshal_*.c | grep -vE '(deprecated|old|orderd)') \
                 third_party/marshal/marshal_code_gen_test.c \
@@ -93,14 +104,18 @@ IMGUI_SRCS := third_party/imgui/imgui.cpp \
               third_party/imgui/imgui_draw.cpp \
               third_party/imgui/imgui_tables.cpp \
               third_party/imgui/imgui_widgets.cpp \
+              third_party/imgui/misc/freetype/imgui_freetype.cpp \
               third_party/imgui/backends/imgui_impl_sdl2.cpp \
               third_party/imgui/backends/imgui_impl_opengl3.cpp
 IMGUI_OBJ  := $(patsubst third_party/imgui/%.cpp,$(BUILD)/imgui/%.o,$(IMGUI_SRCS))
 VIEWER_SRCS := src/viewer/main.cpp src/viewer/graph_layout.cpp src/viewer/canvas.cpp src/viewer/panels.cpp src/viewer/pins.cpp src/viewer/targets.cpp src/viewer/file_dialog.cpp src/viewer/command_palette.cpp src/viewer/git_diff.cpp src/viewer/git_history.cpp src/viewer/sdf_renderer.cpp src/viewer/work_pool.cpp
-VIEWER_OBJ  := $(patsubst src/viewer/%.cpp,$(BUILD)/viewer/%.o,$(VIEWER_SRCS))
+VIEWER_OBJ  := $(patsubst src/viewer/%.cpp,$(BUILD)/viewer/%.o,$(VIEWER_SRCS)) $(BUILD)/viewer/embedded_fonts.o
+ifeq ($(TARGET),win64)
+VIEWER_OBJ  += $(BUILD)/viewer/managerc_res.o
+endif
 
 .PHONY: all clean test test-stress distclean prof debug help win win-deps win-test
-all: $(BIN)/introspect$(EXE) $(BIN)/viewer$(EXE) $(BIN)/mc_dump$(EXE) $(BIN)/diff_contracts$(EXE) $(BIN)/mc_prof_dump$(EXE)
+all: $(BIN)/introspect$(EXE) $(BIN)/ManagerC$(EXE) $(BIN)/mc_dump$(EXE) $(BIN)/diff_contracts$(EXE) $(BIN)/mc_prof_dump$(EXE)
 ifeq ($(TARGET),win64)
 all: $(BIN)/SDL2.dll $(BIN)/libclang.dll $(BIN)/lib/clang/.copied
 endif
@@ -140,17 +155,35 @@ $(BIN)/introspect$(EXE): src/introspect.c $(FRONTEND_OBJ) $(CORE_OBJ) $(LIBMARS)
 	@mkdir -p $(BIN)
 	$(CC) $(CFLAGS) $(LDFLAGS) $(INC) $(LIBCLANG_INC) -o $@ src/introspect.c $(FRONTEND_OBJ) $(CORE_OBJ) $(LIBMARS) $(LIBCLANG) $(SYS_LIBS)
 
+build/embed_fonts$(HOST_EXE): scripts/embed_fonts.c
+	@mkdir -p build
+	$(HOST_CC) -O2 -Wall -Wextra -o $@ $<
+
+$(BUILD)/viewer/embedded_fonts.c: assets/fonts/Roboto-Regular.ttf assets/fonts/JetBrainsMono-Regular.ttf assets/icon/managerc_64.rgba build/embed_fonts$(HOST_EXE)
+	@mkdir -p $(dir $@)
+	./build/embed_fonts$(HOST_EXE) $@ mc_font_roboto_regular_ttf assets/fonts/Roboto-Regular.ttf mc_font_jetbrains_mono_ttf assets/fonts/JetBrainsMono-Regular.ttf mc_icon_64_rgba assets/icon/managerc_64.rgba
+
+$(BUILD)/viewer/embedded_fonts.o: $(BUILD)/viewer/embedded_fonts.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+ifeq ($(TARGET),win64)
+$(BUILD)/viewer/managerc_res.o: assets/icon/managerc.rc assets/icon/managerc.ico assets/icon/managerc.manifest
+	@mkdir -p $(dir $@)
+	$(WINDRES) -Iassets/icon $< -O coff -o $@
+endif
+
 $(BUILD)/imgui/%.o: third_party/imgui/%.cpp
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -w $(IMGUI_INC) $(SDL_CFLAGS) -MMD -MP -c $< -o $@
+	$(CXX) $(CXXFLAGS) -w $(IMGUI_INC) $(SDL_CFLAGS) $(FT_CFLAGS) -MMD -MP -c $< -o $@
 
 $(BUILD)/viewer/%.o: src/viewer/%.cpp src/viewer/viewer_state.h src/viewer/git_history.h include/core.h include/schema.h include/mc_prof.h
 	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) $(INC) $(IMGUI_INC) $(SDL_CFLAGS) -MMD -MP -c $< -o $@
+	$(CXX) $(CXXFLAGS) $(INC) $(IMGUI_INC) $(SDL_CFLAGS) $(FT_CFLAGS) -MMD -MP -c $< -o $@
 
-$(BIN)/viewer$(EXE): $(VIEWER_OBJ) $(IMGUI_OBJ) $(CORE_OBJ) $(LIBMARS)
+$(BIN)/ManagerC$(EXE): $(VIEWER_OBJ) $(IMGUI_OBJ) $(CORE_OBJ) $(LIBMARS)
 	@mkdir -p $(BIN)
-	$(CXX) $(CXXFLAGS) $(LDFLAGS) -o $@ $(VIEWER_OBJ) $(IMGUI_OBJ) $(CORE_OBJ) $(LIBMARS) $(SDL_LIBS) $(GL_LIBS) $(SYS_LIBS)
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) $(VIEWER_LDFLAGS) -o $@ $(VIEWER_OBJ) $(IMGUI_OBJ) $(CORE_OBJ) $(LIBMARS) $(SDL_LIBS) $(FT_LIBS) $(GL_LIBS) $(SYS_LIBS)
 
 $(BIN)/mc_dump$(EXE): src/mc_dump.c $(CORE_OBJ) $(LIBMARS)
 	@mkdir -p $(BIN)
@@ -235,7 +268,14 @@ prof-coz:
 
 WIN_SDL2_URL ?= https://github.com/libsdl-org/SDL/releases/download/release-2.30.11/SDL2-devel-2.30.11-mingw.tar.gz
 WIN_LLVM_URL ?= https://github.com/llvm/llvm-project/releases/download/llvmorg-14.0.6/LLVM-14.0.6-win64.exe
+WIN_FREETYPE_URL ?= https://github.com/freetype/freetype/archive/refs/tags/VER-2-13-3.tar.gz
 WIN_DEPS_DIR ?= build/win64/deps
+WIN_CC := $(if $(filter Windows_NT,$(OS)),gcc,$(if $(shell command -v x86_64-w64-mingw32-gcc-posix 2>/dev/null),x86_64-w64-mingw32-gcc-posix,x86_64-w64-mingw32-gcc))
+WIN_AR := $(if $(filter Windows_NT,$(OS)),ar,x86_64-w64-mingw32-ar)
+WIN_FT_SRCS := src/base/ftsystem.c src/base/ftinit.c src/base/ftdebug.c src/base/ftbase.c \
+               src/base/ftbbox.c src/base/ftbitmap.c src/base/ftglyph.c src/base/ftmm.c src/base/ftsynth.c \
+               src/autofit/autofit.c src/cff/cff.c src/gzip/ftgzip.c src/psaux/psaux.c src/pshinter/pshinter.c \
+               src/psnames/psnames.c src/raster/raster.c src/sfnt/sfnt.c src/smooth/smooth.c src/truetype/truetype.c
 
 win-deps:
 	@if [ ! -f "$(WIN_DEPS_DIR)/sdl2/x86_64-w64-mingw32/bin/SDL2.dll" ]; then \
@@ -253,9 +293,28 @@ win-deps:
 		7z x -y "-o$(WIN_DEPS_DIR)/llvm" "$(WIN_DEPS_DIR)/llvm.exe" bin/libclang.dll lib/libclang.lib lib/clang/14.0.6/include >/dev/null; \
 		rm -f "$(WIN_DEPS_DIR)/llvm.exe"; \
 	fi
+	@if [ ! -f "$(WIN_DEPS_DIR)/freetype/lib/libfreetype.a" ]; then \
+		if [ ! -f "$(WIN_DEPS_DIR)/freetype/include/ft2build.h" ]; then \
+			echo "Fetching FreeType 2.13.3 source for Win64 static build..."; \
+			mkdir -p "$(WIN_DEPS_DIR)/freetype"; \
+			curl -fL --retry 3 -o "$(WIN_DEPS_DIR)/freetype.tar.gz" "$(WIN_FREETYPE_URL)"; \
+			tar -xzf "$(WIN_DEPS_DIR)/freetype.tar.gz" -C "$(WIN_DEPS_DIR)/freetype" --strip-components=1; \
+			rm -f "$(WIN_DEPS_DIR)/freetype.tar.gz"; \
+		fi; \
+		echo "Building static Win64 libfreetype.a..."; \
+		mkdir -p "$(WIN_DEPS_DIR)/freetype/obj" "$(WIN_DEPS_DIR)/freetype/lib"; \
+		objs=""; \
+		for s in $(WIN_FT_SRCS); do \
+			o="$(WIN_DEPS_DIR)/freetype/obj/$$(basename $$s .c).o"; \
+			$(WIN_CC) -O2 -w -DFT2_BUILD_LIBRARY -DFT_CONFIG_MODULES_H='<ftmodule.h>' -UFT_CONFIG_OPTION_USE_ZLIB -UFT_CONFIG_OPTION_USE_LZW -Ithird_party/freetype_win_cfg -I"$(WIN_DEPS_DIR)/freetype/include" -c "$(WIN_DEPS_DIR)/freetype/$$s" -o "$$o" || exit 1; \
+			objs="$$objs $$o"; \
+		done; \
+		$(WIN_AR) rcs "$(WIN_DEPS_DIR)/freetype/lib/libfreetype.a" $$objs; \
+		rm -rf "$(WIN_DEPS_DIR)/freetype/obj"; \
+	fi
 
 win:
-	@if [ ! -f "$(or $(WIN_SDL2),$(WIN_DEPS_DIR)/sdl2/x86_64-w64-mingw32)/bin/SDL2.dll" ] || [ ! -f "$(or $(WIN_LLVM),$(WIN_DEPS_DIR)/llvm)/bin/libclang.dll" ]; then $(MAKE) win-deps; fi
+	@if [ ! -f "$(or $(WIN_SDL2),$(WIN_DEPS_DIR)/sdl2/x86_64-w64-mingw32)/bin/SDL2.dll" ] || [ ! -f "$(or $(WIN_LLVM),$(WIN_DEPS_DIR)/llvm)/bin/libclang.dll" ] || ( [ ! -f "$(or $(WIN_FREETYPE),$(WIN_DEPS_DIR)/freetype)/lib/libfreetype.a" ] && [ ! -f "$(or $(WIN_FREETYPE),$(WIN_DEPS_DIR)/freetype)/lib/libfreetype.dll.a" ] ); then $(MAKE) win-deps; fi
 	$(MAKE) TARGET=win64 all
 
 WINE ?= wine64
@@ -265,18 +324,18 @@ win-test: win
 	MC_NO_CACHE=1 $$RUN bin/win64/introspect.exe --files samples/packet_demo/sim.c samples/packet_demo/ui.c --out build/win64/test/packet_demo.marshal --src-root samples/packet_demo -Isamples/packet_demo && \
 	$$RUN bin/win64/mc_dump.exe build/win64/test/packet_demo.marshal >/dev/null && \
 	$$RUN bin/win64/diff_contracts.exe build/win64/test/packet_demo.marshal build/win64/test/packet_demo.marshal build/win64/test/diff.marshal && \
-	$$RUN bin/win64/viewer.exe build/win64/test/packet_demo.marshal --headless-check && \
+	$$RUN bin/win64/ManagerC.exe build/win64/test/packet_demo.marshal --headless-check && \
 	MC_NO_CACHE=1 $$RUN bin/win64/introspect.exe --files tests/fixtures/java/Counter.java --out build/win64/test/java.marshal --src-root tests/fixtures/java && \
-	$$RUN bin/win64/viewer.exe build/win64/test/java.marshal --headless-check
+	$$RUN bin/win64/ManagerC.exe build/win64/test/java.marshal --headless-check
 
 help:
 	@printf '%s\n' \
 	  'ManagerC build targets:' \
-	  '  make            Build Linux binaries in bin/ (introspect, viewer, mc_dump, diff_contracts, mc_prof_dump)' \
+	  '  make            Build Linux binaries in bin/ (ManagerC, introspect, mc_dump, diff_contracts, mc_prof_dump)' \
 	  '  make test       Run full Linux gate (graph fixtures, contracts, profiler, ASan/UBSan stress & controls)' \
 	  '  make win        Cross-compile self-contained Win64 bundle in bin/win64/ (auto-fetches SDL2 + libclang)' \
 	  '  make win-deps   Download/cache Win64 SDL2 & LLVM 14 libclang into build/win64/deps/' \
-	  '  make win-test   Build Win64 and smoke-test introspect, mc_dump, diff_contracts, viewer under Wine' \
+	  '  make win-test   Build Win64 and smoke-test ManagerC, introspect, mc_dump, diff_contracts under Wine' \
 	  '  make bench      Run ManagerC (and optional RAMSHACKLE=path) performance benchmarks' \
 	  '  make debug      Build Linux binaries with ASan + UBSan' \
 	  '  make clean      Remove compiled objects and bin/ (preserves cached build/win64/deps/)' \

@@ -215,7 +215,7 @@ static void check_index(Fixture test, int manifest) {
         if (!strncmp(p, root, n) && p[n] == '/') memmove(p, p+n+1, strlen(p+n+1)+1);
     }
     facts(name, test.name, actual, 0);
-    path(tool, bin, "viewer", "");
+    path(tool, bin, "ManagerC", "");
     path(profile, out, "headless.spall", "");
     char *report = RUN(tool, target, "--headless-check", "--prof-out", profile);
     if (!strstr(report, "viewer --headless-check: PASS")) fail("missing viewer result");
@@ -242,7 +242,7 @@ static void check_packet(void) {
     char packet[PATH_MAX], trace[PATH_MAX], tool[PATH_MAX];
     path(packet, out, "packet_demo.marshal", "");
     fresh(trace, "hitch", ".spall");
-    path(tool, bin, "viewer", "");
+    path(tool, bin, "ManagerC", "");
     char *log = RUN(tool, packet, "--headless-check", "--check-spike", "--prof-out", trace);
     path(tool, bin, "mc_prof_dump", "");
     char *zones = RUN(tool, trace, "--spikes", "50");

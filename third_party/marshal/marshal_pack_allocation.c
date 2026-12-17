@@ -92,8 +92,8 @@ size_t marshal_pack_allocation_validate(uint8 *buffer, size_t size, boolean sile
 			printf("MARSHAL Error: Not enough memory to store header of allocation.\n");
 		return 0;
 	}
-	content_size = MARSHAL_PACK_ALLOCATION_UNPACK_SIZE_GET(buffer);
-	if(content_size > size)
+	content_size = MARSHAL_PACK_ALLOCATION_CONTENT_SIZE_GET(buffer);
+	if(MARSHAL_PACK_ALLOCATION_PACK_SIZE_GET(content_size, (((buffer)[0] >> 5) & 7)) > size)
 	{
 		if(!silent)
 			printf("MARSHAL Error: Not enough memory to store content of allocation.\n");

@@ -475,7 +475,9 @@ void viewer_draw_open_dialog(ViewerState &st) {
         ImGui::OpenPopup(popup_id);
     }
 
-    ImVec2 center = ImGui::GetMainViewport()->GetCenter();
+    float us = viewer_ui_scale(st);
+    ImGuiViewport *vp = ImGui::GetMainViewport();
+    ImVec2 center = vp->GetCenter();
     ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.35f));
 
     if (!ImGui::BeginPopupModal(popup_id, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
@@ -518,7 +520,7 @@ void viewer_draw_open_dialog(ViewerState &st) {
     if (ImGui::IsWindowAppearing()) {
         ImGui::SetKeyboardFocusHere();
     }
-    ImGui::SetNextItemWidth(560.0f);
+    ImGui::SetNextItemWidth(std::min(560.0f * us, std::max(260.0f, vp->Size.x - 48.0f * us)));
 
     /* pathbefore: compute query, cached listing, ranked picks, and key interception */
     PathField pf;
@@ -691,9 +693,9 @@ void viewer_draw_open_dialog(ViewerState &st) {
     }
 
     ImGui::Spacing();
-    bool ok = ImGui::Button("Open", ImVec2(120.0f, 0.0f)) || enter;
+    bool ok = ImGui::Button("Open", ImVec2(120.0f * us, 0.0f)) || enter;
     ImGui::SameLine();
-    bool cancel = ImGui::Button("Cancel", ImVec2(120.0f, 0.0f)) || ImGui::Shortcut(ImGuiKey_Escape);
+    bool cancel = ImGui::Button("Cancel", ImVec2(120.0f * us, 0.0f)) || ImGui::Shortcut(ImGuiKey_Escape);
     if (ok) {
         if (validate_and_submit_path(st, st.open_dialog_buf)) {
             ImGui::CloseCurrentPopup();

@@ -272,7 +272,7 @@ static void benchmark(char *root, char *repo, int trials, int gui) {
     puts("");
     fflush(stdout);
     join(index,repo,"bin/introspect");
-    join(viewer,repo,"bin/viewer");
+    join(viewer,repo,"bin/ManagerC");
     join(dump,repo,"bin/mc_prof_dump");
     join(data,work,"index.marshal");
     const char *args[] = {index,"--files-from","files.txt","--out","index.marshal","--src-root",".",

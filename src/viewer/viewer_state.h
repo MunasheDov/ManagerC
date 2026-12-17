@@ -426,10 +426,14 @@ struct ViewerState {
     GitHistoryState git_history;
     TimelineState timeline;
 
-    /* Baked multi-size fonts for crisp dynamic zoom (12, 16, 21, 28px) */
-    ImFont *fonts[4] = { nullptr, nullptr, nullptr, nullptr };
+    /* Baked FreeType multi-size fonts for crisp UI + dynamic canvas zoom */
+    ImFont *fonts[5] = { nullptr, nullptr, nullptr, nullptr, nullptr };
+    float font_sizes[5] = { 12.0f, 16.5f, 22.0f, 32.0f, 44.0f };
     ImFont *code_font = nullptr;
-    float ui_font_scale = 1.0f;      /* user-configurable global UI & canvas font scale */
+    float dpi_scale = 1.0f;          /* OS/monitor DPI scale (Win32 Per-Monitor-V2 / X11) */
+    float fb_scale = 1.0f;           /* Framebuffer pixel ratio (Wayland / Retina) */
+    float ui_font_scale = 1.0f;      /* user-configurable global UI & canvas font scale (0.75..2.00) */
+    float inspector_w_dip = 0.0f;    /* user-dragged inspector width in DIPs (0 = auto) */
 
     /* Floating custom-note popup & right-click context menu */
     char note_buf[512] = {};
@@ -525,7 +529,11 @@ void viewer_draw_open_dialog(ViewerState &st);
 /* command_palette.cpp (Prospero Ctrl+K / raddbg-inspired command & symbol palette) */
 void viewer_request_command_palette(ViewerState &st, const char *initial_query = "");
 void viewer_draw_command_palette(ViewerState &st, float canvas_w, float canvas_h);
-void viewer_apply_prospero_theme();
+void viewer_apply_prospero_theme(float scale = 1.0f);
+
+inline float viewer_ui_scale(const ViewerState &st) {
+    return st.dpi_scale * st.ui_font_scale;
+}
 
 /* canvas.cpp */
 void viewer_draw_canvas(ViewerState &st);

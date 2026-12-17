@@ -122,29 +122,30 @@ void main() {
     float top_px    = v_params0.w;
 
     float d = sd_rounded_box(v_pos, v_half_sz, r);
-    // Analytic 1px AA coverage for outer edge
-    float outer_cov = clamp(0.5 - d, 0.0, 1.0);
+    // Analytic 1-physical-pixel AA coverage (automatically crisp at 1x and HiDPI 2x)
+    float aa = max(0.25, abs(dFdx(v_pos.x)));
+    float outer_cov = clamp(0.5 - d / aa, 0.0, 1.0);
     if (outer_cov <= 0.001) discard;
 
     // Base fill + clipped inner accent stripes
     vec4 inner = v_fill;
     if (top_px > 0.0) {
-        float t = clamp(top_px - (v_pos.y + v_half_sz.y), 0.0, 1.0);
+        float t = clamp((top_px - (v_pos.y + v_half_sz.y)) / aa, 0.0, 1.0);
         inner = mix(inner, v_top_col, t * v_top_col.a);
     }
     if (left_px > 0.0) {
-        float t = clamp(left_px - (v_pos.x + v_half_sz.x), 0.0, 1.0);
+        float t = clamp((left_px - (v_pos.x + v_half_sz.x)) / aa, 0.0, 1.0);
         inner = mix(inner, v_left_col, t * v_left_col.a);
     }
     if (v_right_px > 0.0) {
-        float t = clamp(v_right_px - (v_half_sz.x - v_pos.x), 0.0, 1.0);
+        float t = clamp((v_right_px - (v_half_sz.x - v_pos.x)) / aa, 0.0, 1.0);
         inner = mix(inner, v_right_col, t * v_right_col.a);
     }
 
     // Crisp analytic inner border
     vec4 col = inner;
     if (border_px > 0.0 && v_border.a > 0.001) {
-        float b_cov = clamp(d + border_px + 0.5, 0.0, 1.0);
+        float b_cov = clamp((d + border_px) / aa + 0.5, 0.0, 1.0);
         col = mix(inner, v_border, b_cov * v_border.a);
     }
 

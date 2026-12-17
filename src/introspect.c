@@ -1900,12 +1900,49 @@ static double edge_weight_kind(uint32_t kind) {
     }
 }
 
-/* Build the aggregated weighted file graph from Builder edges. */
+static int cmp_wedge(const void *pa, const void *pb) {
+    const WEdge *x = (const WEdge *)pa;
+    const WEdge *y = (const WEdge *)pb;
+    if (x->a != y->a) return (x->a < y->a) ? -1 : 1;
+    if (x->b != y->b) return (x->b < y->b) ? -1 : 1;
+    return 0;
+}
+
+/* Sort, deduplicate, and sum parallel undirected edges (a < b) in O(E log E) time and O(E) memory. */
+static WEdge *coalesce_wedges(WEdge *raw, uint32_t nraw, uint32_t nn,
+                              uint32_t *out_ne, double **out_deg, double *out_m2) {
+    double *deg = (double *)calloc(nn ? nn : 1, sizeof(double));
+    if (!deg) { fprintf(stderr, "introspect: out of memory\n"); exit(1); }
+    double m2 = 0.0;
+    uint32_t out = 0;
+    if (nraw > 0) {
+        qsort(raw, nraw, sizeof(WEdge), cmp_wedge);
+        for (uint32_t i = 0; i < nraw; i++) {
+            if (raw[i].w <= 0.0) continue;
+            if (out > 0 && raw[out - 1].a == raw[i].a && raw[out - 1].b == raw[i].b) {
+                raw[out - 1].w += raw[i].w;
+            } else {
+                raw[out++] = raw[i];
+            }
+        }
+        for (uint32_t i = 0; i < out; i++) {
+            deg[raw[i].a] += raw[i].w;
+            deg[raw[i].b] += raw[i].w;
+            m2 += 2.0 * raw[i].w;
+        }
+    }
+    *out_ne = out;
+    *out_deg = deg;
+    *out_m2 = m2;
+    return raw;
+}
+
+/* Build the aggregated weighted file graph from Builder edges (sparse O(E log E)). */
 static WEdge *build_file_graph(Builder *b, uint32_t *out_nedges, double **out_deg, double *out_m2) {
     uint32_t nf = b->nfiles;
-    /* dense accumulator (nfiles is small: hundreds at most) */
-    double *mat = xmalloc(sizeof(double) * (size_t)nf * nf);
-    memset(mat, 0, sizeof(double) * (size_t)nf * nf);
+    uint32_t cap = b->nedges > 64 ? b->nedges : 64;
+    uint32_t n = 0;
+    WEdge *raw = xmalloc(sizeof(WEdge) * cap);
     for (uint32_t e = 0; e < b->nedges; e++) {
         EdgeRow *ed = &b->edges[e];
         uint32_t fa = file_of_row_func(b, ed->from_fn);
@@ -1915,28 +1952,13 @@ static WEdge *build_file_graph(Builder *b, uint32_t *out_nedges, double **out_de
             fb = b->structs[ed->struct_idx].file_idx;
         if (fa >= nf || fb >= nf || fa == fb) continue;
         double w = edge_weight_kind(ed->kind);
-        mat[(size_t)fa * nf + fb] += w;
-        mat[(size_t)fb * nf + fa] += w;
+        if (n >= cap) { cap *= 2; raw = xrealloc(raw, sizeof(WEdge) * cap); }
+        raw[n].a = (fa < fb) ? fa : fb;
+        raw[n].b = (fa < fb) ? fb : fa;
+        raw[n].w = w;
+        n++;
     }
-    double *deg = xmalloc(sizeof(double) * nf);
-    double m2 = 0;
-    for (uint32_t i = 0; i < nf; i++) {
-        double d = 0;
-        for (uint32_t j = 0; j < nf; j++) d += mat[(size_t)i * nf + j];
-        deg[i] = d; m2 += d;
-    }
-    uint32_t cap = 64, n = 0;
-    WEdge *edges = xmalloc(sizeof(WEdge) * cap);
-    for (uint32_t i = 0; i < nf; i++)
-        for (uint32_t j = i + 1; j < nf; j++) {
-            double w = mat[(size_t)i * nf + j];
-            if (w <= 0) continue;
-            if (n >= cap) { cap *= 2; edges = xrealloc(edges, sizeof(WEdge) * cap); }
-            edges[n].a = i; edges[n].b = j; edges[n].w = w; n++;
-        }
-    free(mat);
-    *out_nedges = n; *out_deg = deg; *out_m2 = m2;
-    return edges;
+    return coalesce_wedges(raw, n, nf, out_nedges, out_deg, out_m2);
 }
 
 /* One Louvain local-moving pass over `nn` nodes with weighted edges.
@@ -2060,32 +2082,23 @@ static void run_louvain(Builder *b, double gamma) {
 
         if (ncom <= 1 || ncom == nn) { free(norm); break; }
 
-        /* aggregate graph over ncom supernodes */
-        double *mat = xmalloc(sizeof(double) * (size_t)ncom * ncom);
-        memset(mat, 0, sizeof(double) * (size_t)ncom * ncom);
+        /* aggregate graph over ncom supernodes (sparse O(E log E)) */
+        uint32_t ncap = cur_ne > 64 ? cur_ne : 64;
+        uint32_t nraw = 0;
+        WEdge *raw_n = xmalloc(sizeof(WEdge) * ncap);
         for (uint32_t e = 0; e < cur_ne; e++) {
             int ca = norm[cur_edges[e].a], cb = norm[cur_edges[e].b];
             if (ca == cb) continue;
-            mat[(size_t)ca * ncom + cb] += cur_edges[e].w;
-            mat[(size_t)cb * ncom + ca] += cur_edges[e].w;
+            if (nraw >= ncap) { ncap *= 2; raw_n = xrealloc(raw_n, sizeof(WEdge) * ncap); }
+            raw_n[nraw].a = (uint32_t)(ca < cb ? ca : cb);
+            raw_n[nraw].b = (uint32_t)(ca < cb ? cb : ca);
+            raw_n[nraw].w = cur_edges[e].w;
+            nraw++;
         }
-        double *ndeg = xmalloc(sizeof(double) * ncom);
-        double nm2 = 0;
-        for (int i = 0; i < ncom; i++) {
-            double d = 0;
-            for (int j = 0; j < ncom; j++) d += mat[(size_t)i * ncom + j];
-            ndeg[i] = d; nm2 += d;
-        }
-        uint32_t ncap = 64, nne = 0;
-        WEdge *nedges = xmalloc(sizeof(WEdge) * ncap);
-        for (int i = 0; i < ncom; i++)
-            for (int j = i + 1; j < ncom; j++) {
-                double w = mat[(size_t)i * ncom + j];
-                if (w <= 0) continue;
-                if (nne >= ncap) { ncap *= 2; nedges = xrealloc(nedges, sizeof(WEdge) * ncap); }
-                nedges[nne].a = (uint32_t)i; nedges[nne].b = (uint32_t)j; nedges[nne].w = w; nne++;
-            }
-        free(mat); free(norm);
+        uint32_t nne = 0;
+        double *ndeg = NULL, nm2 = 0.0;
+        WEdge *nedges = coalesce_wedges(raw_n, nraw, (uint32_t)ncom, &nne, &ndeg, &nm2);
+        free(norm);
         if (own_cur) { free(cur_edges); free(cur_deg); }
         cur_edges = nedges; cur_ne = nne; cur_deg = ndeg; cur_m2 = nm2;
         nn = ncom; own_cur = 1;
@@ -2959,8 +2972,13 @@ int main(int argc, char **argv) {
             parse_worker(&pool);
         } else {
             pthread_t threads[8];
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            /* libclang's recursive parser can exceed Windows' 1-2 MiB default worker stack. */
+            pthread_attr_setstacksize(&attr, 8u * 1024u * 1024u);
             for (uint32_t t = 0; t < nworkers; t++)
-                pthread_create(&threads[t], NULL, parse_worker, &pool);
+                pthread_create(&threads[t], &attr, parse_worker, &pool);
+            pthread_attr_destroy(&attr);
             for (uint32_t t = 0; t < nworkers; t++)
                 pthread_join(threads[t], NULL);
         }

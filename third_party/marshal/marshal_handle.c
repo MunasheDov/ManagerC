@@ -204,6 +204,11 @@ MarshalHandleHeader *marshal_handle_read_buffer(uint8 *buffer, size_t size, size
 	}
 	memcpy(&b[sizeof(MarshalHandleHeader)], buffer, size);
 	h = marshal_handle_create_static((MarshalHandleHeader *)b, &b[sizeof(MarshalHandleHeader)], size, verify);
+	if(h == NULL)
+	{
+		free(b);
+		return NULL;
+	}
 	h->flags = MARSHAL_HF_INVALID_HEADER_SIGNATURE;
 	h->pool_memory.used = size;
 	h->pool_memory.allocated = size + expected_growth;
@@ -348,7 +353,7 @@ void marshal_handle_free(MarshalHandleHeader *h)
 	prev = &h->pool_memory.next;
 	for(pool = h->pool_memory.next; pool != NULL; pool = next) /* remove all the links that have the highest bet set becaus they are not to be freed */
 	{
-		if(pool->allocated & (1 < 31))
+		if(pool->allocated & (1u << 31))
 			*prev = pool->next;
 		else
 			prev = &pool->next;
@@ -379,46 +384,60 @@ void *marshal_handle_memory_allocate(MarshalHandleHeader *h, size_t *output_size
 	MarshalPoolHeader *pool;
 	uint8 *pos;
 	size_t allocation, allocation_count = 0;
+	size_t aligned_min = (min_size + sizeof(uint64) - 1) & ~(size_t)7;
+	if(preferable_size < aligned_min)
+		preferable_size = aligned_min;
 	pool = &h->pool_memory;
 	while(TRUE)
 	{
-		if(pool->allocated - pool->used > min_size)
+		size_t pool_alloc = pool->allocated & ~0x80000000u;
+		if(pool_alloc > pool->used && pool_alloc - pool->used >= aligned_min)
 		{
-			pos = (uint8 *)&pool[1];
-			pos = &pos[pool->used];
-
-			min_size = pool->allocated - pool->used;
-			if(min_size > preferable_size)
-				min_size = preferable_size;
-			min_size += sizeof(uint64) - 1;
-			min_size &= ~7;
-			pool->used += min_size;
-			*output_size = min_size;
-			return pos;
+			size_t avail = pool_alloc - pool->used;
+			size_t take = avail;
+			if(take > preferable_size)
+				take = preferable_size;
+			take = (take + sizeof(uint64) - 1) & ~(size_t)7;
+			if(take > avail)
+				take = avail & ~(size_t)7;
+			if(take >= aligned_min)
+			{
+				pos = (uint8 *)&pool[1];
+				pos = &pos[pool->used];
+				pool->used += (uint32)take;
+				*output_size = take;
+				return pos;
+			}
 		}
 		if(pool->next == NULL)
 		{
-			allocation = 4096 << allocation_count;
-			if((preferable_size << 1) > allocation)
-				allocation = preferable_size;
-			allocation = ((allocation >> 12) + 1) << 12;
+			size_t min_total = aligned_min + sizeof(MarshalPoolHeader);
+			size_t pref_total = preferable_size + sizeof(MarshalPoolHeader);
+			if(min_total < aligned_min || aligned_min >= 0x80000000u)
+				return NULL;
+			allocation = (size_t)4096 << (allocation_count < 18 ? allocation_count : 18);
+			if(pref_total > allocation)
+				allocation = pref_total;
+			allocation = ((allocation + 4095) >> 12) << 12;
+			if(allocation < min_total)
+				allocation = min_total;
+			if(allocation - sizeof(MarshalPoolHeader) >= 0x80000000u)
+				allocation = min_total;
+			if(allocation - sizeof(MarshalPoolHeader) >= 0x80000000u)
+				return NULL;
 			pool = malloc(allocation);
 			if(pool == NULL)
 			{
-				allocation = min_size + sizeof(MarshalPoolHeader) + sizeof(uint64);
+				allocation = min_total;
 				pool = malloc(allocation);
 				if(pool == NULL)
 					return NULL;
 			}
-			pool->allocated = allocation - sizeof(MarshalPoolHeader);
+			pool->allocated = (uint32)(allocation - sizeof(MarshalPoolHeader));
 			pool->next = h->pool_memory.next;
 			h->pool_memory.next = pool;
-			min_size += sizeof(uint64) - 1;
-			min_size &= ~7;
-			pool->used = min_size;
-			if(pool->allocated >= (1 << 31))
-				pool->allocated = pool->used =  (1 << 31);
-			*output_size = min_size;
+			pool->used = (uint32)aligned_min;
+			*output_size = aligned_min;
 			return &pool[1]; 
 		}
 		allocation_count++;
@@ -734,7 +753,7 @@ uint8 *marshal_handle_add_to_end(MarshalHandleHeader *h, uint section_id, size_t
 		section->size = size;
 		return section->base_pointer;
 	}
-	if(section->base_size + size <= section->base_allocated)
+	if(section->inserts == NULL && section->base_size + size <= section->base_allocated)
 	{
 		data = &section->base_pointer[section->base_size];
 		section->base_size += size;
@@ -1523,6 +1542,7 @@ void marshal_handle_parse_grow_all(MarshalHandleHeader *h, uint section_id,
 			output = test_func(data, &add, &new_size, user);
 			if(output & 2)
 			{
+				size_t base_step = new_size;
 				section->size += new_size - add;
 				if(insert == NULL)
 				{
@@ -1544,6 +1564,8 @@ void marshal_handle_parse_grow_all(MarshalHandleHeader *h, uint section_id,
 						insert_new->size = new_size;
 						insert_new->allocated = size - sizeof(MarshalMemoryInsertHead);
 						write_func(data, (uint8 *)&insert_new[1], user);
+						p = &insert_new->next;
+						base_step = add;
 					}
 				}else
 				{
@@ -1551,7 +1573,7 @@ void marshal_handle_parse_grow_all(MarshalHandleHeader *h, uint section_id,
 					{
 						insert->start = base_pos + new_size; // if there is enough empty space in the base move the next insert start forward.
 						write_func(data, data, user);
-					}else if(insert->end == section->base_size && new_size <= section->base_allocated - base_pos)
+					}else if(base_pos + add == section->base_size && insert->start == section->base_size && insert->end == section->base_size && new_size <= section->base_allocated - base_pos)
 					{
 						write_func(data, data, user); // if we are the end of the base allocation, and there is space on the base allocation, move all inserts forward.
 						section->base_size = base_pos + new_size;
@@ -1571,9 +1593,15 @@ void marshal_handle_parse_grow_all(MarshalHandleHeader *h, uint section_id,
 						insert_new->size = new_size;
 						insert_new->allocated = size - sizeof(MarshalMemoryInsertHead);
 						write_func(data, (uint8 *)&insert_new[1], user);
+						p = &insert_new->next;
+						base_step = add;
 					}
 				}
-				add = new_size;
+				if(output & 1)
+					return;
+				progress += new_size;
+				base_pos += base_step;
+				continue;
 			}
 			if(output & 1)
 				return;

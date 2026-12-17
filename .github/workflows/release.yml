@@ -24,7 +24,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            gcc g++ make pkg-config libsdl2-dev libgl-dev libclang1-14 binutils
+            gcc g++ make pkg-config libsdl2-dev libfreetype-dev libgl-dev libclang1-14 binutils
 
       - name: Build and verify Linux binaries
         run: |
@@ -37,7 +37,7 @@ jobs:
         run: |
           STAGE="ManagerC-${TAG}-linux-x86_64"
           mkdir -p "${STAGE}"
-          cp bin/viewer bin/introspect bin/mc_dump bin/diff_contracts bin/mc_prof_dump "${STAGE}/"
+          cp bin/ManagerC bin/introspect bin/mc_dump bin/diff_contracts bin/mc_prof_dump "${STAGE}/"
           cp LICENSE docs/BUILD.md "${STAGE}/"
           tar -czf "${STAGE}.tar.gz" "${STAGE}"
           ls -lh "${STAGE}.tar.gz"
@@ -107,12 +107,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$bin\diff_contracts.exe" test_out/packet_demo.marshal test_out/packet_demo.marshal test_out/diff.marshal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "$bin\viewer.exe" test_out/packet_demo.marshal --headless-check
+          & "$bin\ManagerC.exe" test_out/packet_demo.marshal --headless-check | Out-Host
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
           & "$bin\introspect.exe" --files tests/fixtures/java/Counter.java --out test_out/java.marshal --src-root tests/fixtures/java
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "$bin\viewer.exe" test_out/java.marshal --headless-check
+          & "$bin\ManagerC.exe" test_out/java.marshal --headless-check | Out-Host
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   publish:
@@ -138,5 +138,5 @@ jobs:
             gh release create "${TAG}" ManagerC-* SHA256SUMS.txt \
               --repo "${GITHUB_REPOSITORY}" \
               --title "ManagerC ${TAG}" \
-              --notes $'### Downloads\n- **Windows (x64):** `ManagerC-'"${TAG}"$'-win64.zip` — self-contained bundle (`viewer.exe`, `introspect.exe`, `mc_dump.exe`, `diff_contracts.exe`, `mc_prof_dump.exe`, `SDL2.dll`, `libclang.dll`, Clang built-in headers). Requires OpenGL 3.3+ and Microsoft Visual C++ 2015–2022 Redistributable (x64); optional `git.exe` in `PATH` for Timeline/Heatmap/Diff views.\n- **Linux (x86_64, glibc 2.35+ / Ubuntu 22.04+):** `ManagerC-'"${TAG}"$'-linux-x86_64.tar.gz` — requires `libsdl2-2.0-0`, OpenGL 3.3+, and `libclang1-14` (or build from source via `make` on other distros).\n'
+              --notes $'### Downloads\n- **Windows (x64):** `ManagerC-'"${TAG}"$'-win64.zip` — self-contained bundle (`ManagerC.exe`, `introspect.exe`, `mc_dump.exe`, `diff_contracts.exe`, `mc_prof_dump.exe`, `SDL2.dll`, `libclang.dll`, Clang built-in headers). Requires OpenGL 3.3+ and Microsoft Visual C++ 2015–2022 Redistributable (x64); optional `git.exe` in `PATH` for Timeline/Heatmap/Diff views.\n- **Linux (x86_64, glibc 2.35+ / Ubuntu 22.04+):** `ManagerC-'"${TAG}"$'-linux-x86_64.tar.gz` — requires `libsdl2-2.0-0`, `libfreetype6`, OpenGL 3.3+, and `libclang1-14` (or build from source via `make` on other distros).\n'
           fi

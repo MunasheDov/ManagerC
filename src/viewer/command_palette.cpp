@@ -22,7 +22,7 @@ static ImVec4 rgb_v4(int r, int g, int b, float a = 1.0f) {
     return ImVec4(r / 255.0f, g / 255.0f, b / 255.0f, a);
 }
 
-void viewer_apply_prospero_theme() {
+void viewer_apply_prospero_theme(float scale) {
     ImGui::StyleColorsDark();
     ImGuiStyle &s = ImGui::GetStyle();
     s.WindowRounding    = 0.0f;
@@ -32,13 +32,16 @@ void viewer_apply_prospero_theme() {
     s.ScrollbarRounding = 4.0f;
     s.GrabRounding      = 4.0f;
     s.TabRounding       = 4.0f;
-    s.ScrollbarSize     = 10.0f;
+    s.ScrollbarSize     = 11.0f;
     s.WindowBorderSize  = 1.0f;
     s.ChildBorderSize   = 1.0f;
     s.PopupBorderSize   = 1.0f;
     s.FramePadding      = ImVec2(7.0f, 4.0f);
     s.ItemSpacing       = ImVec2(7.0f, 5.0f);
     s.TabBarBorderSize  = 1.0f;
+    if (scale > 0.1f && scale != 1.0f) {
+        s.ScaleAllSizes(scale);
+    }
 
     ImVec4 *c = s.Colors;
     c[ImGuiCol_Text]                 = rgb_v4(236, 238, 242);
@@ -373,10 +376,11 @@ void viewer_draw_command_palette(ViewerState &st, float canvas_w, float canvas_h
         ImGui::OpenPopup(popup_id);
     }
 
+    float us = viewer_ui_scale(st);
     ImGuiViewport *vp = ImGui::GetMainViewport();
     ImVec2 center = vp->GetCenter();
-    float pal_w = std::min(720.0f, std::max(300.0f, vp->Size.x - 24.0f));
-    ImGui::SetNextWindowPos(ImVec2(center.x, vp->Pos.y + 84.0f),
+    float pal_w = std::min(720.0f * us, std::max(300.0f, vp->Size.x - 24.0f * us));
+    ImGui::SetNextWindowPos(ImVec2(center.x, vp->Pos.y + 84.0f * us),
                             ImGuiCond_Always, ImVec2(0.5f, 0.0f));
     ImGui::SetNextWindowSize(ImVec2(pal_w, 0.0f));
 
@@ -638,7 +642,10 @@ void viewer_draw_command_palette(ViewerState &st, float canvas_w, float canvas_h
 
     /* Render scrollable results with section headings and match highlights */
     ImGui::Spacing();
-    ImGui::BeginChild("##pal_list", ImVec2(0.0f, std::min(380.0f, std::max(80.0f, (float)n * 27.0f + 36.0f))), true);
+    float row_h = std::max(22.0f * us, ImGui::GetTextLineHeight() + 6.0f * us);
+    float tag_w = ImGui::CalcTextSize("STRUCT").x + 12.0f * us;
+    float max_list_h = std::min(380.0f * us, vp->Size.y * 0.55f);
+    ImGui::BeginChild("##pal_list", ImVec2(0.0f, std::min(max_list_h, std::max(80.0f * us, (float)n * (row_h + 5.0f * us) + 36.0f * us))), true);
     ImDrawList *dl = ImGui::GetWindowDrawList();
     ImU32 mark_col = IM_COL32(100, 175, 255, 255);
     ImU32 text_col = IM_COL32(236, 238, 242, 255);
@@ -646,6 +653,7 @@ void viewer_draw_command_palette(ViewerState &st, float canvas_w, float canvas_h
 
     static const char *sect_names[4] = { "Recently Visited", "Commands", "Targets & Projects", "Symbols & Files" };
     int last_sect = -1;
+    float text_y_off = std::max(1.0f, (row_h - ImGui::GetTextLineHeight()) * 0.5f);
 
     for (int row = 0; row < n; row++) {
         const PalEntry &pe = all[shown[row]];
@@ -658,7 +666,7 @@ void viewer_draw_command_palette(ViewerState &st, float canvas_w, float canvas_h
         ImVec2 at = ImGui::GetCursorScreenPos();
         float rw = ImGui::GetContentRegionAvail().x;
         ImGui::PushID(row);
-        if (ImGui::Selectable("##palrow", is_sel, 0, ImVec2(rw, 22.0f))) {
+        if (ImGui::Selectable("##palrow", is_sel, 0, ImVec2(rw, row_h))) {
             trigger_idx = shown[row];
         }
         if (is_sel && (ImGui::IsKeyPressed(ImGuiKey_UpArrow) || ImGui::IsKeyPressed(ImGuiKey_DownArrow))) {
@@ -673,32 +681,33 @@ void viewer_draw_command_palette(ViewerState &st, float canvas_w, float canvas_h
         else if (pe.tag == "STRUCT") { tag_bg = IM_COL32(34, 62, 96, 230); tag_fg = IM_COL32(140, 205, 255, 255); }
         else if (pe.tag == "ENTRY")  { tag_bg = IM_COL32(30, 74, 54, 230); tag_fg = IM_COL32(130, 235, 165, 255); }
         else if (pe.tag == "TARGET") { tag_bg = IM_COL32(78, 56, 32, 230); tag_fg = IM_COL32(248, 195, 110, 255); }
-        dl->AddRectFilled(ImVec2(at.x + 2.0f, at.y + 2.0f), ImVec2(at.x + 56.0f, at.y + 20.0f), tag_bg, 3.0f);
-        dl->AddText(ImVec2(at.x + 6.0f, at.y + 3.0f), tag_fg, pe.tag.c_str());
+        dl->AddRectFilled(ImVec2(at.x + 2.0f * us, at.y + 2.0f * us),
+                          ImVec2(at.x + 2.0f * us + tag_w, at.y + row_h - 2.0f * us), tag_bg, 3.0f * us);
+        dl->AddText(ImVec2(at.x + 6.0f * us, at.y + text_y_off), tag_fg, pe.tag.c_str());
 
         /* Title with character-level match highlighting */
-        float x = at.x + 64.0f;
+        float x = at.x + tag_w + 10.0f * us;
         std::vector<uint8_t> mk = mark_matches(pe.title, words);
         for (size_t k = 0; k < pe.title.size(); ) {
             size_t j = k;
             while (j < pe.title.size() && mk[j] == mk[k]) j++;
             const char *s0 = pe.title.c_str() + k;
             const char *s1 = pe.title.c_str() + j;
-            dl->AddText(ImVec2(x, at.y + 3.0f), mk[k] ? mark_col : text_col, s0, s1);
+            dl->AddText(ImVec2(x, at.y + text_y_off), mk[k] ? mark_col : text_col, s0, s1);
             x += ImGui::CalcTextSize(s0, s1).x;
             k = j;
         }
 
         /* Detail & right-aligned shortcut */
-        float right_x = at.x + rw - 6.0f;
+        float right_x = at.x + rw - 6.0f * us;
         if (!pe.shortcut.empty()) {
             ImVec2 ss = ImGui::CalcTextSize(pe.shortcut.c_str());
-            right_x -= ss.x + 10.0f;
-            dl->AddText(ImVec2(right_x + 6.0f, at.y + 3.0f), IM_COL32(120, 155, 198, 230), pe.shortcut.c_str());
+            right_x -= ss.x + 10.0f * us;
+            dl->AddText(ImVec2(right_x + 6.0f * us, at.y + text_y_off), IM_COL32(120, 155, 198, 230), pe.shortcut.c_str());
         }
-        if (!pe.detail.empty() && x + 20.0f < right_x) {
-            dl->PushClipRect(ImVec2(x + 8.0f, at.y), ImVec2(right_x - 4.0f, at.y + 22.0f), true);
-            dl->AddText(ImVec2(x + 10.0f, at.y + 3.0f), dim_col, pe.detail.c_str());
+        if (!pe.detail.empty() && x + 20.0f * us < right_x) {
+            dl->PushClipRect(ImVec2(x + 8.0f * us, at.y), ImVec2(right_x - 4.0f * us, at.y + row_h), true);
+            dl->AddText(ImVec2(x + 10.0f * us, at.y + text_y_off), dim_col, pe.detail.c_str());
             dl->PopClipRect();
         }
     }

@@ -117,12 +117,12 @@ int marshal_verify(uint8 *data, size_t size, size_t starts[MARSHAL_BT_COUNT], Ma
 	starts[MARSHAL_BT_ALLOCATION] = progress; // FIX ME!
 	for(; size > progress && (*data & 7) == MARSHAL_BT_ALLOCATION; progress += add)
 	{
-		add = marshal_pack_allocation_validate(data, size, silent);
+		add = marshal_pack_allocation_validate(data, size - progress, silent);
 		if(add == 0)
 			return FALSE;
-		type = MARSHAL_PACK_ENUM_TYPE_ID_GET(data);
-		if(type > *pointer_highest)
-			*pointer_highest = type;
+		p = MARSHAL_PACK_ALLOCATION_ID_GET(data);
+		if(p > *pointer_highest)
+			*pointer_highest = p;
 		data += add;
 	}
 	return TRUE;

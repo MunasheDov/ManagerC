@@ -71,11 +71,10 @@ static void elide_text_exact(ImFont *font, float font_sz, char *dst, size_t cap,
 static ImFont *pick_font(const ViewerState &st, float target_px) {
     /* Prefer the smallest baked font >= target_px (downscaling crisp glyphs rather than
        upscaling small bitmaps) for smooth, non-blurry zoom scaling without jarring pops. */
-    static const float sizes[4] = { 12.0f, 16.0f, 22.0f, 32.0f };
-    for (int i = 0; i < 4; i++) {
-        if (st.fonts[i] && sizes[i] >= target_px - 0.5f) return st.fonts[i];
+    for (int i = 0; i < 5; i++) {
+        if (st.fonts[i] && st.font_sizes[i] >= target_px - 0.5f) return st.fonts[i];
     }
-    for (int i = 3; i >= 0; i--) {
+    for (int i = 4; i >= 0; i--) {
         if (st.fonts[i]) return st.fonts[i];
     }
     return ImGui::GetFont();
@@ -249,7 +248,7 @@ static void draw_curved_edge(ImDrawList *dl, ImVec2 p0, ImVec2 p1, ImU32 col, fl
         dl->AddCircleFilled(mid, 5.5f, IM_COL32(250, 202, 68, 248));
         dl->AddCircle(mid, 5.5f, IM_COL32(24, 20, 12, 255), 0, 1.4f);
         ImFont *pf = pill_font ? pill_font : ImGui::GetFont();
-        float psz = 11.0f;
+        float psz = std::max(10.0f, ImGui::GetFontSize() * 0.72f);
         ImVec2 ts = pf->CalcTextSizeA(psz, FLT_MAX, 0.0f, note_pill);
         ImVec2 b0(mid.x + 8.0f, mid.y - (psz + 4.0f) * 0.5f);
         ImVec2 b1(b0.x + ts.x + 10.0f, b0.y + psz + 4.0f);
@@ -619,11 +618,11 @@ void viewer_draw_canvas(ViewerState &st) {
     const bool macro_cards = (!is_codepath && st.cam.zoom < 0.30f && st.focused_node < 0);
     const int lod = (st.cam.zoom < 0.30f) ? 0 : (st.cam.zoom < 0.42f) ? 1 : 2;
     const float z_t = std::sqrt(std::max(0.0f, st.cam.zoom));
-    const float fs = st.ui_font_scale;
-    const float g_hdr_sz   = std::max(12.0f, std::min(30.0f, (10.5f + 8.0f * z_t) * fs));
-    const float g_title_sz = std::max(11.5f, std::min(28.0f, (10.5f + 6.0f * z_t) * fs));
-    const float g_sub_sz   = std::max(10.0f, std::min(22.0f, (9.5f  + 3.8f * z_t) * fs));
-    const float g_field_sz = std::max(10.0f, std::min(22.0f, (9.8f  + 3.5f * z_t) * fs));
+    const float fs = viewer_ui_scale(st);
+    const float g_hdr_sz   = std::max(12.0f * fs, std::min(30.0f * fs, (10.5f + 8.0f * z_t) * fs));
+    const float g_title_sz = std::max(11.5f * fs, std::min(28.0f * fs, (10.5f + 6.0f * z_t) * fs));
+    const float g_sub_sz   = std::max(10.0f * fs, std::min(22.0f * fs, (9.5f  + 3.8f * z_t) * fs));
+    const float g_field_sz = std::max(10.0f * fs, std::min(22.0f * fs, (9.8f  + 3.5f * z_t) * fs));
     ImFont *sub_font   = pick_font(st, g_sub_sz);
     ImFont *code_font  = st.code_font ? st.code_font : sub_font;
 
@@ -632,9 +631,9 @@ void viewer_draw_canvas(ViewerState &st) {
         if (doc_ni < 0 || doc_ni >= (int)st.nodes.size()) return start.y;
         const auto &refs = st.nodes[doc_ni].doc_refs;
         if (refs.empty()) return start.y;
-        float psz = 9.5f;
+        float psz = 9.5f * fs;
         ImFont *pf = pick_font(st, psz);
-        float ph = psz + 5.0f;
+        float ph = psz + 5.0f * fs;
         if (start.y + ph > max_y) return start.y;
         float cx = start.x, cy = start.y;
         bool drew_any = false;
@@ -696,7 +695,7 @@ void viewer_draw_canvas(ViewerState &st) {
         const std::string &doc = viewer_node_doc_comment(st, ni);
         if (!doc.empty()) {
             ImGui::Separator();
-            ImGui::PushTextWrapPos(380.0f);
+            ImGui::PushTextWrapPos(380.0f * fs);
             ImGui::TextColored(ImVec4(0.68f, 0.86f, 0.78f, 1.0f), "%s", doc.c_str());
             ImGui::PopTextWrapPos();
         }
@@ -846,37 +845,46 @@ void viewer_draw_canvas(ViewerState &st) {
     /* Helper: draw compact lens legend pill at bottom-left of canvas */
     auto draw_lens_legend = [&]() {
         if (st.color_lens == ColorLens::Role) return;
-        ImFont *lf = pick_font(st, 11.0f);
-        float lh = 22.0f;
-        float lx = origin.x + 12.0f;
-        float ly = clip_max.y - lh - 12.0f;
+        float tsz = 11.5f * fs;
+        float ssz = 10.5f * fs;
+        ImFont *lf = pick_font(st, tsz);
+        float lh = tsz + 10.0f * fs;
+        float lx = origin.x + 12.0f * fs;
+        float ly = clip_max.y - lh - 12.0f * fs;
         if (st.color_lens == ColorLens::ActivityHeat || st.color_lens == ColorLens::AgeSediment) {
             bool is_heat = (st.color_lens == ColorLens::ActivityHeat);
             const char *title = is_heat ? "Heat:" : "Age:";
             const char *lo_s  = is_heat ? "Cold" : "Ancient";
             const char *hi_s  = is_heat ? "Hot"  : "Recent";
-            float bw = 216.0f;
-            dl->AddRectFilled(ImVec2(lx, ly), ImVec2(lx + bw, ly + lh), IM_COL32(16, 18, 24, 232), 4.0f);
-            dl->AddRect(ImVec2(lx, ly), ImVec2(lx + bw, ly + lh), IM_COL32(64, 74, 98, 200), 4.0f, 0, 1.0f);
-            dl->AddText(lf, 11.0f, ImVec2(lx + 7.0f, ly + 4.5f), IM_COL32(215, 224, 238, 245), title);
-            dl->AddText(lf, 10.0f, ImVec2(lx + 44.0f, ly + 5.0f), IM_COL32(145, 165, 195, 230), lo_s);
-            float gx0 = lx + (is_heat ? 74.0f : 86.0f), gx1 = lx + bw - 44.0f;
+            float tw = lf->CalcTextSizeA(tsz, FLT_MAX, 0.0f, title).x;
+            float low = lf->CalcTextSizeA(ssz, FLT_MAX, 0.0f, lo_s).x;
+            float hiw = lf->CalcTextSizeA(ssz, FLT_MAX, 0.0f, hi_s).x;
+            float pad = 7.0f * fs, gap = 6.0f * fs, bar_w = 88.0f * fs;
+            float bw = pad + tw + gap + low + gap + bar_w + gap + hiw + pad;
+            dl->AddRectFilled(ImVec2(lx, ly), ImVec2(lx + bw, ly + lh), IM_COL32(16, 18, 24, 232), 4.0f * fs);
+            dl->AddRect(ImVec2(lx, ly), ImVec2(lx + bw, ly + lh), IM_COL32(64, 74, 98, 200), 4.0f * fs, 0, 1.0f);
+            float cx = lx + pad;
+            dl->AddText(lf, tsz, ImVec2(cx, ly + (lh - tsz) * 0.5f), IM_COL32(215, 224, 238, 245), title);
+            cx += tw + gap;
+            dl->AddText(lf, ssz, ImVec2(cx, ly + (lh - ssz) * 0.5f), IM_COL32(145, 165, 195, 230), lo_s);
+            cx += low + gap;
+            float gx0 = cx, gx1 = cx + bar_w;
             int steps = 12;
             float sw = (gx1 - gx0) / (float)steps;
             for (int k = 0; k < steps; k++) {
                 float t = (float)k / (float)(steps - 1);
                 ImU32 sc = is_heat ? viewer_heat_border_col(t, 240) : viewer_age_border_col(t, 240);
-                dl->AddRectFilled(ImVec2(gx0 + k * sw, ly + 6.0f), ImVec2(gx0 + (k + 1) * sw + 0.5f, ly + lh - 6.0f), sc);
+                dl->AddRectFilled(ImVec2(gx0 + k * sw, ly + 5.0f * fs), ImVec2(gx0 + (k + 1) * sw + 0.5f, ly + lh - 5.0f * fs), sc);
             }
-            dl->AddText(lf, 10.0f, ImVec2(gx1 + 4.0f, ly + 5.0f), IM_COL32(240, 210, 145, 240), hi_s);
+            dl->AddText(lf, ssz, ImVec2(gx1 + gap, ly + (lh - ssz) * 0.5f), IM_COL32(240, 210, 145, 240), hi_s);
         } else {
             char ltxt[128];
             snprintf(ltxt, sizeof(ltxt), "Lens: %s%s", viewer_lens_name(st.color_lens),
                      st.git_history.shallow_clone ? " (shallow clone: 1 commit)" : "");
-            ImVec2 ts = lf->CalcTextSizeA(11.0f, FLT_MAX, 0.0f, ltxt);
-            dl->AddRectFilled(ImVec2(lx, ly), ImVec2(lx + ts.x + 16.0f, ly + lh), IM_COL32(16, 18, 24, 232), 4.0f);
-            dl->AddRect(ImVec2(lx, ly), ImVec2(lx + ts.x + 16.0f, ly + lh), IM_COL32(64, 74, 98, 200), 4.0f, 0, 1.0f);
-            dl->AddText(lf, 11.0f, ImVec2(lx + 8.0f, ly + 4.5f), IM_COL32(215, 224, 238, 245), ltxt);
+            ImVec2 ts = lf->CalcTextSizeA(tsz, FLT_MAX, 0.0f, ltxt);
+            dl->AddRectFilled(ImVec2(lx, ly), ImVec2(lx + ts.x + 16.0f * fs, ly + lh), IM_COL32(16, 18, 24, 232), 4.0f * fs);
+            dl->AddRect(ImVec2(lx, ly), ImVec2(lx + ts.x + 16.0f * fs, ly + lh), IM_COL32(64, 74, 98, 200), 4.0f * fs, 0, 1.0f);
+            dl->AddText(lf, tsz, ImVec2(lx + 8.0f * fs, ly + (lh - tsz) * 0.5f), IM_COL32(215, 224, 238, 245), ltxt);
         }
     };
 
@@ -1028,15 +1036,17 @@ void viewer_draw_canvas(ViewerState &st) {
     /* Helper: draw floating RPG-style +/- line & author markers above affected cards */
     auto draw_floating_markers = [&]() {
         if (!tl_active || !st.timeline.show_floaters || st.timeline.floaters.empty()) return;
-        ImFont *ff = pick_font(st, 11.5f);
+        float fsz = 11.5f * fs;
+        float asz = 10.5f * fs;
+        ImFont *ff = pick_font(st, fsz);
         for (const auto &fm : st.timeline.floaters) {
             ImVec2 sp = w2s(st, origin, fm.wx, fm.wy);
-            if (sp.x < origin.x - 120.0f || sp.x > clip_max.x + 120.0f ||
-                sp.y < origin.y - 60.0f  || sp.y > clip_max.y + 40.0f) continue;
+            if (sp.x < origin.x - 120.0f * fs || sp.x > clip_max.x + 120.0f * fs ||
+                sp.y < origin.y - 60.0f * fs  || sp.y > clip_max.y + 40.0f * fs) continue;
 
             float u = std::max(0.0f, std::min(1.0f, fm.age / std::max(0.1f, fm.lifetime)));
             float ease = 1.0f - (1.0f - u) * (1.0f - u);
-            float dy = 52.0f * ease;
+            float dy = 52.0f * fs * ease;
             float fade = (u < 0.55f) ? 1.0f : std::max(0.0f, 1.0f - (u - 0.55f) / 0.45f);
             int a_bg  = (int)(225.0f * fade);
             int a_txt = (int)(255.0f * fade);
@@ -1052,41 +1062,41 @@ void viewer_draw_canvas(ViewerState &st) {
                 else snprintf(add_s, sizeof(add_s), "~MOD");
             }
 
-            float fsz = 11.5f;
             float w_add = add_s[0] ? ff->CalcTextSizeA(fsz, FLT_MAX, 0.0f, add_s).x : 0.0f;
             float w_del = del_s[0] ? ff->CalcTextSizeA(fsz, FLT_MAX, 0.0f, del_s).x : 0.0f;
             bool show_auth = st.timeline.show_floater_author && fm.author[0] != '\0';
-            float w_auth = show_auth ? ff->CalcTextSizeA(10.5f, FLT_MAX, 0.0f, fm.author).x : 0.0f;
+            float w_auth = show_auth ? ff->CalcTextSizeA(asz, FLT_MAX, 0.0f, fm.author).x : 0.0f;
 
-            float pad_x = 6.0f, gap = 5.0f;
+            float pad_x = 6.0f * fs, gap = 5.0f * fs;
             float total_w = pad_x * 2.0f + w_add + (w_add > 0 && w_del > 0 ? gap : 0.0f) + w_del
-                          + (show_auth ? (gap + 3.0f + w_auth) : 0.0f);
-            float pill_h = 19.0f;
+                          + (show_auth ? (gap + 3.0f * fs + w_auth) : 0.0f);
+            float pill_h = fsz + 7.5f * fs;
             float px0 = sp.x - total_w * 0.5f;
-            float py0 = sp.y - pill_h - 6.0f - dy;
+            float py0 = sp.y - pill_h - 6.0f * fs - dy;
 
             dl->AddRectFilled(ImVec2(px0, py0), ImVec2(px0 + total_w, py0 + pill_h),
-                              IM_COL32(14, 17, 24, a_bg), 4.0f);
+                              IM_COL32(14, 17, 24, a_bg), 4.0f * fs);
             dl->AddRect(ImVec2(px0, py0), ImVec2(px0 + total_w, py0 + pill_h),
-                        IM_COL32(84, 102, 134, (int)(185.0f * fade)), 4.0f, 0, 1.0f);
+                        IM_COL32(84, 102, 134, (int)(185.0f * fade)), 4.0f * fs, 0, 1.0f);
 
             float cx = px0 + pad_x;
+            float ty_f = py0 + (pill_h - fsz) * 0.5f;
             if (add_s[0]) {
                 ImU32 c_add = (fm.status == 'M' && fm.added == 0 && fm.deleted == 0)
                             ? IM_COL32(245, 200, 88, a_txt)
                             : IM_COL32(82, 238, 140, a_txt);
-                dl->AddText(ff, fsz, ImVec2(cx, py0 + 3.0f), c_add, add_s);
+                dl->AddText(ff, fsz, ImVec2(cx, ty_f), c_add, add_s);
                 cx += w_add + gap;
             }
             if (del_s[0]) {
-                dl->AddText(ff, fsz, ImVec2(cx, py0 + 3.0f), IM_COL32(252, 106, 106, a_txt), del_s);
+                dl->AddText(ff, fsz, ImVec2(cx, ty_f), IM_COL32(252, 106, 106, a_txt), del_s);
                 cx += w_del + gap;
             }
             if (show_auth) {
                 int ar = (fm.author_col >> IM_COL32_R_SHIFT) & 0xFF;
                 int ag = (fm.author_col >> IM_COL32_G_SHIFT) & 0xFF;
                 int ab = (fm.author_col >> IM_COL32_B_SHIFT) & 0xFF;
-                dl->AddText(ff, 10.5f, ImVec2(cx + 2.0f, py0 + 3.5f), IM_COL32(ar, ag, ab, a_txt), fm.author);
+                dl->AddText(ff, asz, ImVec2(cx + 2.0f * fs, py0 + (pill_h - asz) * 0.5f), IM_COL32(ar, ag, ab, a_txt), fm.author);
             }
         }
     };
@@ -1096,13 +1106,28 @@ void viewer_draw_canvas(ViewerState &st) {
         if (!tl_active) return;
         draw_floating_markers();
         int nc = (int)st.git_history.commits.size();
-        float bar_h = 70.0f;
-        float bx0 = origin.x + 12.0f, bx1 = clip_max.x - 12.0f;
-        float by1 = clip_max.y - 10.0f, by0 = by1 - bar_h;
-        if (bx1 - bx0 < 280.0f) return;
+        float hdr_sz = 11.5f * fs;
+        float pill_sz = 10.5f * fs;
+        float ph = pill_sz + 7.0f * fs;
+        float bx0 = origin.x + 12.0f * fs, bx1 = clip_max.x - 12.0f * fs;
+        float bar_w_avail = bx1 - bx0;
+        if (bar_w_avail < 220.0f) return;
 
-        dl->AddRectFilled(ImVec2(bx0, by0), ImVec2(bx1, by1), IM_COL32(14, 16, 22, 244), 6.0f);
-        dl->AddRect(ImVec2(bx0, by0), ImVec2(bx1, by1), IM_COL32(68, 86, 120, 215), 6.0f, 0, 1.2f);
+        ImFont *tf = pick_font(st, hdr_sz);
+        static const char *kCtrlProbe[] = {
+            "Dim Others", "Pin Range", "Author", "+/- Markers",
+            "16x", "8x", "4x", "2x", "1x", "0.5x", "0.25x", ">", "Pause", "<"
+        };
+        float pills_total_w = 16.0f * fs;
+        for (const char *lbl : kCtrlProbe) {
+            pills_total_w += tf->CalcTextSizeA(pill_sz, FLT_MAX, 0.0f, lbl).x + 14.0f * fs;
+        }
+        bool two_row_hdr = (bar_w_avail < pills_total_w + 170.0f * fs);
+        float bar_h = ph + (two_row_hdr ? (hdr_sz + 8.0f * fs) : 0.0f) + 50.0f * fs;
+        float by1 = clip_max.y - 10.0f * fs, by0 = by1 - bar_h;
+
+        dl->AddRectFilled(ImVec2(bx0, by0), ImVec2(bx1, by1), IM_COL32(14, 16, 22, 244), 6.0f * fs);
+        dl->AddRect(ImVec2(bx0, by0), ImVec2(bx1, by1), IM_COL32(68, 86, 120, 215), 6.0f * fs, 0, 1.2f);
 
         const auto &cm = st.git_history.commits[st.timeline.cursor];
         const char *anm = (cm.author_idx >= 0 && cm.author_idx < (int)st.git_history.authors.size())
@@ -1113,27 +1138,27 @@ void viewer_draw_canvas(ViewerState &st) {
         snprintf(hdr, sizeof(hdr), "[%d/%d] %s  |  %s (%s)  |  %d files (+%d/-%d)  |  %s",
                  nc - st.timeline.cursor, nc, cm.short_hash.c_str(), anm, age_s,
                  cm.files_changed, cm.lines_added, cm.lines_deleted, cm.subject.c_str());
-        ImFont *tf = pick_font(st, 11.0f);
 
         /* Right-aligned interactive control pills: [Play/Pause] [0.25x..16x] [+/-] [Author] */
         auto draw_pill_btn = [&](float &rx, float py, const char *label, bool active_pill, ImU32 active_bg) -> bool {
-            ImVec2 ts = tf->CalcTextSizeA(10.0f, FLT_MAX, 0.0f, label);
-            float pw = ts.x + 10.0f, ph = 17.0f;
-            rx -= pw + 4.0f;
+            ImVec2 ts = tf->CalcTextSizeA(pill_sz, FLT_MAX, 0.0f, label);
+            float pw = ts.x + 10.0f * fs;
+            rx -= pw + 4.0f * fs;
+            if (rx < bx0 + 6.0f * fs) return false;
             ImVec2 p0(rx, py), p1(rx + pw, py + ph);
             bool hov_p = io.MousePos.x >= p0.x && io.MousePos.x <= p1.x &&
                          io.MousePos.y >= p0.y && io.MousePos.y <= p1.y;
             ImU32 bg = active_pill ? active_bg : (hov_p ? IM_COL32(46, 56, 76, 235) : IM_COL32(28, 34, 48, 220));
             ImU32 fg = active_pill ? IM_COL32(252, 252, 255, 255) : IM_COL32(170, 186, 212, 235);
-            dl->AddRectFilled(p0, p1, bg, 3.0f);
-            dl->AddRect(p0, p1, hov_p ? IM_COL32(145, 185, 240, 230) : IM_COL32(62, 74, 98, 175), 3.0f, 0, 1.0f);
-            dl->AddText(tf, 10.0f, ImVec2(p0.x + 5.0f, p0.y + 2.5f), fg, label);
+            dl->AddRectFilled(p0, p1, bg, 3.0f * fs);
+            dl->AddRect(p0, p1, hov_p ? IM_COL32(145, 185, 240, 230) : IM_COL32(62, 74, 98, 175), 3.0f * fs, 0, 1.0f);
+            dl->AddText(tf, pill_sz, ImVec2(p0.x + 5.0f * fs, p0.y + (ph - pill_sz) * 0.5f), fg, label);
             if (hov_p) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
             return hov_p && ImGui::IsMouseClicked(ImGuiMouseButton_Left);
         };
 
-        float rx = bx1 - 6.0f;
-        float ctrl_y = by0 + 5.0f;
+        float rx = bx1 - 6.0f * fs;
+        float ctrl_y = by0 + 5.0f * fs + (two_row_hdr ? (hdr_sz + 6.0f * fs) : 0.0f);
         if (draw_pill_btn(rx, ctrl_y, "Dim Others", st.timeline.dim_unaffected, IM_COL32(138, 86, 178, 240))) {
             st.timeline.dim_unaffected = !st.timeline.dim_unaffected;
         }
@@ -1151,14 +1176,14 @@ void viewer_draw_canvas(ViewerState &st) {
         }
         static const float kSpeeds[] = { 16.0f, 8.0f, 4.0f, 2.0f, 1.0f, 0.5f, 0.25f };
         static const char *kSpeedLbls[] = { "16x", "8x", "4x", "2x", "1x", "0.5x", "0.25x" };
-        rx -= 4.0f;
+        rx -= 4.0f * fs;
         for (int si = 0; si < 7; si++) {
             bool is_sp = (std::fabs(st.timeline.play_speed - kSpeeds[si]) < 0.05f);
             if (draw_pill_btn(rx, ctrl_y, kSpeedLbls[si], is_sp, IM_COL32(162, 118, 34, 240))) {
                 st.timeline.play_speed = kSpeeds[si];
             }
         }
-        rx -= 4.0f;
+        rx -= 4.0f * fs;
         if (draw_pill_btn(rx, ctrl_y, ">", false, IM_COL32(52, 118, 185, 240))) {
             st.timeline.playing = false;
             st.timeline.cursor = std::max(0, st.timeline.cursor - 1);
@@ -1173,12 +1198,17 @@ void viewer_draw_canvas(ViewerState &st) {
             st.timeline.cursor = std::min(nc - 1, st.timeline.cursor + 1);
         }
 
-        float hdr_max_w = std::max(80.0f, (rx - 10.0f) - (bx0 + 10.0f));
-        elide_text_exact(tf, 11.0f, buf, sizeof(buf), hdr, hdr_max_w);
-        dl->AddText(tf, 11.0f, ImVec2(bx0 + 10.0f, by0 + 7.0f), IM_COL32(230, 236, 246, 250), buf);
+        float hdr_max_w = two_row_hdr
+                        ? std::max(60.0f, bar_w_avail - 20.0f * fs)
+                        : std::max(0.0f, (rx - 10.0f * fs) - (bx0 + 10.0f * fs));
+        if (hdr_max_w > 24.0f) {
+            elide_text_exact(tf, hdr_sz, buf, sizeof(buf), hdr, hdr_max_w);
+            float hdr_y = two_row_hdr ? (by0 + 5.0f * fs) : (ctrl_y + (ph - hdr_sz) * 0.5f);
+            dl->AddText(tf, hdr_sz, ImVec2(bx0 + 10.0f * fs, hdr_y), IM_COL32(230, 236, 246, 250), buf);
+        }
 
-        float tx0 = bx0 + 10.0f, tx1 = bx1 - 10.0f;
-        float ty0 = by0 + 27.0f, ty1 = by1 - 7.0f;
+        float tx0 = bx0 + 10.0f * fs, tx1 = bx1 - 10.0f * fs;
+        float ty0 = ctrl_y + ph + 5.0f * fs, ty1 = by1 - 7.0f * fs;
         float tw = tx1 - tx0, th = ty1 - ty0;
         dl->AddRectFilled(ImVec2(tx0, ty0), ImVec2(tx1, ty1), IM_COL32(22, 26, 36, 220), 3.0f);
 
@@ -1238,14 +1268,15 @@ void viewer_draw_canvas(ViewerState &st) {
         int sp_i = ((int)(ImGui::GetTime() * 8.0)) & 3;
         char btxt[128];
         snprintf(btxt, sizeof(btxt), " %c  %s ", kSpin[sp_i], msg);
-        ImFont *bf = pick_font(st, 12.0f);
-        ImVec2 ts = bf->CalcTextSizeA(12.0f, FLT_MAX, 0.0f, btxt);
-        float pw = ts.x + 18.0f, ph = 24.0f;
+        float bsz = 12.0f * fs;
+        ImFont *bf = pick_font(st, bsz);
+        ImVec2 ts = bf->CalcTextSizeA(bsz, FLT_MAX, 0.0f, btxt);
+        float pw = ts.x + 18.0f * fs, ph = bsz + 12.0f * fs;
         float px0 = (origin.x + clip_max.x - pw) * 0.5f;
-        float py0 = origin.y + 10.0f;
-        dl->AddRectFilled(ImVec2(px0, py0), ImVec2(px0 + pw, py0 + ph), IM_COL32(20, 28, 44, 240), 5.0f);
-        dl->AddRect(ImVec2(px0, py0), ImVec2(px0 + pw, py0 + ph), IM_COL32(92, 165, 245, 225), 5.0f, 0, 1.2f);
-        dl->AddText(bf, 12.0f, ImVec2(px0 + 9.0f, py0 + 5.0f), IM_COL32(226, 238, 255, 255), btxt);
+        float py0 = origin.y + 10.0f * fs;
+        dl->AddRectFilled(ImVec2(px0, py0), ImVec2(px0 + pw, py0 + ph), IM_COL32(20, 28, 44, 240), 5.0f * fs);
+        dl->AddRect(ImVec2(px0, py0), ImVec2(px0 + pw, py0 + ph), IM_COL32(92, 165, 245, 225), 5.0f * fs, 0, 1.2f);
+        dl->AddText(bf, bsz, ImVec2(px0 + 9.0f * fs, py0 + (ph - bsz) * 0.5f), IM_COL32(226, 238, 255, 255), btxt);
     };
 
     /* 0. Continuous World-Space Macro Facade (zoom < 30%, unfocused):
@@ -1253,9 +1284,9 @@ void viewer_draw_canvas(ViewerState &st) {
        ALWAYS move smoothly with zero teleports! */
     if (macro_cards && !st.containers.empty()) {
         MC_PROF_SCOPE("canvas_macro");
-        const float macro_dir_sz   = std::max(10.0f, std::min(22.0f, (10.0f + st.cam.zoom * 7.5f) * fs));
-        const float macro_title_sz = std::max(11.5f, std::min(28.0f, (11.5f + st.cam.zoom * 14.0f) * fs));
-        const float macro_sub_sz   = std::max(10.0f, std::min(22.0f, (10.0f + st.cam.zoom * 8.5f) * fs));
+        const float macro_dir_sz   = std::max(10.0f * fs, std::min(22.0f * fs, (10.0f + st.cam.zoom * 7.5f) * fs));
+        const float macro_title_sz = std::max(11.5f * fs, std::min(28.0f * fs, (11.5f + st.cam.zoom * 14.0f) * fs));
+        const float macro_sub_sz   = std::max(10.0f * fs, std::min(22.0f * fs, (10.0f + st.cam.zoom * 8.5f) * fs));
         ImFont *df = pick_font(st, macro_dir_sz);
         ImFont *sf = pick_font(st, macro_sub_sz);
         int hit_see_macro = -1;
@@ -1326,11 +1357,11 @@ void viewer_draw_canvas(ViewerState &st) {
             if (p1.x - p0.x > 40.0f) {
                 char hlbl[160];
                 snprintf(hlbl, sizeof(hlbl), "%s (%df)", ch.label.c_str(), ch.file_count);
-                if (avail_hull_hdr >= 13.0f) {
+                if (avail_hull_hdr >= 13.0f * fs) {
                     snprintf(hlbl, sizeof(hlbl), "%s  (%df · %dL)", ch.label.c_str(), ch.file_count, ch.total_loc);
-                    float hsz = std::max(8.5f, std::min(12.5f, avail_hull_hdr - 5.0f));
+                    float hsz = std::max(8.5f * fs, std::min(12.5f * fs, avail_hull_hdr - 5.0f));
                     ImFont *hf = pick_font(st, hsz);
-                    float hbar_h = std::min(avail_hull_hdr - 2.0f, hsz + 7.0f);
+                    float hbar_h = std::min(avail_hull_hdr - 2.0f, hsz + 7.0f * fs);
                     dl->AddRectFilled(p0, ImVec2(p1.x, p0.y + hbar_h),
                                       is_hov_h ? IM_COL32(48, 70, 108, 175) : IM_COL32(34, 48, 74, 155),
                                       10.0f, ImDrawFlags_RoundCornersTop);
@@ -1339,12 +1370,12 @@ void viewer_draw_canvas(ViewerState &st) {
                                 is_hov_h ? IM_COL32(228, 242, 255, 255) : IM_COL32(174, 204, 242, 235), buf);
                 } else {
                     /* Zoomed way out: keep big-block title visible as a compact folder-tab perched on top border */
-                    float hsz = 9.0f;
+                    float hsz = 9.0f * fs;
                     ImFont *hf = pick_font(st, hsz);
                     elide_text_exact(hf, hsz, buf, sizeof(buf), hlbl, (p1.x - p0.x) - 10.0f);
                     if (buf[0]) {
                         ImVec2 ts = hf->CalcTextSizeA(hsz, FLT_MAX, 0.0f, buf);
-                        float tab_h = hsz + 3.5f;
+                        float tab_h = hsz + 3.5f * fs;
                         ImVec2 t0(p0.x + 2.0f, p0.y - tab_h + 1.0f);
                         ImVec2 t1(std::min(p1.x - 2.0f, t0.x + ts.x + 10.0f), p0.y + 1.0f);
                         dl->AddRectFilled(t0, t1, is_hov_h ? IM_COL32(46, 68, 106, 230) : IM_COL32(28, 40, 62, 222),
@@ -1691,7 +1722,7 @@ void viewer_draw_canvas(ViewerState &st) {
                     }
                     if (ci < container_notes.size() && container_notes[ci].count > 0) {
                         std::string pill = format_note_pill(container_notes[ci].first_note, container_notes[ci].count);
-                        draw_note_pill(dl, sf, 11.0f, ImVec2(p1.x, p0.y), pill.c_str());
+                        draw_note_pill(dl, pick_font(st, 11.0f * fs), 11.0f * fs, ImVec2(p1.x, p0.y), pill.c_str());
                     }
                     continue;
                 }
@@ -1711,7 +1742,7 @@ void viewer_draw_canvas(ViewerState &st) {
             } else if (cw <= 16.0f || ch <= 8.5f) {
                 if (ci < container_notes.size() && container_notes[ci].count > 0) {
                     std::string pill = format_note_pill(container_notes[ci].first_note, container_notes[ci].count);
-                    draw_note_pill(dl, sf, 11.0f, ImVec2(p1.x, p0.y), pill.c_str());
+                    draw_note_pill(dl, pick_font(st, 11.0f * fs), 11.0f * fs, ImVec2(p1.x, p0.y), pill.c_str());
                 }
                 continue;
             }
@@ -1722,13 +1753,14 @@ void viewer_draw_canvas(ViewerState &st) {
                     dir_part = c.title.substr(0, sl + 1);
                     base_part = c.title.substr(sl + 1);
                 }
-                float w_cap_sz = (cw < 68.0f) ? 9.5f : (cw < 105.0f) ? 11.5f : macro_title_sz;
+                float w_cap_sz = (cw < 68.0f * st.dpi_scale) ? (9.5f * fs)
+                               : (cw < 105.0f * st.dpi_scale) ? (11.5f * fs) : macro_title_sz;
                 float card_title_sz = std::max(8.0f, std::min(std::min(macro_title_sz, w_cap_sz), ch - 2.5f));
                 float card_sub_sz   = std::max(7.5f, std::min(macro_sub_sz, card_title_sz * 0.82f));
                 ImFont *cmf = pick_font(st, card_title_sz);
                 ImFont *csf = pick_font(st, card_sub_sz);
 
-                float bot_pad = (draw_mod_pill || draw_lang_pill) ? 18.0f : 4.0f;
+                float bot_pad = (draw_mod_pill || draw_lang_pill) ? (10.0f * fs + 8.0f * fs) : 4.0f;
                 float usable_h = ch - 4.0f - bot_pad;
                 bool show_dir = !dir_part.empty() && (usable_h >= macro_dir_sz + card_title_sz + 6.0f);
                 bool show_stats = (usable_h >= (show_dir ? macro_dir_sz + 2.0f : 0.0f) + card_title_sz + card_sub_sz + 6.0f);
@@ -1837,7 +1869,7 @@ void viewer_draw_canvas(ViewerState &st) {
                 if (macro_doc_ptr) {
                     const std::string &doc = *macro_doc_ptr;
                     if (show_doc_badge) {
-                        float dbsz = 8.5f;
+                        float dbsz = 8.5f * fs;
                         ImFont *dbf = pick_font(st, dbsz);
                         ImVec2 dts = dbf->CalcTextSizeA(dbsz, FLT_MAX, 0.0f, "DOC");
                         ImVec2 db0(p1.x - dts.x - 10.0f, p0.y + 4.0f);
@@ -1848,11 +1880,11 @@ void viewer_draw_canvas(ViewerState &st) {
                     }
                     /* Multi-line wrapped doc summary + clickable See: links in remaining blank card interior */
                     float doc_bot = p1.y - bot_pad - 2.0f;
-                    float doc_sz = std::max(8.5f, std::min(10.5f, card_sub_sz));
+                    float doc_sz = std::max(8.5f * fs, std::min(11.5f * fs, card_sub_sz));
                     if (ty + doc_sz + 4.0f <= doc_bot && text_w >= 82.0f) {
                         ImFont *docf = pick_font(st, doc_sz);
                         bool has_refs = !st.nodes[doc_ni].doc_refs.empty();
-                        float text_bot = has_refs ? std::max(ty + doc_sz + 2.0f, doc_bot - 20.0f) : doc_bot;
+                        float text_bot = has_refs ? std::max(ty + doc_sz + 2.0f, doc_bot - 20.0f * fs) : doc_bot;
                         ImVec2 wrapped_sz = docf->CalcTextSizeA(doc_sz, FLT_MAX, text_w, doc.c_str());
                         dl->PushClipRect(ImVec2(p0.x + pad_x, ty), ImVec2(p1.x - pad_x, text_bot), true);
                         dl->AddText(docf, doc_sz, ImVec2(p0.x + pad_x, ty),
@@ -1868,26 +1900,32 @@ void viewer_draw_canvas(ViewerState &st) {
             }
             if (ci < container_notes.size() && container_notes[ci].count > 0) {
                 std::string pill = format_note_pill(container_notes[ci].first_note, container_notes[ci].count);
-                draw_note_pill(dl, sf, 11.0f, ImVec2(p1.x, p0.y), pill.c_str());
+                draw_note_pill(dl, pick_font(st, 11.0f * fs), 11.0f * fs, ImVec2(p1.x, p0.y), pill.c_str());
             }
             if (draw_lang_pill) {
                 const char *ln = viewer_lang_name(clk);
                 if (ln && ln[0]) {
-                    ImVec2 ts = sf->CalcTextSizeA(9.5f, FLT_MAX, 0.0f, ln);
-                    ImVec2 lb0(p0.x + 8.0f, p1.y - 16.0f);
+                    float lsz = 9.5f * fs;
+                    ImFont *lpf = pick_font(st, lsz);
+                    ImVec2 ts = lpf->CalcTextSizeA(lsz, FLT_MAX, 0.0f, ln);
+                    float lph = lsz + 3.0f * fs;
+                    ImVec2 lb0(p0.x + 8.0f, p1.y - lph - 4.0f);
                     ImVec2 lb1(lb0.x + ts.x + 8.0f, p1.y - 4.0f);
                     dl->AddRectFilled(lb0, lb1, lang_accent_col(clk, std::min(190, alpha)), 3.0f);
-                    dl->AddText(sf, 9.5f, ImVec2(lb0.x + 4.0f, lb0.y + 1.0f), IM_COL32(16, 18, 22, 255), ln);
+                    dl->AddText(lpf, lsz, ImVec2(lb0.x + 4.0f, lb0.y + 1.0f), IM_COL32(16, 18, 22, 255), ln);
                 }
             }
             if (draw_mod_pill) {
                 bool is_add = (!c.is_struct_container && c.id < st.file_changed.size() && st.file_changed[c.id] == (uint8_t)DiffKind::Added);
                 const char *badge = is_add ? "ADD" : "MOD";
-                ImVec2 ts = sf->CalcTextSizeA(10.0f, FLT_MAX, 0.0f, badge);
-                ImVec2 mb0(p1.x - ts.x - 10.0f, p1.y - 16.0f);
+                float msz = 10.0f * fs;
+                ImFont *mpf = pick_font(st, msz);
+                ImVec2 ts = mpf->CalcTextSizeA(msz, FLT_MAX, 0.0f, badge);
+                float mph = msz + 3.0f * fs;
+                ImVec2 mb0(p1.x - ts.x - 10.0f, p1.y - mph - 4.0f);
                 ImVec2 mb1(p1.x - 4.0f, p1.y - 4.0f);
                 dl->AddRectFilled(mb0, mb1, is_add ? IM_COL32(34, 156, 88, 235) : IM_COL32(178, 122, 34, 235), 3.0f);
-                dl->AddText(sf, 10.0f, ImVec2(mb0.x + 3.0f, mb0.y + 1.0f), IM_COL32(250, 252, 246, 255), badge);
+                dl->AddText(mpf, msz, ImVec2(mb0.x + 3.0f, mb0.y + 1.0f), IM_COL32(250, 252, 246, 255), badge);
             }
 
             /* Stacked author-ownership bar along bottom edge in BlameAuthor lens (respects timeline!) */
@@ -2104,15 +2142,15 @@ void viewer_draw_canvas(ViewerState &st) {
         dl->AddRect(hp0, hp1, IM_COL32(60, 86, 126, 130), 12.0f, 0, 1.2f);
         float avail_hull_hdr = 185.0f * st.cam.zoom;
         if (hp1.x - hp0.x > 48.0f) {
-            if (avail_hull_hdr >= 13.0f) {
-                float dhsz = std::max(9.0f, std::min(g_hdr_sz, avail_hull_hdr - 6.0f));
+            if (avail_hull_hdr >= 13.0f * fs) {
+                float dhsz = std::max(9.0f * fs, std::min(g_hdr_sz, avail_hull_hdr - 6.0f));
                 ImFont *dhf = pick_font(st, dhsz);
                 char hlbl[160];
                 snprintf(hlbl, sizeof(hlbl), "SUBSYSTEM: %s (%d files · %d LOC)", ch.label.c_str(), ch.file_count, ch.total_loc);
                 elide_text_exact(dhf, dhsz, buf, sizeof(buf), hlbl, (hp1.x - hp0.x) - 20.0f);
                 dl->AddText(dhf, dhsz, ImVec2(hp0.x + 10.0f, hp0.y + 5.0f), IM_COL32(142, 178, 224, 220), buf);
             } else {
-                float dhsz = 9.0f;
+                float dhsz = 9.0f * fs;
                 ImFont *dhf = pick_font(st, dhsz);
                 char hlbl[160];
                 snprintf(hlbl, sizeof(hlbl), "%s (%df)", ch.label.c_str(), ch.file_count);
@@ -2264,7 +2302,7 @@ void viewer_draw_canvas(ViewerState &st) {
             /* Producer -> State -> Consumer lane backdrops & headers inside StructPrimacy containers */
             if (c.is_struct_container && !c.is_class_container && !c.solo_struct && (c.writer_count > 0 || c.reader_count > 0) && cw > 90.0f && ch > 44.0f) {
             float lane_hdr_px = 42.0f * st.cam.zoom;
-            float lsz = std::max(8.5f, std::min(12.5f, std::min(g_sub_sz, lane_hdr_px - 4.0f)));
+            float lsz = std::max(8.5f * fs, std::min(13.0f * fs, std::min(g_sub_sz, lane_hdr_px - 4.0f)));
             bool show_lane_txt = (lane_hdr_px >= 12.0f);
             if (c.writer_count > 0) {
                 ImVec2 wp0 = ImVec2(p0.x + 6.0f, p0.y + 6.0f);
@@ -2306,7 +2344,7 @@ void viewer_draw_canvas(ViewerState &st) {
                 dl->AddText(fhf, fhdr_sz, ImVec2(p0.x + 10.0f, p0.y + 4.0f), IM_COL32(190, 210, 238, 240), buf);
             } else if (buf[0]) {
                 /* Zoomed out (e.g. Codepath fit): perch container title as a compact folder-tab so it never overlaps children! */
-                float tsz_px = 9.5f;
+                float tsz_px = 9.5f * fs;
                 ImFont *tf = pick_font(st, tsz_px);
                 ImVec2 tts = tf->CalcTextSizeA(tsz_px, FLT_MAX, 0.0f, buf);
                 ImVec2 t0(p0.x + 3.0f, p0.y - tsz_px - 3.5f);
@@ -2318,7 +2356,8 @@ void viewer_draw_canvas(ViewerState &st) {
             auto df_it = direct_file_notes.find(c.id);
             if (df_it != direct_file_notes.end() && df_it->second.count > 0) {
                 std::string pill = format_note_pill(df_it->second.first_note, df_it->second.count);
-                draw_note_pill(dl, sub_font, std::max(10.5f, std::min(12.5f, g_sub_sz)), ImVec2(p1.x, p0.y), pill.c_str());
+                float npsz = std::max(10.5f * fs, std::min(13.0f * fs, g_sub_sz));
+                draw_note_pill(dl, pick_font(st, npsz), npsz, ImVec2(p1.x, p0.y), pill.c_str());
             }
 
             /* LOD >= 1: compact 1-line #include summary (only when header band has room so it never overlaps children) */
@@ -2356,7 +2395,7 @@ void viewer_draw_canvas(ViewerState &st) {
             if (doc_ni >= 0) {
                 const std::string &doc = viewer_node_doc_comment(st, doc_ni);
                 if (!doc.empty()) {
-                    float dsz = std::max(10.0f, std::min(12.0f, g_sub_sz));
+                    float dsz = std::max(10.0f * fs, std::min(13.0f * fs, g_sub_sz));
                     ImFont *docf = pick_font(st, dsz);
                     float box_x = 0.0f, box_y = 0.0f, box_w = 0.0f, box_max_h = 0.0f;
                     bool placed = false;
@@ -2830,7 +2869,8 @@ void viewer_draw_canvas(ViewerState &st) {
 
         if (node_notes[i].count > 0) {
             std::string pill = format_note_pill(node_notes[i].first_note, node_notes[i].count);
-            draw_note_pill(dl, sub_font, std::max(10.0f, std::min(12.0f, g_sub_sz)), ImVec2(p1.x, p0.y), pill.c_str());
+            float npsz = std::max(10.0f * fs, std::min(13.0f * fs, g_sub_sz));
+            draw_note_pill(dl, pick_font(st, npsz), npsz, ImVec2(p1.x, p0.y), pill.c_str());
         }
         /* Clean status indicators: timeline +/- diff pill or MOD pill on tall cards, right-edge stripe on compact cards */
         float br_x = p1.x - 4.0f;
@@ -2848,7 +2888,7 @@ void viewer_draw_canvas(ViewerState &st) {
             } else {
                 snprintf(dp, sizeof(dp), "%s", tl_nd->status == 2 ? "+NEW" : (tl_nd->status == 3 ? "-DEL" : "~MOD"));
             }
-            float psz = std::max(9.5f, std::min(12.0f, 10.0f * st.ui_font_scale));
+            float psz = std::max(9.5f * fs, std::min(15.0f * fs, 10.0f * fs));
             ImFont *pf = pick_font(st, psz);
             ImVec2 ts = pf->CalcTextSizeA(psz, FLT_MAX, 0.0f, dp);
             float pw = ts.x + 8.0f, ph = psz + 3.0f;
@@ -2864,7 +2904,7 @@ void viewer_draw_canvas(ViewerState &st) {
             dl->AddRectFilled(ImVec2(std::max(p0.x, p1.x - 4.0f), p0.y), p1,
                               pbg, rounding, ImDrawFlags_RoundCornersRight);
         } else if (show_node_mod_pill) {
-            float psz = 9.5f;
+            float psz = 9.5f * fs;
             ImFont *pf = pick_font(st, psz);
             ImVec2 ts = pf->CalcTextSizeA(psz, FLT_MAX, 0.0f, "MOD");
             float pw = ts.x + 8.0f, ph = psz + 3.0f;
@@ -2879,7 +2919,7 @@ void viewer_draw_canvas(ViewerState &st) {
                               IM_COL32(42, 182, 106, std::min(245, alpha + 20)), rounding, ImDrawFlags_RoundCornersRight);
         }
             if (n.mt_hazard && bw > 68.0f && bh >= 34.0f) {
-                float psz = 9.5f;
+                float psz = 9.5f * fs;
                 ImFont *pf = pick_font(st, psz);
                 ImVec2 ts = pf->CalcTextSizeA(psz, FLT_MAX, 0.0f, "MT");
                 float pw = ts.x + 8.0f, ph = psz + 3.0f;
@@ -2892,7 +2932,7 @@ void viewer_draw_canvas(ViewerState &st) {
             if (bw >= 76.0f && bh >= 22.0f && node_notes[i].count == 0) {
                 const std::string &ndoc = viewer_node_doc_comment(st, (int)i);
                 if (!ndoc.empty()) {
-                    float dsz = 8.5f;
+                    float dsz = 8.5f * fs;
                     ImFont *df_doc = pick_font(st, dsz);
                     ImVec2 dts = df_doc->CalcTextSizeA(dsz, FLT_MAX, 0.0f, "DOC");
                     ImVec2 db0(p1.x - dts.x - 9.0f, p0.y + 5.0f);
@@ -2910,7 +2950,7 @@ void viewer_draw_canvas(ViewerState &st) {
             if (lod >= 1 && n.role == NodeRole::EntryPoint) snprintf(prefixed, sizeof(prefixed), "ENTRY %s", title);
             else snprintf(prefixed, sizeof(prefixed), "%s", title);
 
-            float nw_cap = (bw < 64.0f) ? 9.5f : g_title_sz;
+            float nw_cap = (bw < 64.0f * st.dpi_scale) ? (9.5f * fs) : g_title_sz;
             float eff_title_sz = std::max(8.0f, std::min(std::min(g_title_sz, nw_cap), bh - 2.5f));
             ImFont *eff_title_font = pick_font(st, eff_title_sz);
 
@@ -2958,7 +2998,7 @@ void viewer_draw_canvas(ViewerState &st) {
                 st.cam.zoom >= 0.32f && bh >= g_title_sz + g_sub_sz + 26.0f) {
                 float py = ty + g_title_sz + g_sub_sz + 6.0f;
                 float px = p0.x + 6.0f;
-                float p_sz = std::max(9.0f, std::min(11.5f, g_sub_sz - 0.5f));
+                float p_sz = std::max(9.0f * fs, std::min(13.0f * fs, g_sub_sz - 0.5f));
                 ImFont *pf = pick_font(st, p_sz);
                 auto draw_pill = [&](const char *prefix, const std::string &sname, ImU32 bg, ImU32 fg) {
                     char ptxt[64];
@@ -3084,8 +3124,8 @@ void viewer_draw_canvas(ViewerState &st) {
                     int cols = std::max(1, std::min(n.struct_field_cols, max_cols_by_w));
                     int rows_per_col = rows.empty() ? 1 : (int)((rows.size() + (size_t)cols - 1) / (size_t)cols);
 
-                    float rfont_sz = std::max(9.0f, std::min(14.5f, 8.8f + 5.2f * st.cam.zoom));
-                    float row_h = rfont_sz + 4.0f;
+                    float rfont_sz = std::max(9.0f * fs, std::min(16.0f * fs, (8.8f + 5.2f * st.cam.zoom) * fs));
+                    float row_h = rfont_sz + 4.0f * fs;
                     float col_gap = 12.0f;
                     float col_w = (strip_w - col_gap * (cols - 1)) / (float)cols;
                     bool show_off  = (col_w >= 152.0f);

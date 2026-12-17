@@ -4,6 +4,7 @@
 #include <SDL.h>
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -160,8 +161,9 @@ void viewer_draw_note_popup(ViewerState &st) {
         st.note_popup_open_req = false;
     }
 
+    float us = viewer_ui_scale(st);
     ImGuiViewport *vp = ImGui::GetMainViewport();
-    float pop_w = std::min(480.0f, std::max(280.0f, vp->Size.x - 24.0f));
+    float pop_w = std::min(480.0f * us, std::max(280.0f, vp->Size.x - 24.0f * us));
     ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x * 0.5f, vp->Pos.y + vp->Size.y * 0.38f),
                             ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
     ImGui::SetNextWindowSize(ImVec2(pop_w, 0.0f), ImGuiCond_Appearing);
@@ -197,7 +199,7 @@ void viewer_draw_note_popup(ViewerState &st) {
         ImGui::Spacing();
 
         if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
-        ImGui::InputTextMultiline("##popup_note_input", st.note_buf, sizeof(st.note_buf), ImVec2(-FLT_MIN, 92.0f));
+        ImGui::InputTextMultiline("##popup_note_input", st.note_buf, sizeof(st.note_buf), ImVec2(-FLT_MIN, 92.0f * us));
 
         ImGuiIO &io = ImGui::GetIO();
         bool submit = (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Enter));
@@ -286,16 +288,17 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
     bool has_codepath_bar = (st.view_mode == ViewMode::Codepath);
     bool has_bar3 = has_codepath_bar || !st.breadcrumbs.empty() || !st.pinned_nodes.empty();
 
+    const float us = viewer_ui_scale(st);
     const ImGuiStyle &style = ImGui::GetStyle();
     float avail_w = std::max(200.0f, ImGui::GetContentRegionAvail().x);
     float win_right = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
     float sep_w = ImGui::CalcTextSize("|").x + style.ItemSpacing.x * 2.0f;
 
     auto btn_w = [&](const char *lbl) -> float {
-        return ImGui::CalcTextSize(lbl, nullptr, true).x + style.FramePadding.x * 2.0f + 4.0f;
+        return ImGui::CalcTextSize(lbl, nullptr, true).x + style.FramePadding.x * 2.0f + 4.0f * us;
     };
     auto chk_w = [&](const char *lbl) -> float {
-        return ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + ImGui::CalcTextSize(lbl, nullptr, true).x + 4.0f;
+        return ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + ImGui::CalcTextSize(lbl, nullptr, true).x + 4.0f * us;
     };
 
     bool row_has_items = false;
@@ -327,8 +330,9 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
     static ViewMode last_tab_mode = ViewMode::FileTU;
     bool mode_changed_ext = (last_tab_mode != st.view_mode);
 
-    float tab_w = std::min(465.0f, avail_w);
-    ImGui::BeginChild("##tab_strip", ImVec2(tab_w, 28.0f), false, ImGuiWindowFlags_NoScrollbar);
+    float tab_w = std::min(465.0f * us, avail_w);
+    float tab_h = ImGui::GetFrameHeight() + 6.0f * us;
+    ImGui::BeginChild("##tab_strip", ImVec2(tab_w, tab_h), false, ImGuiWindowFlags_NoScrollbar);
     if (ImGui::BeginTabBar("##views_tabbar",
                            ImGuiTabBarFlags_NoCloseWithMiddleMouseButton |
                            ImGuiTabBarFlags_FittingPolicyResizeDown)) {
@@ -407,7 +411,7 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
     }
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Open Command & Symbol Palette (Ctrl+K or Ctrl+Shift+P)");
 
-    float search_w = std::max(140.0f, std::min(230.0f, avail_w * 0.28f));
+    float search_w = std::max(140.0f * us, std::min(230.0f * us, avail_w * 0.28f));
     flow_item(search_w);
     ImGui::SetNextItemWidth(search_w);
     if (st.focus_search) { ImGui::SetKeyboardFocusHere(); st.focus_search = false; }
@@ -449,9 +453,9 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
                 st.search_dropdown = false;
             } else {
                 ImGuiViewport *vp = ImGui::GetMainViewport();
-                float drop_w = std::min(320.0f, std::max(200.0f, vp->Size.x - 16.0f));
-                float drop_x = std::min(search_min.x, vp->Pos.x + vp->Size.x - drop_w - 8.0f);
-                ImGui::SetNextWindowPos(ImVec2(std::max(vp->Pos.x + 8.0f, drop_x), search_max.y + 2.0f));
+                float drop_w = std::min(320.0f * us, std::max(200.0f * us, vp->Size.x - 16.0f * us));
+                float drop_x = std::min(search_min.x, vp->Pos.x + vp->Size.x - drop_w - 8.0f * us);
+                ImGui::SetNextWindowPos(ImVec2(std::max(vp->Pos.x + 8.0f * us, drop_x), search_max.y + 2.0f));
                 ImGui::SetNextWindowSize(ImVec2(drop_w, 0.0f));
                 ImGui::Begin("##search_drop", nullptr,
                              ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
@@ -529,9 +533,10 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
     if (!st.targets.empty()) {
         const char *cur_tgt = (st.active_target >= 0 && st.active_target < (int)st.targets.size())
                             ? st.targets[st.active_target].name.c_str() : "All Targets";
-        float tgt_grp_w = 112.0f + ((st.active_target >= 0) ? (style.ItemSpacing.x + chk_w("Hide")) : 0.0f);
+        float tgt_w = 112.0f * us;
+        float tgt_grp_w = tgt_w + ((st.active_target >= 0) ? (style.ItemSpacing.x + chk_w("Hide")) : 0.0f);
         flow_item(tgt_grp_w);
-        ImGui::SetNextItemWidth(112.0f);
+        ImGui::SetNextItemWidth(tgt_w);
         if (ImGui::BeginCombo("##target", cur_tgt)) {
             if (ImGui::Selectable("All Targets", st.active_target < 0)) st.active_target = -1;
             for (size_t ti = 0; ti < st.targets.size(); ti++) {
@@ -581,8 +586,9 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
     }
 
     /* Unified Color Lens selector */
-    flow_item(112.0f);
-    ImGui::SetNextItemWidth(112.0f);
+    float lens_w = 132.0f * us;
+    flow_item(lens_w);
+    ImGui::SetNextItemWidth(lens_w);
     if (ImGui::BeginCombo("##lens", viewer_lens_name(st.color_lens))) {
         for (int li = 0; li <= 5; li++) {
             ColorLens cl = (ColorLens)li;
@@ -642,7 +648,7 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
                 const char *cur_a = (st.filters.author_idx == -1) ? "All Authors"
                                   : (st.filters.author_idx == -2) ? "AI Agents"
                                   : st.git_history.authors[st.filters.author_idx].name.c_str();
-                ImGui::SetNextItemWidth(160.0f);
+                ImGui::SetNextItemWidth(160.0f * us);
                 if (ImGui::BeginCombo("Author", cur_a)) {
                     if (ImGui::Selectable("All Authors", st.filters.author_idx == -1)) st.filters.author_idx = -1;
                     if (ImGui::Selectable("AI Agents", st.filters.author_idx == -2)) st.filters.author_idx = -2;
@@ -681,9 +687,10 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
 
     /* Diff Scope selector + Changed toggle */
     if (st.git_history.is_git_repo || st.changed_file_count > 0 || st.changed_node_count > 0) {
-        flow_item(96.0f);
+        float diff_w = 108.0f * us;
+        flow_item(diff_w);
         static const char *scope_names[4] = { "Diff: HEAD", "Diff: Last", "Diff: Branch", "Diff: Custom" };
-        ImGui::SetNextItemWidth(96.0f);
+        ImGui::SetNextItemWidth(diff_w);
         if (ImGui::BeginCombo("##diff_scope", scope_names[(int)st.diff_scope])) {
             static const char *scope_full[3] = { "Working Tree (HEAD)", "Last Commit (HEAD~1..HEAD)", "Branch vs main/master" };
             for (int si = 0; si < 3; si++) {
@@ -709,9 +716,10 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
     int distinct_langs = 0;
     for (int l = 1; l < LANG_KIND_COUNT; l++) if (st.lang_counts[l] > 0) distinct_langs++;
     if (distinct_langs >= 2) {
-        flow_item(92.0f);
+        float lang_w = 94.0f * us;
+        flow_item(lang_w);
         const char *cur_l = (st.active_lang == 0) ? "All Langs" : viewer_lang_name((LangKind)st.active_lang);
-        ImGui::SetNextItemWidth(92.0f);
+        ImGui::SetNextItemWidth(lang_w);
         if (ImGui::BeginCombo("##lang_filter", cur_l)) {
             if (ImGui::Selectable("All Langs", st.active_lang == 0)) st.active_lang = 0;
             for (int l = 1; l < LANG_KIND_COUNT; l++) {
@@ -740,15 +748,15 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
     {
         char fs_lbl[16];
         snprintf(fs_lbl, sizeof(fs_lbl), "%d%%", (int)(st.ui_font_scale * 100.0f + 0.5f));
-        flow_item(btn_w("A-") + 2.0f + btn_w(fs_lbl) + 2.0f + btn_w("A+"));
-        if (ImGui::SmallButton("A-")) st.ui_font_scale = std::max(0.75f, st.ui_font_scale - 0.10f);
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Decrease card text size (Ctrl+-)");
-        ImGui::SameLine(0.0f, 2.0f);
+        flow_item(btn_w("A-") + 2.0f * us + btn_w(fs_lbl) + 2.0f * us + btn_w("A+"));
+        if (ImGui::SmallButton("A-")) st.ui_font_scale = std::max(0.75f, std::floor((st.ui_font_scale - 0.10f) * 20.0f + 0.5f) / 20.0f);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Decrease UI & canvas text size (Ctrl+-)");
+        ImGui::SameLine(0.0f, 2.0f * us);
         if (ImGui::SmallButton(fs_lbl)) st.ui_font_scale = 1.0f;
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Reset card text size to 100%% (Ctrl+0)");
-        ImGui::SameLine(0.0f, 2.0f);
-        if (ImGui::SmallButton("A+")) st.ui_font_scale = std::min(1.80f, st.ui_font_scale + 0.10f);
-        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Increase card text size (Ctrl+=)");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Reset UI & canvas text size to 100%% (Ctrl+0)");
+        ImGui::SameLine(0.0f, 2.0f * us);
+        if (ImGui::SmallButton("A+")) st.ui_font_scale = std::min(2.00f, std::floor((st.ui_font_scale + 0.10f) * 20.0f + 0.5f) / 20.0f);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Increase UI & canvas text size (Ctrl+=)");
     }
     mark_sep();
     flow_item(btn_w("Save Pins"));
@@ -762,7 +770,7 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
     if (has_bar3) {
         reset_row();
         if (has_codepath_bar) {
-            float root_w = std::min(180.0f, std::max(110.0f, avail_w * 0.25f));
+            float root_w = std::min(180.0f * us, std::max(110.0f * us, avail_w * 0.25f));
             flow_item(ImGui::CalcTextSize("Root:").x + style.ItemSpacing.x + root_w);
             ImGui::TextDisabled("Root:");
             ImGui::SameLine();
@@ -860,9 +868,11 @@ static void draw_flow_links(ViewerState &st, int node_idx) {
         else if (ae.from_node == node_idx) outbound.push_back(ei);
     }
 
+    float us = viewer_ui_scale(st);
+    float link_row_h = ImGui::GetTextLineHeightWithSpacing() + 4.0f * us;
     if (!inbound.empty()) {
         ImGui::TextDisabled(st.nodes[node_idx].is_struct ? "Accessed By (%zu):" : "Callers (%zu):", inbound.size());
-        ImGui::BeginChild("##in_links", ImVec2(0, std::min(100.0f, 22.0f * (float)inbound.size() + 8.0f)), true);
+        ImGui::BeginChild("##in_links", ImVec2(0, std::min(110.0f * us, link_row_h * (float)inbound.size() + 10.0f * us)), true);
         for (int ei : inbound) {
             const AggEdge &ae = st.agg_edges[ei];
             ImGui::PushID(ei + 10000);
@@ -876,7 +886,7 @@ static void draw_flow_links(ViewerState &st, int node_idx) {
 
     if (!outbound.empty()) {
         ImGui::TextDisabled("Calls / Touches (%zu):", outbound.size());
-        ImGui::BeginChild("##out_links", ImVec2(0, std::min(100.0f, 22.0f * (float)outbound.size() + 8.0f)), true);
+        ImGui::BeginChild("##out_links", ImVec2(0, std::min(110.0f * us, link_row_h * (float)outbound.size() + 10.0f * us)), true);
         for (int ei : outbound) {
             const AggEdge &ae = st.agg_edges[ei];
             ImGui::PushID(ei + 20000);
@@ -946,7 +956,9 @@ static void draw_real_source_box(ViewerState &st, uint32_t file_idx, uint32_t fn
 
     const FileBlameCache *bc = (st.show_blame_gutter && st.git_history.ready && st.git_history.is_git_repo)
                              ? viewer_get_file_blame(st, file_idx) : nullptr;
-    ImGui::BeginChild("##real_src", ImVec2(0, height), true, ImGuiWindowFlags_HorizontalScrollbar);
+    float us = viewer_ui_scale(st);
+    float box_h = std::min(height * us, std::max(100.0f * us, ImGui::GetContentRegionAvail().y * 0.55f));
+    ImGui::BeginChild("##real_src", ImVec2(0, box_h), true, ImGuiWindowFlags_HorizontalScrollbar);
     if (st.code_font) ImGui::PushFont(st.code_font);
     if (s_cache_ok) {
         ImDrawList *sdl = ImGui::GetWindowDrawList();
@@ -1069,7 +1081,7 @@ void viewer_draw_inspector(ViewerState &st) {
                             const std::string &tdoc = viewer_node_doc_comment(st, target_ni);
                             if (!tdoc.empty()) {
                                 ImGui::Separator();
-                                ImGui::PushTextWrapPos(360.0f);
+                                ImGui::PushTextWrapPos(360.0f * viewer_ui_scale(st));
                                 ImGui::TextColored(ImVec4(0.68f, 0.86f, 0.78f, 1.0f), "%s", tdoc.c_str());
                                 ImGui::PopTextWrapPos();
                             }
@@ -1092,10 +1104,11 @@ void viewer_draw_inspector(ViewerState &st) {
             draw_flow_links(st, st.selected_node);
             ImGui::Spacing();
 
-            if (ImGui::BeginTable("fields", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImVec2(0, 210))) {
+            float us = viewer_ui_scale(st);
+            if (ImGui::BeginTable("fields", 3, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY, ImVec2(0, 210.0f * us))) {
                 ImGui::TableSetupColumn("Field");
                 ImGui::TableSetupColumn("Type");
-                ImGui::TableSetupColumn("Off/Sz", ImGuiTableColumnFlags_WidthFixed, 78.0f);
+                ImGui::TableSetupColumn("Off/Sz", ImGuiTableColumnFlags_WidthFixed, 78.0f * us);
                 ImGui::TableHeadersRow();
                 bool valid_layout = (!sr.is_opaque && sr.size_bytes > 0 && sr.field_count > 0);
                 for (uint32_t k = 0; valid_layout && k < sr.field_count; k++) {
@@ -1229,7 +1242,7 @@ void viewer_draw_inspector(ViewerState &st) {
                             const std::string &tdoc = viewer_node_doc_comment(st, target_ni);
                             if (!tdoc.empty()) {
                                 ImGui::Separator();
-                                ImGui::PushTextWrapPos(360.0f);
+                                ImGui::PushTextWrapPos(360.0f * viewer_ui_scale(st));
                                 ImGui::TextColored(ImVec4(0.68f, 0.86f, 0.78f, 1.0f), "%s", tdoc.c_str());
                                 ImGui::PopTextWrapPos();
                             }
@@ -1401,9 +1414,10 @@ void viewer_draw_inspector(ViewerState &st) {
         }
 
         const auto &s_nodes = st.cached_top_structs;
+        float us = viewer_ui_scale(st);
         if (!s_nodes.empty()) {
             ImGui::TextDisabled("Key Structs (by size):");
-            float top_h = std::max(72.0f, std::min(220.0f, ImGui::GetContentRegionAvail().y - 96.0f));
+            float top_h = std::max(72.0f * us, std::min(220.0f * us, ImGui::GetContentRegionAvail().y - 96.0f * us));
             ImGui::BeginChild("##top_structs", ImVec2(0, top_h), true);
             for (size_t k = 0; k < std::min<size_t>(s_nodes.size(), 12); k++) {
                 int ni = s_nodes[k];
@@ -1419,7 +1433,7 @@ void viewer_draw_inspector(ViewerState &st) {
             ImGui::EndChild();
         } else if (st.view_mode == ViewMode::Codepath && !st.nodes.empty()) {
             ImGui::TextDisabled("Codepath Functions (click to inspect, double-click on canvas to re-root):");
-            ImGui::BeginChild("##cp_fns", ImVec2(0, 220), true);
+            ImGui::BeginChild("##cp_fns", ImVec2(0, 220.0f * us), true);
             for (size_t i = 0; i < st.nodes.size(); i++) {
                 if (st.nodes[i].is_struct) continue;
                 ImGui::PushID((int)i + 45000);
@@ -1439,21 +1453,25 @@ void viewer_draw_prompt_tray(ViewerState &st) {
     ImGui::Spacing();
 
     /* Prominent bottom Pack & Copy action bar + bulk Clear All */
+    const ImGuiStyle &style = ImGui::GetStyle();
+    float us = viewer_ui_scale(st);
     float avail_w = ImGui::GetContentRegionAvail().x;
-    float clear_w = st.annotations.empty() ? 0.0f : 86.0f;
-    float pack_w = std::max(120.0f, avail_w - (clear_w > 0.0f ? clear_w + 8.0f : 0.0f));
+    float clear_w = st.annotations.empty() ? 0.0f : (ImGui::CalcTextSize("Clear All").x + style.FramePadding.x * 2.0f + 12.0f * us);
+    float pack_w = std::max(120.0f * us, avail_w - (clear_w > 0.0f ? clear_w + style.ItemSpacing.x : 0.0f));
+    float btn_h = ImGui::GetFrameHeight() + 6.0f * us;
 
-    char pack_lbl[96];
-    if (pack_w < 300.0f)
+    char full_lbl[96], pack_lbl[96];
+    snprintf(full_lbl, sizeof(full_lbl), "Pack & Copy Prompt (%zu | ~%ld tok)  [Ctrl+C]",
+             st.annotations.size(), st.prompt_tokens);
+    if (ImGui::CalcTextSize(full_lbl).x + style.FramePadding.x * 2.0f > pack_w)
         snprintf(pack_lbl, sizeof(pack_lbl), "Pack & Copy (%zu | ~%ld tok)", st.annotations.size(), st.prompt_tokens);
     else
-        snprintf(pack_lbl, sizeof(pack_lbl), "Pack & Copy Prompt (%zu | ~%ld tok)  [Ctrl+C]",
-                 st.annotations.size(), st.prompt_tokens);
+        snprintf(pack_lbl, sizeof(pack_lbl), "%s", full_lbl);
 
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.19f, 0.42f, 0.68f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.50f, 0.80f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.15f, 0.35f, 0.58f, 1.0f));
-    if (ImGui::Button(pack_lbl, ImVec2(pack_w, 30.0f))) {
+    if (ImGui::Button(pack_lbl, ImVec2(pack_w, btn_h))) {
         viewer_rebuild_prompt(st);
         if (!st.packed_prompt.empty()) {
             int ok = (SDL_SetClipboardText(st.packed_prompt.c_str()) == 0);
@@ -1468,7 +1486,7 @@ void viewer_draw_prompt_tray(ViewerState &st) {
 
     if (!st.annotations.empty()) {
         ImGui::SameLine();
-        if (ImGui::Button("Clear All", ImVec2(clear_w, 30.0f))) {
+        if (ImGui::Button("Clear All", ImVec2(clear_w, btn_h))) {
             viewer_clear_all_notes(st);
         }
     }

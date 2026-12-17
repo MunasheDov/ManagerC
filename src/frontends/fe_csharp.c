@@ -312,26 +312,43 @@ static void cs_add_field_tmp(CsClass *c, const char *name, const char *type_str,
     f->storage = storage;
 }
 
+static int cs_str_eq_ci(const char *a, const char *b) {
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+        a++; b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
 /* Recursively scan Unity YAML (.prefab, .unity, .asset) for m_Script guid references. */
-static void scan_unity_yaml_dir(const char *dir_path, const StrMap *guid_to_class,
+static void scan_unity_yaml_dir(const char *dir_path, int depth, const StrMap *guid_to_class,
                                 CsClass *classes, uint32_t nclasses,
                                 const StrMap *unity_ev_methods, uint8_t *method_wired) {
+    if (depth > 48) return;
     DIR *d = opendir(dir_path);
     if (!d) return;
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL) {
         const char *nm = ent->d_name;
         if (nm[0] == '.') continue;
-        if (!strcmp(nm, "Library") || !strcmp(nm, "Temp") || !strcmp(nm, "Obj") ||
-            !strcmp(nm, "Build") || !strcmp(nm, "Logs") || !strcmp(nm, "_Packages") ||
-            !strcmp(nm, "Plugins") || !strcmp(nm, "unity-ui-extensions")) continue;
+        if (cs_str_eq_ci(nm, "Library") || cs_str_eq_ci(nm, "Library_External") ||
+            cs_str_eq_ci(nm, "Temp") || cs_str_eq_ci(nm, "Obj") ||
+            cs_str_eq_ci(nm, "ExportedObj") || cs_str_eq_ci(nm, "Build") ||
+            cs_str_eq_ci(nm, "Builds") || cs_str_eq_ci(nm, "Logs") ||
+            cs_str_eq_ci(nm, "UserSettings") || cs_str_eq_ci(nm, "MemoryCaptures") ||
+            cs_str_eq_ci(nm, "ProfilerCaptures") || cs_str_eq_ci(nm, "Recordings") ||
+            cs_str_eq_ci(nm, "Artifacts") || cs_str_eq_ci(nm, "CodeCoverage") ||
+            cs_str_eq_ci(nm, "node_modules") || cs_str_eq_ci(nm, "steamworks-sdk") ||
+            cs_str_eq_ci(nm, "_Packages") || cs_str_eq_ci(nm, "Packages") ||
+            cs_str_eq_ci(nm, "Plugins") || cs_str_eq_ci(nm, "unity-ui-extensions") ||
+            cs_str_eq_ci(nm, "IngameDebugConsole") || cs_str_eq_ci(nm, "ShaderControl")) continue;
 
         char full[1200];
         snprintf(full, sizeof(full), "%s/%s", dir_path, nm);
         struct stat st;
         if (stat(full, &st) != 0) continue;
         if (S_ISDIR(st.st_mode)) {
-            scan_unity_yaml_dir(full, guid_to_class, classes, nclasses, unity_ev_methods, method_wired);
+            scan_unity_yaml_dir(full, depth + 1, guid_to_class, classes, nclasses, unity_ev_methods, method_wired);
             continue;
         }
         if (!S_ISREG(st.st_mode)) continue;
@@ -691,7 +708,7 @@ static int cs_index_files(const IRBuilder *ir, const char **files, uint32_t nfil
     uint8_t *method_wired = (uint8_t *)calloc(nmethods ? nmethods : 1, 1);
 
     if (src_root && src_root[0] && nclasses > 0) {
-        scan_unity_yaml_dir(src_root, &guid_to_class, classes, nclasses, &short_method_map, method_wired);
+        scan_unity_yaml_dir(src_root, 0, &guid_to_class, classes, nclasses, &short_method_map, method_wired);
     }
     sm_free(&guid_to_class);
 
