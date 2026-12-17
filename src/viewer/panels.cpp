@@ -114,8 +114,7 @@ void viewer_clear_file_notes(ViewerState &st, uint32_t file_idx) {
     if (st.annotations.size() != before) {
         viewer_rebuild_prompt(st);
         const char *p = st.idx.files[file_idx].path;
-        const char *sl = strrchr(p, '/');
-        st.status_msg = "Cleared notes for " + std::string(sl ? sl + 1 : p);
+        st.status_msg = "Cleared notes for " + std::string(viewer_basename_cstr(p));
         st.status_time = ImGui::GetTime();
     }
 }
@@ -781,8 +780,7 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
                     char flbl[700];
                     const char *fp = (st.idx.funcs[fi].file_idx < st.idx.file_count)
                                    ? st.idx.files[st.idx.funcs[fi].file_idx].path : "";
-                    const char *sl = strrchr(fp, '/');
-                    snprintf(flbl, sizeof(flbl), "%s (%s)", st.idx.funcs[fi].name, sl ? sl + 1 : fp);
+                    snprintf(flbl, sizeof(flbl), "%s (%s)", st.idx.funcs[fi].name, viewer_basename_cstr(fp));
                     ImGui::PushID((int)fi);
                     if (ImGui::Selectable(flbl, st.codepath_root_fn == fi)) {
                         st.codepath_root_fn = fi;
@@ -897,9 +895,7 @@ static void draw_real_source_box(ViewerState &st, uint32_t file_idx, uint32_t fn
     const char *lbl = st.idx.files[file_idx].sid;
     if (strncmp(lbl, "file:", 5) == 0 && lbl[5]) lbl += 5;
     else {
-        const char *p = st.idx.files[file_idx].path;
-        const char *sl = strrchr(p, '/');
-        lbl = sl ? sl + 1 : p;
+        lbl = viewer_basename_cstr(st.idx.files[file_idx].path);
     }
     if (allow_line_select)
         ImGui::TextDisabled("Source (%s:%u-%u)  [click / Shift+click lines]:", lbl, start_ln, end_ln);
@@ -1489,9 +1485,7 @@ void viewer_draw_prompt_tray(ViewerState &st) {
         if (an.field_idx != INDEX_INVALID_IDX && an.field_idx < st.idx.field_count)
             ImGui::TextWrapped("%s: %s", st.idx.fields[an.field_idx].sid, an.note);
         else if (an.file_idx != INDEX_INVALID_IDX && an.file_idx < st.idx.file_count) {
-            const char *p = st.idx.files[an.file_idx].path;
-            const char *sl = strrchr(p, '/');
-            ImGui::TextWrapped("file %s: %s", sl ? sl + 1 : p, an.note);
+            ImGui::TextWrapped("file %s: %s", viewer_basename_cstr(st.idx.files[an.file_idx].path), an.note);
         } else if (an.struct_idx != INDEX_INVALID_IDX && an.struct_idx < st.idx.struct_count)
             ImGui::TextWrapped("struct %s: %s", st.idx.structs[an.struct_idx].name, an.note);
         else if (an.fn_idx != INDEX_INVALID_IDX && an.fn_idx < st.idx.function_count) {

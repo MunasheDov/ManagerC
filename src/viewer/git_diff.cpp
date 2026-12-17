@@ -231,23 +231,16 @@ void viewer_refresh_git_diff_cancellable(ViewerState &st, const McCancel *cancel
     if (changed_hunks.empty() && file_status.empty() && st.watchdog.deleted_files.empty()) return;
 
     MC_PROF_SCOPE("git_diff_apply_nodes");
-    std::string prefix = git_root;
-    if (!prefix.empty() && prefix.back() != '/') prefix.push_back('/');
-
     std::vector<const std::vector<GitDiffHunk>*> file_hunks(st.idx.file_count, nullptr);
     std::set<uint32_t> touched_clusters;
 
     for (uint32_t fi = 0; fi < st.idx.file_count; fi++) {
         const char *p = st.idx.files[fi].path;
-        size_t plen = strlen(p);
         std::string rel;
-        if (plen > prefix.size() && memcmp(p, prefix.data(), prefix.size()) == 0) {
-            rel.assign(p + prefix.size(), plen - prefix.size());
-        } else {
+        if (!viewer_strip_root_prefix(p, git_root, rel)) {
             fs::path cp = fs::weakly_canonical(fs::path(p), ec);
             if (!ec) {
-                std::string cs = cp.string();
-                if (cs.rfind(prefix, 0) == 0) rel = cs.substr(prefix.size());
+                viewer_strip_root_prefix(cp.string(), git_root, rel);
             }
         }
         if (rel.empty()) continue;

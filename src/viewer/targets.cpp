@@ -48,7 +48,7 @@ static std::string expand_make_vars(const std::string &in, const std::map<std::s
 static int match_file_token(const CodebaseIndex &idx, const std::string &tok, const std::string &root_dir) {
     if (tok.empty()) return -1;
     /* Strip quotes or leading ./ */
-    std::string t = tok;
+    std::string t = viewer_norm_slashes(tok);
     while (!t.empty() && (t.front() == '"' || t.front() == '\'')) t.erase(t.begin());
     while (!t.empty() && (t.back() == '"' || t.back() == '\'' || t.back() == ',' || t.back() == ';')) t.pop_back();
     if (t.rfind("./", 0) == 0) t = t.substr(2);
@@ -63,14 +63,15 @@ static int match_file_token(const CodebaseIndex &idx, const std::string &tok, co
         obj_stem = base.substr(0, base.size() - 2);
     }
 
+    std::string nr = viewer_norm_slashes(root_dir);
     for (uint32_t fi = 0; fi < idx.file_count; fi++) {
-        std::string p = idx.files[fi].path;
+        std::string p = viewer_norm_slashes(idx.files[fi].path);
         if (!is_obj) {
             if (p == t) return (int)fi;
             if (p.size() > t.size() && p.compare(p.size() - t.size(), t.size(), t) == 0 &&
                 p[p.size() - t.size() - 1] == '/')
                 return (int)fi;
-            if (!root_dir.empty() && p == (root_dir + "/" + t)) return (int)fi;
+            if (!nr.empty() && p == (nr + "/" + t)) return (int)fi;
         } else {
             size_t sl = p.rfind('/');
             std::string base = (sl != std::string::npos) ? p.substr(sl + 1) : p;
@@ -97,15 +98,15 @@ static void populate_target_reachability(ViewerState &st, BuildTarget &bt) {
             for (const auto &inc : st.file_includes[fi]) {
                 if (inc.size() < 3) continue;
                 bool is_quoted = (inc.front() == '"');
-                std::string hdr = inc.substr(1, inc.size() - 2);
+                std::string hdr = viewer_norm_slashes(inc.substr(1, inc.size() - 2));
                 bool matched_local = false;
                 if (is_quoted) {
-                    std::string fdir = idx.files[fi].path;
+                    std::string fdir = viewer_norm_slashes(idx.files[fi].path);
                     size_t sl = fdir.rfind('/');
                     fdir = (sl != std::string::npos) ? fdir.substr(0, sl) : "";
                     std::string rel_cand = fdir.empty() ? hdr : (fdir + "/" + hdr);
                     for (uint32_t hi = 0; hi < idx.file_count; hi++) {
-                        if (idx.files[hi].path == rel_cand) {
+                        if (viewer_norm_slashes(idx.files[hi].path) == rel_cand) {
                             if (!bt.file_included[hi]) { bt.file_included[hi] = true; changed = true; }
                             matched_local = true;
                             break;
@@ -115,7 +116,7 @@ static void populate_target_reachability(ViewerState &st, BuildTarget &bt) {
                 if (!matched_local) {
                     for (uint32_t hi = 0; hi < idx.file_count; hi++) {
                         if (bt.file_included[hi]) continue;
-                        std::string hp = idx.files[hi].path;
+                        std::string hp = viewer_norm_slashes(idx.files[hi].path);
                         if (hp == hdr || (hp.size() > hdr.size() &&
                             hp.compare(hp.size() - hdr.size(), hdr.size(), hdr) == 0 &&
                             hp[hp.size() - hdr.size() - 1] == '/')) {
@@ -184,11 +185,13 @@ void viewer_discover_targets(ViewerState &st) {
 
     fs::path idx_dir = fs::path(st.index_path).parent_path();
     if (idx_dir.empty()) idx_dir = ".";
-    std::string root_dir = fs::weakly_canonical(idx_dir).string();
+    std::error_code ec;
+    fs::path cidx = fs::weakly_canonical(idx_dir, ec);
+    std::string root_dir = viewer_norm_slashes(ec ? idx_dir.string() : cidx.string());
 
     /* 1. Try parsing Makefile */
     fs::path mk = idx_dir / "Makefile";
-    if (fs::exists(mk)) {
+    if (fs::exists(mk, ec)) {
         McMappedFile mf;
         std::vector<std::string> raw_lines;
         if (mc_mmap_open(mk.string().c_str(), &mf)) {

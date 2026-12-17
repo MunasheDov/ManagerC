@@ -69,9 +69,7 @@ struct FlatU64Map {
 };
 
 static std::string basename_of(const char *path) {
-    if (!path) return "";
-    const char *s = strrchr(path, '/');
-    return s ? std::string(s + 1) : std::string(path);
+    return std::string(viewer_basename_cstr(path));
 }
 
 const char *viewer_lens_name(ColorLens lens) {
@@ -163,13 +161,13 @@ bool viewer_container_passes_filter(const ViewerState &st, const ContainerBox &c
 
 static std::string compute_common_root(const CodebaseIndex &idx) {
     if (idx.file_count == 0) return "";
-    std::string prefix = idx.files[0].path;
+    std::string prefix = viewer_norm_slashes(idx.files[0].path);
     size_t slash = prefix.rfind('/');
     prefix = (slash != std::string::npos) ? prefix.substr(0, slash + 1) : "";
     for (uint32_t i = 1; i < idx.file_count && !prefix.empty(); i++) {
-        const char *p = idx.files[i].path;
+        std::string p = viewer_norm_slashes(idx.files[i].path);
         size_t j = 0;
-        while (j < prefix.size() && p[j] && prefix[j] == p[j]) j++;
+        while (j < prefix.size() && j < p.size() && prefix[j] == p[j]) j++;
         prefix.resize(j);
         size_t sl = prefix.rfind('/');
         prefix = (sl != std::string::npos) ? prefix.substr(0, sl + 1) : "";
@@ -179,8 +177,9 @@ static std::string compute_common_root(const CodebaseIndex &idx) {
 
 static std::string rel_path_of(const std::string &root, const char *path) {
     if (!path) return "";
-    if (!root.empty() && strncmp(path, root.c_str(), root.size()) == 0)
-        return std::string(path + root.size());
+    std::string np = viewer_norm_slashes(path);
+    if (!root.empty() && np.size() > root.size() && np.compare(0, root.size(), root) == 0)
+        return np.substr(root.size());
     return basename_of(path);
 }
 
@@ -265,9 +264,7 @@ const char *viewer_node_file_base(const ViewerState &st, int node_idx) {
     const GraphNode &n = st.nodes[node_idx];
     uint32_t fidx = n.is_struct ? st.idx.structs[n.row_idx].file_idx : st.idx.funcs[n.row_idx].file_idx;
     if (fidx >= st.idx.file_count) return "";
-    const char *p = st.idx.files[fidx].path;
-    const char *s = strrchr(p, '/');
-    return s ? s + 1 : p;
+    return viewer_basename_cstr(st.idx.files[fidx].path);
 }
 
 static bool has_ext_ci(const char *path, const char *ext) {

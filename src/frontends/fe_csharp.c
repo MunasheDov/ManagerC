@@ -43,9 +43,13 @@ static int is_id_char(char c)  { return isalnum((unsigned char)c) || c == '_'; }
 static void cs_rel_sid(const char *src_root, const char *abs_path, char *out, size_t cap) {
     if (src_root && src_root[0]) {
         size_t rl = strlen(src_root);
-        if (!strncmp(abs_path, src_root, rl)) {
+#ifdef _WIN32
+        if (!_strnicmp(abs_path, src_root, rl) && (abs_path[rl] == '/' || abs_path[rl] == '\\' || abs_path[rl] == '\0')) {
+#else
+        if (!strncmp(abs_path, src_root, rl) && (abs_path[rl] == '/' || abs_path[rl] == '\0')) {
+#endif
             const char *p = abs_path + rl;
-            while (*p == '/') p++;
+            while (*p == '/' || *p == '\\') p++;
             snprintf(out, cap, "file:%s", p);
             return;
         }

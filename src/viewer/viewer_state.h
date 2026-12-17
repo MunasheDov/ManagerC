@@ -2,6 +2,8 @@
 #define MANAGERC_VIEWER_STATE_H
 
 #include "os_proc.h"
+#include <cctype>
+#include <cstring>
 #include <string>
 #include <vector>
 #include <cstdint>
@@ -544,5 +546,52 @@ void viewer_clear_all_notes(ViewerState &st);
 void viewer_open_note_popup(ViewerState &st, int node_idx, int edge_idx, uint32_t field_idx = INDEX_INVALID_IDX,
                             uint32_t file_idx = INDEX_INVALID_IDX, uint32_t line_start = 0, uint32_t line_end = 0);
 void viewer_draw_note_popup(ViewerState &st);
+
+/* Cross-platform path helpers (handles Windows drive letters, UNC paths, mixed \ and /) */
+inline std::string viewer_norm_slashes(std::string s) {
+    for (char &c : s) {
+        if (c == '\\') c = '/';
+    }
+    return s;
+}
+
+inline const char *viewer_basename_cstr(const char *path) {
+    if (!path) return "";
+    const char *s1 = std::strrchr(path, '/');
+    const char *s2 = std::strrchr(path, '\\');
+    const char *s = (s1 && s2) ? (s1 > s2 ? s1 : s2) : (s1 ? s1 : s2);
+    return s ? (s + 1) : path;
+}
+
+inline bool viewer_is_drive_prefix(const std::string &p) {
+    return p.size() >= 2 && std::isalpha((unsigned char)p[0]) && p[1] == ':';
+}
+
+inline bool viewer_is_abs_path(const std::string &p) {
+    if (p.empty()) return false;
+    if (p[0] == '/') return true;
+    if (p.size() >= 2 && p[0] == '\\' && p[1] == '\\') return true;
+    if (viewer_is_drive_prefix(p) && (p.size() == 2 || p[2] == '/' || p[2] == '\\')) return true;
+    return false;
+}
+
+inline bool viewer_strip_root_prefix(const std::string &path, const std::string &root, std::string &out_rel) {
+    if (path.empty() || root.empty()) return false;
+    std::string np = viewer_norm_slashes(path);
+    std::string nr = viewer_norm_slashes(root);
+    while (nr.size() > 1 && nr.back() == '/' && !(nr.size() == 3 && viewer_is_drive_prefix(nr)))
+        nr.pop_back();
+    if (!nr.empty() && nr.back() != '/') nr.push_back('/');
+    if (np.size() <= nr.size()) return false;
+    for (size_t i = 0; i < nr.size(); i++) {
+#ifdef _WIN32
+        if (std::tolower((unsigned char)np[i]) != std::tolower((unsigned char)nr[i])) return false;
+#else
+        if (np[i] != nr[i]) return false;
+#endif
+    }
+    out_rel = np.substr(nr.size());
+    return !out_rel.empty();
+}
 
 #endif /* MANAGERC_VIEWER_STATE_H */

@@ -69,7 +69,8 @@ bool viewer_save_pins(const ViewerState &st, const std::string &pins_path) {
 }
 
 bool viewer_load_pins(ViewerState &st, const std::string &pins_path) {
-    if (!fs::exists(pins_path)) return false;
+    std::error_code ec;
+    if (!fs::exists(pins_path, ec)) return false;
     MarshalHandleHeader *h = marshal_handle_read_file((char *)pins_path.c_str(), 0, MARSHAL_VL_VERIFY);
     if (!h) return false;
 
@@ -109,7 +110,8 @@ bool viewer_load_pins(ViewerState &st, const std::string &pins_path) {
 }
 
 bool viewer_load_diff(ViewerState &st, const std::string &diff_path) {
-    if (!fs::exists(diff_path)) return false;
+    std::error_code ec;
+    if (!fs::exists(diff_path, ec)) return false;
     MarshalHandleHeader *h = marshal_handle_read_file((char *)diff_path.c_str(), 0, MARSHAL_VL_VERIFY);
     if (!h) return false;
 

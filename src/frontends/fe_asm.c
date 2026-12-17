@@ -32,13 +32,19 @@ static void make_rel_sid(const char *src_root, const char *path, char *out, size
     const char *rel = path;
     if (src_root && src_root[0]) {
         size_t rl = strlen(src_root);
+#ifdef _WIN32
+        if (_strnicmp(path, src_root, rl) == 0 && (path[rl] == '/' || path[rl] == '\\')) rel = path + rl + 1;
+#else
         if (strncmp(path, src_root, rl) == 0 && path[rl] == '/') rel = path + rl + 1;
+#endif
     }
     snprintf(out, cap, "file:%s", rel);
 }
 
 static void basename_no_ext(const char *path, char *out, size_t cap) {
-    const char *sl = strrchr(path, '/');
+    const char *s1 = strrchr(path, '/');
+    const char *s2 = strrchr(path, '\\');
+    const char *sl = (s1 && s2) ? (s1 > s2 ? s1 : s2) : (s1 ? s1 : s2);
     const char *b = sl ? sl + 1 : path;
     const char *dot = strrchr(b, '.');
     size_t len = dot ? (size_t)(dot - b) : strlen(b);

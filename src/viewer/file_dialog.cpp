@@ -14,6 +14,15 @@
 #include <fstream>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -73,8 +82,11 @@ void viewer_add_recent(ViewerState &st, const std::string &path) {
     std::error_code ec;
     fs::path cp = fs::weakly_canonical(fs::path(path), ec);
     std::string norm = ec ? path : cp.string();
-    /* Remove trailing slash except for root "/" */
-    while (norm.size() > 1 && norm.back() == '/') norm.pop_back();
+    /* Remove trailing slash except for root "/" or Windows drive root "C:\" / "C:/" */
+    while (norm.size() > 1 && (norm.back() == '/' || norm.back() == '\\')) {
+        if (norm.size() == 3 && viewer_is_drive_prefix(norm)) break;
+        norm.pop_back();
+    }
 
     st.recent_paths.erase(
         std::remove(st.recent_paths.begin(), st.recent_paths.end(), norm),
@@ -93,14 +105,43 @@ void viewer_remove_recent(ViewerState &st, size_t idx) {
 /* ---------- Prospero pathpick.cpp logic ---------- */
 
 struct PathQuery {
-    std::string dir;     /* folder, including trailing '/' */
-    std::string filter;  /* remainder after last '/' */
+    std::string dir;     /* folder, including trailing '/' or '\' */
+    std::string filter;  /* remainder after last separator */
 };
+
+static char preferred_sep_for(const std::string &s) {
+#ifdef _WIN32
+    if (s.find('/') != std::string::npos && s.find('\\') == std::string::npos) return '/';
+    return '\\';
+#else
+    (void)s;
+    return '/';
+#endif
+}
+
+static std::string user_home_dir() {
+#ifdef _WIN32
+    const char *up = std::getenv("USERPROFILE");
+    if (up && up[0]) return std::string(up);
+    const char *hd = std::getenv("HOMEDRIVE");
+    const char *hp = std::getenv("HOMEPATH");
+    if (hd && hd[0] && hp && hp[0]) return std::string(hd) + std::string(hp);
+#endif
+    const char *home = std::getenv("HOME");
+    if (home && home[0]) return std::string(home);
+    return "";
+}
 
 static PathQuery pathquery(const std::string &text) {
     PathQuery q;
-    size_t sl = text.rfind('/');
+    size_t sl = text.find_last_of("/\\");
     if (sl == std::string::npos) {
+#ifdef _WIN32
+        if (viewer_is_drive_prefix(text) && text.size() == 2) {
+            q.dir = text + "\\";
+            return q;
+        }
+#endif
         q.filter = text;
     } else {
         q.dir = text.substr(0, sl + 1);
@@ -111,15 +152,16 @@ static PathQuery pathquery(const std::string &text) {
 
 static bool pathlistable(const std::string &dir) {
     if (dir.empty()) return false;
-    return dir[0] == '/' || (dir.size() >= 2 && dir[0] == '~' && dir[1] == '/');
+    if (viewer_is_abs_path(dir)) return true;
+    return dir.size() >= 2 && dir[0] == '~' && (dir[1] == '/' || dir[1] == '\\');
 }
 
 static std::string expand_home_path(const std::string &p) {
     if (p.empty() || p[0] != '~') return p;
-    if (p.size() > 1 && p[1] != '/') return p;
-    const char *home = std::getenv("HOME");
-    if (!home || !home[0]) return p;
-    return std::string(home) + p.substr(1);
+    if (p.size() > 1 && p[1] != '/' && p[1] != '\\') return p;
+    std::string home = user_home_dir();
+    if (home.empty()) return p;
+    return home + p.substr(1);
 }
 
 static std::string trim_spaces(const std::string &s) {
@@ -234,7 +276,7 @@ static std::vector<uint8_t> pathmarks(const std::string &name, const std::string
 
 static std::string pathaccept(const PathQuery &q, const PathPick &p) {
     std::string r = q.dir + p.name;
-    if (p.is_dir && !q.dir.empty()) r.push_back('/');
+    if (p.is_dir && !q.dir.empty()) r.push_back(preferred_sep_for(q.dir));
     return r;
 }
 
@@ -357,27 +399,49 @@ void viewer_request_open_dialog(ViewerState &st, const std::string &initial_path
         if (seed.empty()) {
             std::error_code ec;
             fs::path cwd = fs::current_path(ec);
+#ifdef _WIN32
+            seed = ec ? "C:\\" : cwd.string();
+#else
             seed = ec ? "/" : cwd.string();
+#endif
         }
     }
-    if (!seed.empty() && seed.back() != '/' && fs::is_directory(expand_home_path(seed))) {
-        seed.push_back('/');
+    std::error_code dir_ec;
+    if (!seed.empty() && seed.back() != '/' && seed.back() != '\\' &&
+        fs::is_directory(expand_home_path(seed), dir_ec)) {
+        seed.push_back(preferred_sep_for(seed));
     }
     snprintf(st.open_dialog_buf, sizeof(st.open_dialog_buf), "%s", seed.c_str());
 }
 
 static bool validate_and_submit_path(ViewerState &st, const std::string &raw) {
     std::string t = trim_spaces(raw);
+    /* Strip surrounding quotes (e.g. Windows Explorer "Copy as path") */
+    if (t.size() >= 2 && t.front() == '"' && t.back() == '"') {
+        t = trim_spaces(t.substr(1, t.size() - 2));
+    }
     if (t.empty()) {
         st.open_dialog_err = "Type a project folder or .marshal index path";
         return false;
     }
     std::string exp = expand_home_path(t);
-    if (exp.empty() || exp[0] != '/') {
-        st.open_dialog_err = "Type an absolute path (starting with / or ~/)";
-        return false;
-    }
     std::error_code ec;
+    if (!viewer_is_abs_path(exp)) {
+        fs::path abs_p = fs::absolute(fs::path(exp), ec);
+        if (!ec && fs::exists(abs_p, ec)) {
+            exp = abs_p.string();
+        } else {
+#ifdef _WIN32
+            st.open_dialog_err = "Path not found (try C:\\Projects\\repo or ~/repo)";
+#else
+            st.open_dialog_err = "Type an absolute path (starting with / or ~/)";
+#endif
+            return false;
+        }
+    }
+#ifdef _WIN32
+    if (exp.size() == 2 && viewer_is_drive_prefix(exp)) exp.push_back('\\');
+#endif
     if (!fs::exists(exp, ec)) {
         st.open_dialog_err = "No such file or directory";
         return false;
@@ -389,7 +453,7 @@ static bool validate_and_submit_path(ViewerState &st, const std::string &raw) {
     }
     if (fs::is_regular_file(exp, ec)) {
         std::string ext = fs::path(exp).extension().string();
-        if (ext == ".marshal") {
+        if (equal_fold(ext, ".marshal")) {
             st.pending_open_path = exp;
             st.open_dialog_err.clear();
             return true;
@@ -422,6 +486,34 @@ void viewer_draw_open_dialog(ViewerState &st) {
     bool enter = modal_enter_pressed();
 
     ImGui::TextUnformatted("Which project directory or .marshal index?");
+
+#ifdef _WIN32
+    {
+        auto jump_to = [&](const std::string &dest) {
+            snprintf(st.open_dialog_buf, sizeof(st.open_dialog_buf), "%s", dest.c_str());
+            st.open_dialog_dropdown = true;
+            st.open_dialog_sel = -1;
+            st.open_dialog_top = 0;
+            st.open_dialog_refocus = true;
+            st.open_dialog_err.clear();
+        };
+        std::string home = user_home_dir();
+        bool any_btn = false;
+        if (!home.empty()) {
+            if (home.back() != '\\' && home.back() != '/') home.push_back('\\');
+            if (ImGui::SmallButton("Home")) jump_to(home);
+            any_btn = true;
+        }
+        DWORD drives = GetLogicalDrives();
+        for (int d = 0; d < 26; d++) {
+            if (!(drives & (1u << d))) continue;
+            char dlbl[4] = { (char)('A' + d), ':', '\\', '\0' };
+            if (any_btn) ImGui::SameLine();
+            if (ImGui::SmallButton(dlbl)) jump_to(dlbl);
+            any_btn = true;
+        }
+    }
+#endif
 
     if (ImGui::IsWindowAppearing()) {
         ImGui::SetKeyboardFocusHere();
@@ -571,7 +663,8 @@ void viewer_draw_open_dialog(ViewerState &st) {
                     k = j;
                 }
                 if (p.is_dir) {
-                    dl->AddText(ImVec2(x, at.y), dim_col, "/");
+                    char sep_s[2] = { preferred_sep_for(pf.cb.q.dir), '\0' };
+                    dl->AddText(ImVec2(x, at.y), dim_col, sep_s);
                 }
             }
             if (n == 0 && !st.open_dialog_cached_err.empty()) {

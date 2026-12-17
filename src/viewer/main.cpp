@@ -27,6 +27,15 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image_write.h"
@@ -127,40 +136,55 @@ static bool build_introspect_argv(const char *argv0, const std::string &dir_str,
                                   const std::string &out_marshal, const std::string &files_list_path,
                                   std::vector<std::string> &out_argv, int &out_total_tus) {
     out_argv.clear();
-    fs::path dir = fs::weakly_canonical(fs::path(dir_str));
-    fs::path exe_dir = fs::weakly_canonical(fs::path(argv0)).parent_path();
+    std::error_code ec;
+    fs::path dir = fs::weakly_canonical(fs::path(dir_str), ec);
+    if (ec) { ec.clear(); dir = fs::path(dir_str); }
+    fs::path exe_dir;
 #ifdef _WIN32
+    char mod_buf[4096];
+    DWORD mod_n = GetModuleFileNameA(NULL, mod_buf, sizeof(mod_buf));
+    if (mod_n > 0 && mod_n < sizeof(mod_buf)) {
+        exe_dir = fs::path(mod_buf).parent_path();
+    } else {
+        exe_dir = fs::weakly_canonical(fs::path(argv0), ec).parent_path();
+        ec.clear();
+    }
     fs::path introspect_bin = exe_dir / "introspect.exe";
-    if (!fs::exists(introspect_bin)) introspect_bin = "introspect.exe";
+    if (!fs::exists(introspect_bin, ec)) introspect_bin = "introspect.exe";
 #else
+    exe_dir = fs::weakly_canonical(fs::path(argv0), ec).parent_path();
+    ec.clear();
     fs::path introspect_bin = exe_dir / "introspect";
-    if (!fs::exists(introspect_bin)) introspect_bin = "introspect";
+    if (!fs::exists(introspect_bin, ec)) introspect_bin = "introspect";
 #endif
+    ec.clear();
 
     out_total_tus = 0;
     fs::path cc_json = dir / "compile_commands.json";
-    if (!fs::exists(cc_json)) cc_json = dir / "build" / "compile_commands.json";
+    if (!fs::exists(cc_json, ec)) cc_json = dir / "build" / "compile_commands.json";
 
-    if (fs::exists(cc_json)) {
-        out_argv = { introspect_bin.string(), cc_json.string(), out_marshal, "--src-root", dir.string() };
+    if (fs::exists(cc_json, ec)) {
+        out_argv = { introspect_bin.string(), cc_json.generic_string(), out_marshal, "--src-root", dir.generic_string() };
         return true;
     }
 
     std::vector<std::string> src_files, h_files;
-    for (auto it = fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied);
-         it != fs::recursive_directory_iterator(); ++it) {
-        if (it->is_directory()) {
+    ec.clear();
+    for (auto it = fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied, ec);
+         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        std::error_code eec;
+        if (it->is_directory(eec)) {
             if (skip_scan_dir(dir, it->path().filename().string())) it.disable_recursion_pending();
             continue;
         }
-        if (it->is_regular_file()) {
+        if (it->is_regular_file(eec)) {
             std::string ext = it->path().extension().string();
             if (ext == ".c" || ext == ".cpp" || ext == ".cc" || ext == ".cxx" ||
                 ext == ".asm" || ext == ".inc" || ext == ".s" || ext == ".S" ||
                 ext == ".uasm" || ext == ".py" || ext == ".cs" || ext == ".java") {
-                src_files.push_back(it->path().string());
+                src_files.push_back(it->path().generic_string());
             } else if (ext == ".h" || ext == ".hpp") {
-                h_files.push_back(it->path().string());
+                h_files.push_back(it->path().generic_string());
             }
         }
     }
@@ -186,34 +210,44 @@ static bool build_introspect_argv(const char *argv0, const std::string &dir_str,
     out_argv.push_back("--out");
     out_argv.push_back(out_marshal);
     out_argv.push_back("--src-root");
-    out_argv.push_back(dir.string());
+    out_argv.push_back(dir.generic_string());
 
     std::vector<std::string> inc_dirs;
     auto add_inc = [&](const fs::path &p) {
-        if (fs::is_directory(p)) inc_dirs.push_back(p.string());
+        std::error_code iec;
+        if (fs::is_directory(p, iec)) inc_dirs.push_back(p.generic_string());
     };
     add_inc(dir);
-    for (const auto &ent : fs::directory_iterator(dir, fs::directory_options::skip_permission_denied)) {
-        if (!ent.is_directory()) continue;
-        std::string name = ent.path().filename().string();
+    ec.clear();
+    for (auto it = fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, ec);
+         !ec && it != fs::directory_iterator(); it.increment(ec)) {
+        std::error_code eec;
+        if (!it->is_directory(eec)) continue;
+        std::string name = it->path().filename().string();
         if (name == ".git" || name == "build" || name == "bin" || name == "node_modules") continue;
-        add_inc(ent.path());
+        add_inc(it->path());
         if (name == "third_party" || name == "src") {
-            for (const auto &sub : fs::directory_iterator(ent.path(), fs::directory_options::skip_permission_denied)) {
-                if (sub.is_directory()) {
-                    add_inc(sub.path());
-                    if (fs::is_directory(sub.path() / "backends")) add_inc(sub.path() / "backends");
+            std::error_code sec;
+            for (auto sit = fs::directory_iterator(it->path(), fs::directory_options::skip_permission_denied, sec);
+                 !sec && sit != fs::directory_iterator(); sit.increment(sec)) {
+                std::error_code seec;
+                if (sit->is_directory(seec)) {
+                    add_inc(sit->path());
+                    if (fs::is_directory(sit->path() / "backends", seec)) add_inc(sit->path() / "backends");
                 }
             }
         }
     }
     for (const auto &id : inc_dirs) out_argv.push_back("-I" + id);
-    if (fs::is_directory("/usr/include/SDL2")) out_argv.push_back("-I/usr/include/SDL2");
+    std::error_code sdl_ec;
+    if (fs::is_directory("/usr/include/SDL2", sdl_ec)) out_argv.push_back("-I/usr/include/SDL2");
     return true;
 }
 
 static bool index_directory_sync(const char *argv0, const std::string &dir_str, std::string &out_marshal) {
-    fs::path dir = fs::weakly_canonical(fs::path(dir_str));
+    std::error_code ec;
+    fs::path dir = fs::weakly_canonical(fs::path(dir_str), ec);
+    if (ec) dir = fs::path(dir_str);
     out_marshal = (dir / "codebase_index.marshal").string();
     std::string flist = out_marshal + ".files.tmp";
     std::vector<std::string> args;
@@ -955,9 +989,10 @@ int main(int argc, char **argv) {
         nullptr
     };
     const char *chosen_ui = nullptr;
-    for (int i = 0; ui_fonts[i]; i++) { if (fs::exists(ui_fonts[i])) { chosen_ui = ui_fonts[i]; break; } }
+    std::error_code f_ec;
+    for (int i = 0; ui_fonts[i]; i++) { if (fs::exists(ui_fonts[i], f_ec)) { chosen_ui = ui_fonts[i]; break; } }
     const char *chosen_mono = nullptr;
-    for (int i = 0; mono_fonts[i]; i++) { if (fs::exists(mono_fonts[i])) { chosen_mono = mono_fonts[i]; break; } }
+    for (int i = 0; mono_fonts[i]; i++) { if (fs::exists(mono_fonts[i], f_ec)) { chosen_mono = mono_fonts[i]; break; } }
 
     const float sizes[4] = { 12.0f, 16.0f, 22.0f, 32.0f };
     if (chosen_ui) {

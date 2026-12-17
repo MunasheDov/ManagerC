@@ -148,10 +148,8 @@ static void blame_worker_loop() {
         res.file_idx = req.file_idx;
         res.mtime = req.mtime;
 
-        std::string rpre = req.git_root;
-        if (!rpre.empty() && rpre.back() != '/') rpre.push_back('/');
-        if (req.abs_path.size() > rpre.size() && req.abs_path.compare(0, rpre.size(), rpre) == 0) {
-            std::string rel = req.abs_path.substr(rpre.size());
+        std::string rel;
+        if (viewer_strip_root_prefix(req.abs_path, req.git_root, rel)) {
             MC_PROF_SCOPE_ARGS("git_blame_file", rel.c_str());
             const char *argv[] = { "git", "--no-optional-locks", "blame", "--porcelain", "--", rel.c_str(), nullptr };
             OsProcOpts opts = {};
@@ -392,8 +390,6 @@ void viewer_request_timeline_node_diff(ViewerState &st) {
     std::string older_hash = gh.commits[hi].hash;
     bool is_root = (hi == (int)gh.commits.size() - 1);
     std::string git_root = gh.git_root;
-    std::string prefix = git_root;
-    if (!prefix.empty() && prefix.back() != '/') prefix.push_back('/');
 
     struct EdgeSnap {
         uint32_t agg_edge_idx;
@@ -421,15 +417,11 @@ void viewer_request_timeline_node_diff(ViewerState &st) {
     for (uint32_t fi = 0; fi < st.idx.file_count; fi++) {
         if (fi >= tl.file_touched.size() || !tl.file_touched[fi]) continue;
         const char *p = st.idx.files[fi].path;
-        size_t plen = strlen(p);
         std::string rel;
-        if (plen > prefix.size() && memcmp(p, prefix.data(), prefix.size()) == 0) {
-            rel.assign(p + prefix.size(), plen - prefix.size());
-        } else {
+        if (!viewer_strip_root_prefix(p, git_root, rel)) {
             fs::path cp = fs::weakly_canonical(fs::path(p), ec);
             if (!ec) {
-                std::string cs = cp.string();
-                if (cs.rfind(prefix, 0) == 0) rel = cs.substr(prefix.size());
+                viewer_strip_root_prefix(cp.string(), git_root, rel);
             }
         }
         if (rel.empty()) continue;
@@ -1021,12 +1013,10 @@ void viewer_start_git_history(ViewerState &st, int max_commits) {
         /* Map repo-relative paths -> file_idx */
         std::unordered_map<std::string, int> rel_to_fid;
         rel_to_fid.reserve(file_paths.size() * 2);
-        std::string rprefix = res.git_root;
-        if (!rprefix.empty() && rprefix.back() != '/') rprefix.push_back('/');
         for (size_t i = 0; i < file_paths.size(); i++) {
-            const std::string &ap = file_paths[i];
-            if (ap.size() > rprefix.size() && ap.compare(0, rprefix.size(), rprefix) == 0) {
-                rel_to_fid[ap.substr(rprefix.size())] = (int)i;
+            std::string rel;
+            if (viewer_strip_root_prefix(file_paths[i], res.git_root, rel)) {
+                rel_to_fid[rel] = (int)i;
             }
         }
 
