@@ -906,6 +906,7 @@ int main(int argc, char **argv) {
         core_free(&st.idx);
         return 1;
     }
+    SDL_SetWindowMinimumSize(window, 640, 420);
 
     SDL_GLContext gl_ctx = SDL_GL_CreateContext(window);
     SDL_GL_MakeCurrent(window, gl_ctx);
@@ -951,6 +952,8 @@ int main(int argc, char **argv) {
     update_window_title(window, st);
     if (!loaded_initial) {
         viewer_request_open_dialog(st);
+    } else if (!st.bg_indexing && st.idx.file_count > 0 && !st.git_history.loading && !st.git_history.ready) {
+        viewer_start_git_history(st);
     }
 
     FILE *spikes = nullptr;
@@ -1122,15 +1125,22 @@ int main(int argc, char **argv) {
         ImGui::Begin("##main", nullptr,
                      ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoBringToFrontOnFocus);
 
-        float inspector_w = 460.0f;
-        float canvas_w = vp->Size.x - inspector_w - 24.0f;
-        float canvas_h = vp->Size.y - 54.0f;
+        float min_canvas_w = std::min(320.0f, vp->Size.x * 0.55f);
+        float inspector_w = std::max(240.0f, std::min(460.0f, vp->Size.x * 0.30f));
+        if (vp->Size.x - inspector_w - 20.0f < min_canvas_w)
+            inspector_w = std::max(180.0f, vp->Size.x - min_canvas_w - 20.0f);
+        float canvas_w = std::max(120.0f, vp->Size.x - inspector_w - 20.0f);
+        static float last_canvas_h = 0.0f;
+        float est_canvas_h = (last_canvas_h > 0.0f) ? last_canvas_h : std::max(120.0f, vp->Size.y - 96.0f);
+
+        viewer_draw_toolbar(st, canvas_w, est_canvas_h);
+
+        float canvas_h = std::max(120.0f, ImGui::GetContentRegionAvail().y);
+        last_canvas_h = canvas_h;
         if (first_frame) {
             viewer_fit_view(st, canvas_w, canvas_h);
             first_frame = false;
         }
-
-        viewer_draw_toolbar(st, canvas_w, canvas_h);
 
         ImGui::BeginChild("##canvas_pane", ImVec2(canvas_w, 0), true, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
         viewer_draw_canvas(st);
@@ -1228,7 +1238,7 @@ int main(int argc, char **argv) {
                     st.cached_entry_points = std::move(stg->cached_entry_points);
                     st.cached_top_structs  = std::move(stg->cached_top_structs);
                     st.targets            = std::move(stg->targets);
-                    for (int l = 0; l < 6; l++) st.lang_counts[l] = stg->lang_counts[l];
+                    for (int l = 0; l < LANG_KIND_COUNT; l++) st.lang_counts[l] = stg->lang_counts[l];
                     st.file_changed       = std::move(stg->file_changed);
                     st.node_changed       = std::move(stg->node_changed);
                     st.node_blast_radius  = std::move(stg->node_blast_radius);
@@ -1452,6 +1462,9 @@ int main(int argc, char **argv) {
                 } else if (cmd == "prof_hud") {
                     int v = 1; iss >> v;
                     McProfiler::get().show_hud = (v != 0);
+                } else if (cmd == "resize") {
+                    int rw = 1280, rh = 720; iss >> rw >> rh;
+                    if (rw >= 640 && rh >= 420) SDL_SetWindowSize(window, rw, rh);
                 } else if (cmd == "sdf") {
                     int v = 1; iss >> v;
                     st.use_sdf_rects = (v != 0);

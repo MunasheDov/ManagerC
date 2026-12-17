@@ -1,12 +1,13 @@
-# ManagerC — C Codebase Introspection & Spatial Prompting
+# ManagerC — Multi-Language Codebase Introspection & Spatial Prompting
 
-Native, zero-token C/C++ codebase X-ray and spatial prompt compiler based on
+Native, zero-token codebase X-ray and spatial prompt compiler based on
 [docs/c_codebase_introspection_spatial_prompting_design_doc.md](docs/c_codebase_introspection_spatial_prompting_design_doc.md).
-`introspect` parses C/C++ translation units with `libclang` into a compact binary
-`codebase_index.marshal` (Eskil Steenberg's Marshall format — see
-[third_party/VENDORED.md](third_party/VENDORED.md)); `viewer` renders an interactive,
-GPU-accelerated spatial canvas with Dear ImGui + SDL2/OpenGL3 and packs spatial
-annotations into token-lean Markdown prompts.
+`introspect` parses C/C++ translation units with `libclang` alongside native
+pluggable frontends for **Java**, **C#/Unity**, **Python**, and **Assembly**
+into a compact binary `codebase_index.marshal` (Eskil Steenberg's Marshall
+format — see [third_party/VENDORED.md](third_party/VENDORED.md)); `viewer`
+renders an interactive, GPU-accelerated spatial canvas with Dear ImGui +
+SDL2/OpenGL3 and packs spatial annotations into token-lean Markdown prompts.
 
 ## Build
 
@@ -48,11 +49,15 @@ The viewer records active frames over 50 ms in `last_spikes.txt` alongside the S
 - **Unified Continuous World-Space Zoom:** One continuous coordinate space from macro
   overview (`<30%`, clean file/struct summary cards) to mid-level structure cards (`30%–55%`)
   to full detail (`>=55%`), anchored smoothly under the mouse cursor.
-- **Two Composable Views (`1` / `2`):**
-  - **File / TU View:** Files grouped with `#include` headers, multi-column structs on a
+- **Five Composable Views (`1`–`5`):**
+  - **Architecture (`File / TU`):** Files grouped with `#include` headers, multi-column structs on a
     top shelf, and functions masonry-packed below by LOC.
-  - **Struct Primacy View:** Structs as primary containers with their mutating/reading
+  - **Structs (`Struct Primacy`):** Structs as primary containers with their mutating/reading
     functions clustered directly underneath, plus per-file standalone utility buckets.
+  - **Classes (`OOP`):** Classes, records, interfaces, and enums grouped with owned methods
+    stratified left-to-right by inter-class dependency flow.
+  - **Codepath:** Call-graph slice rooted at an entry point or double-clicked function.
+  - **Activity (`Buoyancy` + Timeline):** Git recency/churn strata and interactive commit timeline scrubber (`T`).
 - **Full-Field Struct Memory Cards:** Structs sized by byte size (auto-formatted `B`/`KB`)
   with a top memory-layout ribbon and automatic 1/2/3-column field tables displaying every
   field offset, size, and alignment padding hole at LOD 2 with zero truncation.

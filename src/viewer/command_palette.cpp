@@ -373,10 +373,12 @@ void viewer_draw_command_palette(ViewerState &st, float canvas_w, float canvas_h
         ImGui::OpenPopup(popup_id);
     }
 
-    ImVec2 center = ImGui::GetMainViewport()->GetCenter();
-    ImGui::SetNextWindowPos(ImVec2(center.x, ImGui::GetMainViewport()->Pos.y + 84.0f),
+    ImGuiViewport *vp = ImGui::GetMainViewport();
+    ImVec2 center = vp->GetCenter();
+    float pal_w = std::min(720.0f, std::max(300.0f, vp->Size.x - 24.0f));
+    ImGui::SetNextWindowPos(ImVec2(center.x, vp->Pos.y + 84.0f),
                             ImGuiCond_Always, ImVec2(0.5f, 0.0f));
-    ImGui::SetNextWindowSize(ImVec2(720.0f, 0.0f));
+    ImGui::SetNextWindowSize(ImVec2(pal_w, 0.0f));
 
     if (!ImGui::BeginPopupModal(popup_id, nullptr,
                                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |

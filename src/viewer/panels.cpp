@@ -162,9 +162,10 @@ void viewer_draw_note_popup(ViewerState &st) {
     }
 
     ImGuiViewport *vp = ImGui::GetMainViewport();
+    float pop_w = std::min(480.0f, std::max(280.0f, vp->Size.x - 24.0f));
     ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x * 0.5f, vp->Pos.y + vp->Size.y * 0.38f),
                             ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(480.0f, 0.0f), ImGuiCond_Appearing);
+    ImGui::SetNextWindowSize(ImVec2(pop_w, 0.0f), ImGuiCond_Appearing);
 
     if (ImGui::BeginPopupModal("Custom Note##note_popup", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         if (st.note_popup_edge >= 0 && (uint32_t)st.note_popup_edge < st.idx.edge_count) {
@@ -197,7 +198,7 @@ void viewer_draw_note_popup(ViewerState &st) {
         ImGui::Spacing();
 
         if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
-        ImGui::InputTextMultiline("##popup_note_input", st.note_buf, sizeof(st.note_buf), ImVec2(452.0f, 92.0f));
+        ImGui::InputTextMultiline("##popup_note_input", st.note_buf, sizeof(st.note_buf), ImVec2(-FLT_MIN, 92.0f));
 
         ImGuiIO &io = ImGui::GetIO();
         bool submit = (io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_Enter));
@@ -285,15 +286,53 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
     MC_PROF_SCOPE("panel_toolbar");
     bool has_codepath_bar = (st.view_mode == ViewMode::Codepath);
     bool has_bar3 = has_codepath_bar || !st.breadcrumbs.empty() || !st.pinned_nodes.empty();
-    float bar_h = has_bar3 ? 92.0f : 64.0f;
-    ImGui::BeginChild("##toolbar", ImVec2(0, bar_h), false, ImGuiWindowFlags_NoScrollbar);
+
+    const ImGuiStyle &style = ImGui::GetStyle();
+    float avail_w = std::max(200.0f, ImGui::GetContentRegionAvail().x);
+    float win_right = ImGui::GetWindowPos().x + ImGui::GetWindowContentRegionMax().x;
+    float sep_w = ImGui::CalcTextSize("|").x + style.ItemSpacing.x * 2.0f;
+
+    auto btn_w = [&](const char *lbl) -> float {
+        return ImGui::CalcTextSize(lbl, nullptr, true).x + style.FramePadding.x * 2.0f + 4.0f;
+    };
+    auto chk_w = [&](const char *lbl) -> float {
+        return ImGui::GetFrameHeight() + style.ItemInnerSpacing.x + ImGui::CalcTextSize(lbl, nullptr, true).x + 4.0f;
+    };
+
+    bool row_has_items = false;
+    bool pending_sep = false;
+    auto reset_row = [&]() {
+        row_has_items = false;
+        pending_sep = false;
+    };
+    auto mark_sep = [&]() {
+        if (row_has_items) pending_sep = true;
+    };
+    auto flow_item = [&](float est_w) {
+        if (row_has_items) {
+            float cur_right = ImGui::GetItemRectMax().x;
+            float need = style.ItemSpacing.x + (pending_sep ? sep_w : 0.0f) + est_w;
+            if (cur_right + need <= win_right) {
+                if (pending_sep) {
+                    ImGui::SameLine();
+                    ImGui::TextDisabled("|");
+                }
+                ImGui::SameLine();
+            }
+        }
+        pending_sep = false;
+        row_has_items = true;
+    };
 
     /* Row 1: Prospero-style Tab Bar for Views + Command Palette + Live Ranked Search */
     static ViewMode last_tab_mode = ViewMode::FileTU;
     bool mode_changed_ext = (last_tab_mode != st.view_mode);
 
-    ImGui::BeginChild("##tab_strip", ImVec2(465.0f, 28.0f), false, ImGuiWindowFlags_NoScrollbar);
-    if (ImGui::BeginTabBar("##views_tabbar", ImGuiTabBarFlags_NoCloseWithMiddleMouseButton)) {
+    float tab_w = std::min(465.0f, avail_w);
+    ImGui::BeginChild("##tab_strip", ImVec2(tab_w, 28.0f), false, ImGuiWindowFlags_NoScrollbar);
+    if (ImGui::BeginTabBar("##views_tabbar",
+                           ImGuiTabBarFlags_NoCloseWithMiddleMouseButton |
+                           ImGuiTabBarFlags_FittingPolicyResizeDown)) {
         ImGuiTabItemFlags f_arch = (mode_changed_ext && st.view_mode == ViewMode::FileTU) ? ImGuiTabItemFlags_SetSelected : 0;
         ImGuiTabItemFlags f_st   = (mode_changed_ext && st.view_mode == ViewMode::StructPrimacy) ? ImGuiTabItemFlags_SetSelected : 0;
         ImGuiTabItemFlags f_cls  = (mode_changed_ext && st.view_mode == ViewMode::Classes) ? ImGuiTabItemFlags_SetSelected : 0;
@@ -360,15 +399,18 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
     }
     last_tab_mode = st.view_mode;
     ImGui::EndChild();
+    row_has_items = true;
 
-    ImGui::SameLine();
-    if (ImGui::Button("Cmd  (Ctrl+K)")) {
+    const char *cmd_lbl = "Cmd  (Ctrl+K)";
+    flow_item(btn_w(cmd_lbl));
+    if (ImGui::Button(cmd_lbl)) {
         viewer_request_command_palette(st);
     }
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Open Command & Symbol Palette (Ctrl+K or Ctrl+Shift+P)");
 
-    ImGui::SameLine();
-    ImGui::SetNextItemWidth(230.0f);
+    float search_w = std::max(140.0f, std::min(230.0f, avail_w * 0.28f));
+    flow_item(search_w);
+    ImGui::SetNextItemWidth(search_w);
     if (st.focus_search) { ImGui::SetKeyboardFocusHere(); st.focus_search = false; }
     bool search_enter = ImGui::InputTextWithHint("##search", "Jump to symbol (/)...", st.search_buf, sizeof(st.search_buf),
                                                  ImGuiInputTextFlags_EnterReturnsTrue);
@@ -407,8 +449,11 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
                 viewer_select_node(st, hits[st.search_sel].ni, true);
                 st.search_dropdown = false;
             } else {
-                ImGui::SetNextWindowPos(ImVec2(search_min.x, search_max.y + 2.0f));
-                ImGui::SetNextWindowSize(ImVec2(320.0f, 0.0f));
+                ImGuiViewport *vp = ImGui::GetMainViewport();
+                float drop_w = std::min(320.0f, std::max(200.0f, vp->Size.x - 16.0f));
+                float drop_x = std::min(search_min.x, vp->Pos.x + vp->Size.x - drop_w - 8.0f);
+                ImGui::SetNextWindowPos(ImVec2(std::max(vp->Pos.x + 8.0f, drop_x), search_max.y + 2.0f));
+                ImGui::SetNextWindowSize(ImVec2(drop_w, 0.0f));
                 ImGui::Begin("##search_drop", nullptr,
                              ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove |
                              ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoSavedSettings |
@@ -441,17 +486,19 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
     }
 
     if (!st.status_msg.empty() && (ImGui::GetTime() - st.status_time) < 3.5) {
-        ImGui::SameLine();
+        flow_item(ImGui::CalcTextSize(st.status_msg.c_str()).x + 8.0f);
         ImGui::TextColored(ImVec4(0.45f, 0.90f, 0.55f, 1.0f), "%s", st.status_msg.c_str());
     }
 
-    /* Row 2: Project controls, Target selector, and View filters */
+    /* Row 2+: Project controls, Target selector, View filters, Timeline, and Rendering (auto-wrapping) */
+    reset_row();
+    flow_item(btn_w("Open..."));
     if (ImGui::SmallButton("Open...")) {
         viewer_request_open_dialog(st);
     }
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Open project directory or .marshal index (Ctrl+O)");
     if (!st.recent_paths.empty()) {
-        ImGui::SameLine();
+        flow_item(btn_w("Recent"));
         if (ImGui::SmallButton("Recent")) ImGui::OpenPopup("##recent_popup");
         if (ImGui::BeginPopup("##recent_popup")) {
             for (size_t i = 0; i < st.recent_paths.size(); i++) {
@@ -474,15 +521,17 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
         }
     }
     if (!st.project_dir.empty()) {
-        ImGui::SameLine();
+        flow_item(btn_w("Re-index"));
         if (ImGui::SmallButton("Re-index")) st.reindex_requested = true;
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Force fresh re-index of project directory (Ctrl+R)");
     }
 
-    ImGui::SameLine(); ImGui::TextDisabled("|"); ImGui::SameLine();
+    mark_sep();
     if (!st.targets.empty()) {
         const char *cur_tgt = (st.active_target >= 0 && st.active_target < (int)st.targets.size())
                             ? st.targets[st.active_target].name.c_str() : "All Targets";
+        float tgt_grp_w = 112.0f + ((st.active_target >= 0) ? (style.ItemSpacing.x + chk_w("Hide")) : 0.0f);
+        flow_item(tgt_grp_w);
         ImGui::SetNextItemWidth(112.0f);
         if (ImGui::BeginCombo("##target", cur_tgt)) {
             if (ImGui::Selectable("All Targets", st.active_target < 0)) st.active_target = -1;
@@ -497,24 +546,30 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
             ImGui::SameLine();
             ImGui::Checkbox("Hide", &st.hide_out_of_target);
         }
-        ImGui::SameLine(); ImGui::TextDisabled("|"); ImGui::SameLine();
+        mark_sep();
     }
 
-    ImGui::TextDisabled("%.0f%%", st.cam.zoom * 100.0f);
-    ImGui::SameLine();
-    if (ImGui::SmallButton("Fit")) {
-        viewer_nav_record_before_move(st);
-        viewer_fit_view(st, canvas_w, canvas_h);
-        viewer_nav_record_after_move(st);
-    }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Fit all to view (F)");
-    if (st.view_mode == ViewMode::FileTU) {
+    {
+        char z_lbl[16];
+        snprintf(z_lbl, sizeof(z_lbl), "%.0f%%", st.cam.zoom * 100.0f);
+        flow_item(ImGui::CalcTextSize(z_lbl).x + style.ItemSpacing.x + btn_w("Fit"));
+        ImGui::TextDisabled("%s", z_lbl);
         ImGui::SameLine();
+        if (ImGui::SmallButton("Fit")) {
+            viewer_nav_record_before_move(st);
+            viewer_fit_view(st, canvas_w, canvas_h);
+            viewer_nav_record_after_move(st);
+        }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Fit all to view (F)");
+    }
+    if (st.view_mode == ViewMode::FileTU) {
+        flow_item(chk_w("Flow"));
         ImGui::Checkbox("Flow", &st.show_file_edges);
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show bundled File->File dependency arrows at macro zoom");
     } else if (st.view_mode == ViewMode::Buoyancy) {
-        ImGui::SameLine();
-        if (ImGui::SmallButton(st.buoyancy_by_heat ? "Sort: Heat" : "Sort: Recency")) {
+        const char *blbl = st.buoyancy_by_heat ? "Sort: Heat" : "Sort: Recency";
+        flow_item(btn_w(blbl));
+        if (ImGui::SmallButton(blbl)) {
             st.buoyancy_by_heat = !st.buoyancy_by_heat;
             if (st.idx.file_count > 100) {
                 st.async_relayout_needed = true;
@@ -527,7 +582,7 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
     }
 
     /* Unified Color Lens selector */
-    ImGui::SameLine();
+    flow_item(112.0f);
     ImGui::SetNextItemWidth(112.0f);
     if (ImGui::BeginCombo("##lens", viewer_lens_name(st.color_lens))) {
         for (int li = 0; li <= 5; li++) {
@@ -556,10 +611,11 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Color overlay lens (Role, Diff, Activity Heat, Age, Blame Author, Language)");
 
     /* Composable Filters popup (Dim vs Hide) */
-    ImGui::SameLine();
     bool has_flt = st.filters.any_active();
+    const char *flt_lbl = has_flt ? "Filters*" : "Filters";
+    flow_item(btn_w(flt_lbl));
     if (has_flt) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.22f, 0.48f, 0.72f, 1.0f));
-    if (ImGui::SmallButton(has_flt ? "Filters*" : "Filters")) ImGui::OpenPopup("##filters_popup");
+    if (ImGui::SmallButton(flt_lbl)) ImGui::OpenPopup("##filters_popup");
     if (has_flt) ImGui::PopStyleColor();
     if (ImGui::BeginPopup("##filters_popup")) {
         ImGui::Checkbox("Hide non-matching (instead of dim)", &st.filters.hide_filtered);
@@ -611,22 +667,22 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
         }
         ImGui::EndPopup();
     }
-    ImGui::SameLine();
+    flow_item(chk_w("Unused"));
     ImGui::Checkbox("Unused", &st.hide_unused);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Hide unused static functions and unused structs");
-    ImGui::SameLine();
+    flow_item(chk_w("Static"));
     ImGui::Checkbox("Static", &st.hide_static);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Hide static helper functions");
-    ImGui::SameLine();
+    flow_item(chk_w("Edges"));
     ImGui::Checkbox("Edges", &st.show_all_edges);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Show all node-level edges (E)");
-    ImGui::SameLine();
+    flow_item(chk_w("Hover Edges"));
     ImGui::Checkbox("Hover Edges", &st.show_hover_edges);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Highlight connections when hovering cards/clusters (uncheck for big codebases)");
 
     /* Diff Scope selector + Changed toggle */
     if (st.git_history.is_git_repo || st.changed_file_count > 0 || st.changed_node_count > 0) {
-        ImGui::SameLine();
+        flow_item(96.0f);
         static const char *scope_names[4] = { "Diff: HEAD", "Diff: Last", "Diff: Branch", "Diff: Custom" };
         ImGui::SetNextItemWidth(96.0f);
         if (ImGui::BeginCombo("##diff_scope", scope_names[(int)st.diff_scope])) {
@@ -642,9 +698,9 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Select git diff comparison scope");
     }
     if (st.changed_file_count > 0 || st.changed_node_count > 0) {
-        ImGui::SameLine();
         char ch_lbl[48];
         snprintf(ch_lbl, sizeof(ch_lbl), "Changed (%d)", st.changed_node_count > 0 ? st.changed_node_count : st.changed_file_count);
+        flow_item(chk_w(ch_lbl));
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.45f, 0.90f, 0.58f, 1.0f));
         ImGui::Checkbox(ch_lbl, &st.filter_changed_only);
         ImGui::PopStyleColor();
@@ -654,7 +710,7 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
     int distinct_langs = 0;
     for (int l = 1; l < LANG_KIND_COUNT; l++) if (st.lang_counts[l] > 0) distinct_langs++;
     if (distinct_langs >= 2) {
-        ImGui::SameLine();
+        flow_item(92.0f);
         const char *cur_l = (st.active_lang == 0) ? "All Langs" : viewer_lang_name((LangKind)st.active_lang);
         ImGui::SetNextItemWidth(92.0f);
         if (ImGui::BeginCombo("##lang_filter", cur_l)) {
@@ -670,48 +726,57 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Filter view by programming language");
     }
 
-    ImGui::SameLine(); ImGui::TextDisabled("|"); ImGui::SameLine();
+    mark_sep();
     if (st.git_history.ready && st.git_history.is_git_repo && !st.git_history.commits.empty()) {
+        flow_item(btn_w("Timeline"));
         bool tl_open = st.timeline.open;
         if (tl_open) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.24f, 0.50f, 0.78f, 1.0f));
         if (ImGui::SmallButton("Timeline")) st.timeline.open = !st.timeline.open;
         if (tl_open) ImGui::PopStyleColor();
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Toggle commit history timeline scrubber (T)");
-        ImGui::SameLine();
     }
+    flow_item(chk_w("SDF"));
     ImGui::Checkbox("SDF", &st.use_sdf_rects);
     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Alternative GPU instanced SDF rounded-rectangle renderer");
-    ImGui::SameLine();
-    if (ImGui::SmallButton("A-")) st.ui_font_scale = std::max(0.75f, st.ui_font_scale - 0.10f);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Decrease card text size (Ctrl+-)");
-    ImGui::SameLine(0.0f, 2.0f);
-    char fs_lbl[16];
-    snprintf(fs_lbl, sizeof(fs_lbl), "%d%%", (int)(st.ui_font_scale * 100.0f + 0.5f));
-    if (ImGui::SmallButton(fs_lbl)) st.ui_font_scale = 1.0f;
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Reset card text size to 100%% (Ctrl+0)");
-    ImGui::SameLine(0.0f, 2.0f);
-    if (ImGui::SmallButton("A+")) st.ui_font_scale = std::min(1.80f, st.ui_font_scale + 0.10f);
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Increase card text size (Ctrl+=)");
-    ImGui::SameLine(); ImGui::TextDisabled("|"); ImGui::SameLine();
+    {
+        char fs_lbl[16];
+        snprintf(fs_lbl, sizeof(fs_lbl), "%d%%", (int)(st.ui_font_scale * 100.0f + 0.5f));
+        flow_item(btn_w("A-") + 2.0f + btn_w(fs_lbl) + 2.0f + btn_w("A+"));
+        if (ImGui::SmallButton("A-")) st.ui_font_scale = std::max(0.75f, st.ui_font_scale - 0.10f);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Decrease card text size (Ctrl+-)");
+        ImGui::SameLine(0.0f, 2.0f);
+        if (ImGui::SmallButton(fs_lbl)) st.ui_font_scale = 1.0f;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Reset card text size to 100%% (Ctrl+0)");
+        ImGui::SameLine(0.0f, 2.0f);
+        if (ImGui::SmallButton("A+")) st.ui_font_scale = std::min(1.80f, st.ui_font_scale + 0.10f);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Increase card text size (Ctrl+=)");
+    }
+    mark_sep();
+    flow_item(btn_w("Save Pins"));
     if (ImGui::SmallButton("Save Pins")) {
         bool ok = viewer_save_pins(st, viewer_pins_path(st));
         st.status_msg = ok ? "Saved pins.marshal" : "Failed to save pins.marshal";
         st.status_time = ImGui::GetTime();
     }
 
-    /* Row 3 (optional): Codepath controls + Path breadcrumbs + Pins */
+    /* Row 3 (optional): Codepath controls + Path breadcrumbs + Pins (auto-wrapping) */
     if (has_bar3) {
+        reset_row();
         if (has_codepath_bar) {
+            float root_w = std::min(180.0f, std::max(110.0f, avail_w * 0.25f));
+            flow_item(ImGui::CalcTextSize("Root:").x + style.ItemSpacing.x + root_w);
             ImGui::TextDisabled("Root:");
             ImGui::SameLine();
             const char *root_lbl = (st.codepath_root_fn < st.idx.function_count)
                                  ? st.idx.funcs[st.codepath_root_fn].name : "(none)";
-            ImGui::SetNextItemWidth(180.0f);
+            ImGui::SetNextItemWidth(root_w);
             if (ImGui::BeginCombo("##cp_root", root_lbl)) {
                 for (uint32_t fi = 0; fi < st.idx.function_count; fi++) {
                     const char *fn = st.idx.funcs[fi].name;
+                    const char *dot = strrchr(fn, '.');
                     bool is_ep = (!strcmp(fn, "main") || !strcmp(fn, "_start") ||
-                                  !strcmp(fn, "entry") || !strcmp(fn, "efi_main"));
+                                  !strcmp(fn, "entry") || !strcmp(fn, "efi_main") ||
+                                  (dot && !strcmp(dot + 1, "main") && st.idx.funcs[fi].is_public));
                     if (!is_ep && fi != st.codepath_root_fn) continue;
                     char flbl[700];
                     const char *fp = (st.idx.funcs[fi].file_idx < st.idx.file_count)
@@ -728,7 +793,7 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
                 }
                 ImGui::EndCombo();
             }
-            ImGui::SameLine();
+            flow_item(ImGui::CalcTextSize("Depth:").x + btn_w("-") + 22.0f + btn_w("+") + style.ItemSpacing.x * 3.0f);
             ImGui::TextDisabled("Depth:");
             ImGui::SameLine();
             if (ImGui::SmallButton("-##cpd") && st.codepath_max_depth > 1) {
@@ -744,44 +809,47 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
                 viewer_build_layout(st);
                 viewer_fit_view(st, canvas_w, canvas_h);
             }
-            ImGui::SameLine();
+            flow_item(chk_w("Show static"));
             if (ImGui::Checkbox("Show static##cp", &st.codepath_show_static)) {
                 viewer_build_layout(st);
                 viewer_fit_view(st, canvas_w, canvas_h);
             }
-            ImGui::SameLine();
+            flow_item(ImGui::CalcTextSize("(double-click any node to re-root)").x + 4.0f);
             ImGui::TextDisabled("(double-click any node to re-root)");
-            if (!st.breadcrumbs.empty() || !st.pinned_nodes.empty()) {
-                ImGui::SameLine(); ImGui::TextDisabled("|"); ImGui::SameLine();
-            }
+            if (!st.breadcrumbs.empty() || !st.pinned_nodes.empty()) mark_sep();
         }
         if (!st.breadcrumbs.empty()) {
+            flow_item(ImGui::CalcTextSize("Path:").x + style.ItemSpacing.x + btn_w("Clear"));
             ImGui::TextDisabled("Path:");
             ImGui::SameLine();
             if (ImGui::SmallButton("Clear##path")) st.breadcrumbs.clear();
             for (size_t i = 0; i < st.breadcrumbs.size(); i++) {
                 int ni = st.breadcrumbs[i];
-                ImGui::SameLine();
+                const char *nm = viewer_node_name(st, ni);
+                float w = btn_w(nm) + (i > 0 ? (ImGui::CalcTextSize(">").x + style.ItemSpacing.x) : 0.0f);
+                flow_item(w);
                 if (i > 0) { ImGui::TextDisabled(">"); ImGui::SameLine(); }
                 ImGui::PushID((int)i + 1000);
-                if (ImGui::SmallButton(viewer_node_name(st, ni))) viewer_select_node(st, ni, true);
+                if (ImGui::SmallButton(nm)) viewer_select_node(st, ni, true);
                 ImGui::PopID();
             }
         }
         if (!st.pinned_nodes.empty()) {
-            if (!st.breadcrumbs.empty()) { ImGui::SameLine(); ImGui::TextDisabled(" | "); ImGui::SameLine(); }
+            if (!st.breadcrumbs.empty()) mark_sep();
+            flow_item(ImGui::CalcTextSize("Pins:").x + 4.0f);
             ImGui::TextColored(ImVec4(0.95f, 0.80f, 0.35f, 1.0f), "Pins:");
             for (size_t i = 0; i < st.pinned_nodes.size(); i++) {
                 int ni = st.pinned_nodes[i];
-                ImGui::SameLine();
+                const char *nm = viewer_node_name(st, ni);
+                flow_item(btn_w(nm));
                 ImGui::PushID((int)i + 2000);
-                if (ImGui::SmallButton(viewer_node_name(st, ni))) viewer_select_node(st, ni, true);
+                if (ImGui::SmallButton(nm)) viewer_select_node(st, ni, true);
                 ImGui::PopID();
             }
         }
     }
 
-    ImGui::EndChild();
+    ImGui::Separator();
 }
 
 static void draw_flow_links(ViewerState &st, int node_idx) {
@@ -1270,14 +1338,18 @@ void viewer_draw_inspector(ViewerState &st) {
             }
         }
     } else {
-        ImGui::TextDisabled("Codebase Overview  (Right-click any node/edge to annotate)");
-        ImGui::Text("%u files  |  %u structs  |  %u funcs (%d unused)",
-                    st.idx.file_count, st.idx.struct_count, st.idx.function_count, st.cached_unused_count);
+        ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        ImGui::TextWrapped("Codebase Overview  (Right-click any node/edge to annotate)");
+        ImGui::PopStyleColor();
+        ImGui::TextWrapped("%u files  |  %u structs  |  %u funcs (%d unused)",
+                           st.idx.file_count, st.idx.struct_count, st.idx.function_count, st.cached_unused_count);
         if (st.git_history.ready && st.git_history.is_git_repo) {
-            ImGui::TextDisabled("Git: %zu commits | %zu authors | %d fossils | %d thrashing (%.0fms)",
-                                st.git_history.commits.size(), st.git_history.authors.size(),
-                                st.git_history.fossil_count, st.git_history.thrash_count,
-                                st.git_history.last_load_ms);
+            ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+            ImGui::TextWrapped("Git: %zu commits | %zu authors | %d fossils | %d thrashing (%.0fms)",
+                               st.git_history.commits.size(), st.git_history.authors.size(),
+                               st.git_history.fossil_count, st.git_history.thrash_count,
+                               st.git_history.last_load_ms);
+            ImGui::PopStyleColor();
         }
         if (st.changed_file_count > 0 || !st.watchdog.deleted_files.empty()) {
             ImGui::Spacing();
@@ -1335,7 +1407,8 @@ void viewer_draw_inspector(ViewerState &st) {
         const auto &s_nodes = st.cached_top_structs;
         if (!s_nodes.empty()) {
             ImGui::TextDisabled("Key Structs (by size):");
-            ImGui::BeginChild("##top_structs", ImVec2(0, 220), true);
+            float top_h = std::max(72.0f, std::min(220.0f, ImGui::GetContentRegionAvail().y - 96.0f));
+            ImGui::BeginChild("##top_structs", ImVec2(0, top_h), true);
             for (size_t k = 0; k < std::min<size_t>(s_nodes.size(), 12); k++) {
                 int ni = s_nodes[k];
                 const StructRow &sr = st.idx.structs[st.nodes[ni].row_idx];
@@ -1375,8 +1448,11 @@ void viewer_draw_prompt_tray(ViewerState &st) {
     float pack_w = std::max(120.0f, avail_w - (clear_w > 0.0f ? clear_w + 8.0f : 0.0f));
 
     char pack_lbl[96];
-    snprintf(pack_lbl, sizeof(pack_lbl), "Pack & Copy Prompt (%zu | ~%ld tok)  [Ctrl+C]",
-             st.annotations.size(), st.prompt_tokens);
+    if (pack_w < 300.0f)
+        snprintf(pack_lbl, sizeof(pack_lbl), "Pack & Copy (%zu | ~%ld tok)", st.annotations.size(), st.prompt_tokens);
+    else
+        snprintf(pack_lbl, sizeof(pack_lbl), "Pack & Copy Prompt (%zu | ~%ld tok)  [Ctrl+C]",
+                 st.annotations.size(), st.prompt_tokens);
 
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.19f, 0.42f, 0.68f, 1.0f));
     ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.50f, 0.80f, 1.0f));

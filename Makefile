@@ -179,7 +179,7 @@ clean:
 	rm -rf $(BUILD) $(BIN)
 
 distclean: clean
-	rm -f codebase_index.marshal
+	rm -rf codebase_index.marshal *.marshal *.spall imgui.ini last_spikes.txt .managerc_files.txt .managerc_tucache
 
 prof:
 	python3 scripts/view_prof.py

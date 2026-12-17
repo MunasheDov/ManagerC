@@ -1,5 +1,9 @@
 build/
 bin/
 *.marshal
+*.spall
 imgui.ini
+last_spikes.txt
+compile_commands.json
 .managerc_tucache/
+.managerc_files.txt
