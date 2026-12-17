@@ -73,4 +73,4 @@ Resolve the remaining visual/ergonomic friction points (missing labels on short 
    - `Architecture` macro & mid zoom (`MOD` badges, `Changed` filter, consistent labels on tiny functions, clean `[MT]` badge).
    - `Structs` view at macro & mid zoom (no dead space, proportional LOC heights, all labels visible).
    - Inspector line-range selection + packed prompt token count verification.
-3. Launch `./bin/viewer /home/munashe/Projects/ManagerC` for live interactive inspection.
+3. Launch `./bin/viewer .` for live interactive inspection.

@@ -9,7 +9,7 @@
 > 2. Chris Wellons — [Speculations on arenas and custom strings in C++](https://nullprogram.com/blog/2024/04/14/) (No C++ STL headers, no `class`/encapsulation noise, no hidden references, minimal templates, `-fno-exceptions`).
 > 3. Chris Wellons — [More speculations on arenas in C++](https://nullprogram.com/blog/2025/09/30/) (Strict C++ object lifetimes via array placement `new (r) T[count]{}` returning the provenance-blessed pointer).
 > 4. Chris Wellons — [Speculations on arenas and non-trivial destructors](https://nullprogram.com/blog/2025/10/16/) (`Arena *perm` + by-value `Arena scratch`, optional LIFO `Dtor` chain for OS resources).
-> 5. **Prospero** (`/home/munashe/Projects/prospero`): `base.cpp` (region-backed `Arena`, `Str`, `Slice<T>`), `fswork.cpp` (detached worker pool + mailbox completions + heartbeats + timeouts — **never join a worker on the UI thread**), `git.cpp` (`--no-optional-locks`, `git diff-index`, bounded output & timeouts, zero `popen`), `gui_sdl.cpp` (`SDL_WaitEventTimeout` passive rendering), and `CMakeLists.txt` (`-fno-exceptions -fno-rtti -fno-threadsafe-statics`, Debug ASan + UBSan-trap + `arenacheck`).
+> 5. **Prospero**: `base.cpp` (region-backed `Arena`, `Str`, `Slice<T>`), `fswork.cpp` (detached worker pool + mailbox completions + heartbeats + timeouts — **never join a worker on the UI thread**), `git.cpp` (`--no-optional-locks`, `git diff-index`, bounded output & timeouts, zero `popen`), `gui_sdl.cpp` (`SDL_WaitEventTimeout` passive rendering), and `CMakeLists.txt` (`-fno-exceptions -fno-rtti -fno-threadsafe-statics`, Debug ASan + UBSan-trap + `arenacheck`).
 
 ---
 
@@ -17,7 +17,7 @@
 
 Even after moving `introspect` off-thread, clicking **Re-index** on Ramshackle still locks up the UI thread due to **four compounding architectural defects**:
 
-1. **UI-thread `std::thread::join()` on `s_prewarm_thread` & `bg_indexer` ([main.cpp](file:///home/munashe/Projects/ManagerC/src/viewer/main.cpp#L978-L989), [graph_layout.cpp](file:///home/munashe/Projects/ManagerC/src/viewer/graph_layout.cpp#L822-L824)):**
+1. **UI-thread `std::thread::join()` on `s_prewarm_thread` & `bg_indexer` ([main.cpp](../src/viewer/main.cpp#L978-L989), [graph_layout.cpp](../src/viewer/graph_layout.cpp#L822-L824)):**
    - `s_prewarm_thread` builds `StructPrimacy` / `Classes` / `FileTU` in the background, calling `viewer_build_layout(tmp)` which has **no internal cancellation checks** and calls `viewer_refresh_git_diff(tmp)` (acquiring `static std::mutex s_cache_mu`).
    - Meanwhile `BgIndexer` also calls `viewer_build_layout(*stg)` → `viewer_refresh_git_diff(*stg)`, contending on the exact same `s_cache_mu` and `s_layout_cache_mu`.
    - When `BgIndexer` finishes (or restarts), the UI thread calls `viewer_stop_prewarm()` → `s_prewarm_thread.join()`, **blocking the UI thread indefinitely** behind `s_prewarm_thread` and `popen("git ...")`.

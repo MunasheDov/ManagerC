@@ -52,6 +52,11 @@ struct ScriptPlayer {
     std::vector<std::string> lines;
     size_t pc = 0;
     int wait_frames = 0;
+    bool wait_git = false;
+    std::string rec_dir;
+    int rec_remaining = 0;
+    int rec_idx = 0;
+    float rec_dt = 0.0f;
     bool active = false;
 
     bool load(const char *path) {
@@ -1111,9 +1116,18 @@ int main(int argc, char **argv) {
         }
 
         viewer_poll_git_history(st);
+        if (script.active && script.rec_remaining > 0 && st.timeline.open && st.timeline.node_deltas_loading) {
+            for (int wi = 0; wi < 80 && st.timeline.node_deltas_loading; wi++) {
+                SDL_Delay(2);
+                viewer_poll_git_history(st);
+            }
+        }
 
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplSDL2_NewFrame();
+        if (script.active && script.rec_remaining > 0 && script.rec_dt > 0.0f) {
+            io.DeltaTime = script.rec_dt;
+        }
         ImGui::NewFrame();
         sdf_begin_frame(io.DisplaySize.x, io.DisplaySize.y);
 
@@ -1315,7 +1329,23 @@ int main(int argc, char **argv) {
 
         /* Execute one script step per frame after rendering (so screenshots capture the rendered frame) */
         if (script.active && !bench.csv) {
-            if (script.wait_frames > 0) {
+            if (script.rec_remaining > 0) {
+                char fpath[1024];
+                snprintf(fpath, sizeof(fpath), "%s/frame_%05d.png", script.rec_dir.c_str(), script.rec_idx++);
+                int dw = (int)io.DisplaySize.x, dh = (int)io.DisplaySize.y;
+                if (!save_screenshot_png(dw, dh, fpath)) {
+                    fprintf(stderr, "viewer: failed to save record frame %s\n", fpath);
+                    script.rec_remaining = 0;
+                } else {
+                    script.rec_remaining--;
+                }
+            } else if (script.wait_git) {
+                if (st.git_history.ready || !st.git_history.loading) {
+                    script.wait_git = false;
+                } else {
+                    SDL_Delay(10);
+                }
+            } else if (script.wait_frames > 0) {
                 script.wait_frames--;
             } else if (script.pc < script.lines.size()) {
                 std::istringstream iss(script.lines[script.pc++]);
@@ -1329,6 +1359,8 @@ int main(int argc, char **argv) {
                 } else if (cmd == "wait") {
                     int n = 1; iss >> n;
                     script.wait_frames = std::max(0, n - 1);
+                } else if (cmd == "wait_git") {
+                    if (!st.git_history.ready && st.git_history.loading) script.wait_git = true;
                 } else if (cmd == "screenshot") {
                     std::string out_png; iss >> out_png;
                     int dw = (int)io.DisplaySize.x, dh = (int)io.DisplaySize.y;
@@ -1336,17 +1368,74 @@ int main(int argc, char **argv) {
                         printf("viewer: saved screenshot %s (%dx%d)\n", out_png.c_str(), dw, dh);
                     else
                         fprintf(stderr, "viewer: failed to save screenshot %s\n", out_png.c_str());
+                } else if (cmd == "record") {
+                    std::string rdir; int frames = 0; float fps = 30.0f;
+                    iss >> rdir >> frames;
+                    if (!(iss >> fps) || fps < 1.0f) fps = 30.0f;
+                    if (!rdir.empty() && frames > 0) {
+                        std::error_code rec_ec;
+                        fs::create_directories(rdir, rec_ec);
+                        script.rec_dir = rdir;
+                        script.rec_remaining = frames;
+                        script.rec_idx = 0;
+                        script.rec_dt = 1.0f / fps;
+                    }
                 } else if (cmd == "mode") {
                     std::string m; iss >> m;
                     if (m == "struct") st.view_mode = ViewMode::StructPrimacy;
                     else if (m == "classes" || m == "class") st.view_mode = ViewMode::Classes;
                     else if (m == "codepath") st.view_mode = ViewMode::Codepath;
+                    else if (m == "activity" || m == "buoyancy") st.view_mode = ViewMode::Buoyancy;
                     else st.view_mode = ViewMode::FileTU;
                     McProfiler::get().begin_frame();
                     viewer_build_layout(st);
                     viewer_fit_view(st, canvas_w, canvas_h);
                     McProfiler::get().end_frame();
                     McProfiler::get().dump(stdout, ("switch_to_" + m).c_str());
+                } else if (cmd == "sort_heat") {
+                    int v = 1; iss >> v;
+                    st.buoyancy_by_heat = (v != 0);
+                    if (st.view_mode == ViewMode::Buoyancy) {
+                        viewer_build_layout(st);
+                        viewer_fit_view(st, canvas_w, canvas_h);
+                    }
+                } else if (cmd == "lens") {
+                    std::string l; iss >> l;
+                    if (l == "diff") st.color_lens = ColorLens::DiffStatus;
+                    else if (l == "heat") st.color_lens = ColorLens::ActivityHeat;
+                    else if (l == "age") st.color_lens = ColorLens::AgeSediment;
+                    else if (l == "author") st.color_lens = ColorLens::BlameAuthor;
+                    else if (l == "lang") st.color_lens = ColorLens::Language;
+                    else st.color_lens = ColorLens::Role;
+                } else if (cmd == "timeline") {
+                    std::string sub; iss >> sub;
+                    if (sub == "open") {
+                        st.timeline.open = true;
+                    } else if (sub == "close") {
+                        st.timeline.open = false;
+                        st.timeline.playing = false;
+                    } else if (sub == "play") {
+                        float sp = 0.0f;
+                        if (iss >> sp && sp > 0.0f) st.timeline.play_speed = sp;
+                        st.timeline.open = true;
+                        if (st.timeline.cursor == 0 && !st.git_history.commits.empty())
+                            st.timeline.cursor = (int)st.git_history.commits.size() - 1;
+                        st.timeline.playing = true;
+                    } else if (sub == "pause") {
+                        st.timeline.playing = false;
+                    } else if (sub == "speed") {
+                        float sp = 2.0f;
+                        if (iss >> sp && sp > 0.0f) st.timeline.play_speed = sp;
+                    } else if (sub == "cursor") {
+                        int c = 0; iss >> c;
+                        if (!st.git_history.commits.empty()) {
+                            int nc = (int)st.git_history.commits.size();
+                            st.timeline.cursor = std::max(0, std::min(nc - 1, c));
+                        }
+                    } else if (sub == "dim") {
+                        int v = 1; iss >> v;
+                        st.timeline.dim_unaffected = (v != 0);
+                    }
                 } else if (cmd == "target") {
                     std::string tname; iss >> tname;
                     st.active_target = -1;
