@@ -58,11 +58,11 @@ SYS_LIBS := -lm -lpthread -ldl
 SDL_CFLAGS := $(shell pkg-config --cflags sdl2 2>/dev/null)
 SDL_LIBS   := $(shell pkg-config --libs sdl2 2>/dev/null || echo -lSDL2)
 GL_LIBS    := $(shell pkg-config --libs gl 2>/dev/null || echo -lGL)
-# Link the system libclang runtime directly (only libclang.so.1 is
-# installed here, no -dev symlink). LIBCLANG_PATH overridable.
-LIBCLANG_PATH ?= /usr/lib/llvm-14/lib
-LIBCLANG := $(LIBCLANG_PATH)/libclang.so.1
-ifeq ($(wildcard $(LIBCLANG)),)
+# Link the system libclang runtime directly (only libclang.so.1 may be
+# installed without a -dev symlink). LIBCLANG_PATH is overridable.
+LIBCLANG_PATH ?= $(firstword $(wildcard /usr/lib/llvm-14/lib) $(shell llvm-config --libdir 2>/dev/null) /usr/lib/llvm-14/lib)
+LIBCLANG := $(firstword $(wildcard $(LIBCLANG_PATH)/libclang.so.1 $(LIBCLANG_PATH)/libclang.so))
+ifeq ($(LIBCLANG),)
 LIBCLANG := -lclang
 endif
 LIBCLANG_INC :=
