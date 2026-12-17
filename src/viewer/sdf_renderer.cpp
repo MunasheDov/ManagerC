@@ -2,6 +2,7 @@
 #include "imgui_impl_opengl3_loader.h"
 #include <SDL.h>
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <vector>
 

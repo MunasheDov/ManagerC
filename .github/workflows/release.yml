@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   build-linux:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
 
@@ -24,12 +24,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang g++ make pkg-config libsdl2-dev libgl-dev libclang-dev llvm-dev
+            gcc g++ make pkg-config libsdl2-dev libgl-dev libclang1-14 binutils
 
       - name: Build and verify Linux binaries
         run: |
-          make -j"$(nproc)" all
-          make -j"$(nproc)" check
+          make -j"$(nproc)" CC=gcc CXX=g++ all
+          make -j"$(nproc)" CC=gcc CXX=g++ check
 
       - name: Package Linux release archive
         env:
@@ -48,7 +48,7 @@ jobs:
           path: ManagerC-*-linux-x86_64.tar.gz
 
   build-win64:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
 
@@ -138,5 +138,5 @@ jobs:
             gh release create "${TAG}" ManagerC-* SHA256SUMS.txt \
               --repo "${GITHUB_REPOSITORY}" \
               --title "ManagerC ${TAG}" \
-              --notes $'### Downloads\n- **Windows (x64):** `ManagerC-'"${TAG}"$'-win64.zip` — self-contained bundle (`viewer.exe`, `introspect.exe`, `mc_dump.exe`, `diff_contracts.exe`, `mc_prof_dump.exe`, `SDL2.dll`, `libclang.dll`, Clang built-in headers). Requires OpenGL 3.3+ and Microsoft Visual C++ 2015–2022 Redistributable (x64); optional `git.exe` in `PATH` for Timeline/Heatmap/Diff views.\n- **Linux (x86_64, Ubuntu 24.04):** `ManagerC-'"${TAG}"$'-linux-x86_64.tar.gz` — requires `libsdl2-2.0-0`, OpenGL 3.3+, and `libclang1-18` (or build from source via `make` on other distros).\n'
+              --notes $'### Downloads\n- **Windows (x64):** `ManagerC-'"${TAG}"$'-win64.zip` — self-contained bundle (`viewer.exe`, `introspect.exe`, `mc_dump.exe`, `diff_contracts.exe`, `mc_prof_dump.exe`, `SDL2.dll`, `libclang.dll`, Clang built-in headers). Requires OpenGL 3.3+ and Microsoft Visual C++ 2015–2022 Redistributable (x64); optional `git.exe` in `PATH` for Timeline/Heatmap/Diff views.\n- **Linux (x86_64, glibc 2.35+ / Ubuntu 22.04+):** `ManagerC-'"${TAG}"$'-linux-x86_64.tar.gz` — requires `libsdl2-2.0-0`, OpenGL 3.3+, and `libclang1-14` (or build from source via `make` on other distros).\n'
           fi
