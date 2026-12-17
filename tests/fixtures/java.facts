@@ -1,0 +1,31 @@
+file:Counter.java
+fn file:Counter.java Counter.Counter
+fn file:Counter.java Counter.main
+fn file:Counter.java Counter.apply
+fn file:Counter.java Counter.bump static
+fn file:Counter.java Counter.bump static
+fn file:Counter.java Counter.reset static
+fields 6
+struct file:Counter.java Counter
+field Counter.total int
+field Counter.mode Mode
+field Counter.BANNER String [const]
+struct file:Counter.java Counter.Mode
+field Counter.Mode.ADD Mode [enum]
+field Counter.Mode.RESET Mode [enum]
+struct file:Counter.java Counter.Step
+field Counter.Step.delta int
+MUTATE Counter.Counter 14 Counter.total
+CALL Counter.main 18 Counter.Counter
+CALL Counter.main 19 Counter.apply
+INIT Counter.main 19 Counter.Step.delta
+CALLBACK Counter.main 20 Counter.reset
+CALL Counter.apply 25 Counter.bump
+READ Counter.apply 25 Counter.Step.delta
+CALL Counter.apply 26 Counter.bump
+READ Counter.apply 26 Counter.Step.delta
+MUTATE Counter.bump 30 Counter.total
+MUTATE Counter.bump 34 Counter.total
+MUTATE Counter.reset 38 Counter.mode
+READ Counter.reset 38 Counter.Mode.RESET
+MUTATE Counter.reset 39 Counter.total

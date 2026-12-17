@@ -2703,7 +2703,7 @@ int main(int argc, char **argv) {
     Builder b; memset(&b, 0, sizeof(b));
 
     /* Partition files across pluggable language frontends (ASM, Python, ...) vs libclang C/C++. */
-    static const LangFrontend *const k_frontends[] = { &g_fe_asm, &g_fe_python, &g_fe_csharp };
+    static const LangFrontend *const k_frontends[] = { &g_fe_asm, &g_fe_python, &g_fe_csharp, &g_fe_java };
     enum { K_NFRONTENDS = sizeof(k_frontends) / sizeof(k_frontends[0]) };
     const size_t k_nfrontends = K_NFRONTENDS;
     const char **fe_files[K_NFRONTENDS];

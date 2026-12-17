@@ -306,6 +306,7 @@ int main(int argc, char **argv) {
     check_index((Fixture){"thread", FIX, "thread.c", NULL, "unused fn:unused\nMT struct:Shared"}, 0);
     check_index((Fixture){"cpp", FIX "/cpp", "counter.cpp", NULL, ""}, 0);
     check_index((Fixture){"unity", FIX "/unity", "Meter.cs", NULL, ""}, 0);
+    check_index((Fixture){"java", FIX "/java", "Counter.java", NULL, ""}, 0);
     check_index((Fixture){"python", FIX "/python", "tally.py", NULL, "unused struct:Tally"}, 0);
     check_index((Fixture){"asm", FIX "/asm", "start.asm", NULL, ""}, 0);
     check_index((Fixture){"before", FIX, "clamp.c", "before/state.c", ""}, 0);

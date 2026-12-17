@@ -188,6 +188,9 @@ static NodeRole classify_func_role(const FuncRow &fr) {
     if (!strcmp(fr.name, "main") || !strcmp(fr.name, "_start") ||
         !strcmp(fr.name, "entry") || !strcmp(fr.name, "efi_main"))
         return NodeRole::EntryPoint;
+    const char *dot = strrchr(fr.name, '.');
+    if (dot && !strcmp(dot + 1, "main") && fr.is_public)
+        return NodeRole::EntryPoint;
     if (!fr.is_static) return NodeRole::PublicFunc;
     return NodeRole::StaticFunc;
 }
@@ -284,6 +287,7 @@ LangKind viewer_file_lang(const char *path) {
         has_ext_ci(path, ".s")   || has_ext_ci(path, ".uasm")) return LangKind::Asm;
     if (has_ext_ci(path, ".py")) return LangKind::Python;
     if (has_ext_ci(path, ".cs")) return LangKind::CSharp;
+    if (has_ext_ci(path, ".java")) return LangKind::Java;
     if (has_ext_ci(path, ".cpp") || has_ext_ci(path, ".cc") ||
         has_ext_ci(path, ".cxx") || has_ext_ci(path, ".hpp") || has_ext_ci(path, ".hh")) return LangKind::Cpp;
     if (has_ext_ci(path, ".c") || has_ext_ci(path, ".h")) return LangKind::C;
@@ -297,6 +301,7 @@ const char *viewer_lang_name(LangKind lk) {
         case LangKind::Asm:    return "ASM";
         case LangKind::Python: return "PY";
         case LangKind::CSharp: return "C#";
+        case LangKind::Java:   return "Java";
         default:               return "";
     }
 }
@@ -455,11 +460,11 @@ const std::string &viewer_node_doc_comment(ViewerState &st, int node_idx) {
         return s.substr(a, b - a + 1);
     };
 
-    /* Walk upward from line immediately above decl_ln, skipping C#/Unity [Attributes] */
+    /* Walk upward from line immediately above decl_ln, skipping C# [Attributes] and Java/Python @Annotations */
     int i = (int)lines.size() - 1;
     while (i >= 0) {
         std::string t = trim(lines[i]);
-        if (!t.empty() && t[0] == '[') { i--; continue; }
+        if (!t.empty() && (t[0] == '[' || t[0] == '@')) { i--; continue; }
         break;
     }
     if (i < 0) return n.doc_comment;
@@ -812,10 +817,10 @@ void viewer_build_layout(ViewerState &st) {
     st.cached_top_structs.clear();
     st.struct_to_node.assign(idx.struct_count, -1);
     st.func_to_node.assign(idx.function_count, -1);
-    for (int l = 0; l < 6; l++) st.lang_counts[l] = 0;
+    for (int l = 0; l < LANG_KIND_COUNT; l++) st.lang_counts[l] = 0;
     for (uint32_t fi = 0; fi < idx.file_count; fi++) {
         LangKind lk = viewer_file_lang(idx.files[fi].path);
-        if ((int)lk >= 0 && (int)lk < 6) st.lang_counts[(int)lk]++;
+        if ((int)lk >= 0 && (int)lk < LANG_KIND_COUNT) st.lang_counts[(int)lk]++;
     }
 
     /* Cache #include lists once per index load */

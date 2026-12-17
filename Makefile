@@ -86,7 +86,7 @@ $(BUILD)/os_proc.o: src/os_proc.c include/os_proc.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(INC) -MMD -MP -c $< -o $@
 
-FRONTEND_SRCS := src/frontends/fe_asm.c src/frontends/fe_python.c src/frontends/fe_csharp.c
+FRONTEND_SRCS := src/frontends/fe_asm.c src/frontends/fe_python.c src/frontends/fe_csharp.c src/frontends/fe_java.c
 FRONTEND_OBJ  := $(patsubst src/frontends/%.c,$(BUILD)/frontends/%.o,$(FRONTEND_SRCS))
 
 $(BUILD)/frontends/%.o: src/frontends/%.c include/frontend.h include/schema.h

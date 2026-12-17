@@ -158,8 +158,10 @@ enum class LangKind {
     Cpp = 2,
     Asm = 3,
     Python = 4,
-    CSharp = 5
+    CSharp = 5,
+    Java = 6
 };
+static constexpr int LANG_KIND_COUNT = 7;
 
 struct GraphNode {
     bool is_struct = false;
@@ -361,7 +363,7 @@ struct ViewerState {
     int active_target = -1;                 /* -1 = All targets */
     bool hide_out_of_target = false;
     int active_lang = 0;                    /* 0 = All languages, else (int)LangKind */
-    int lang_counts[6] = { 0, 0, 0, 0, 0, 0 }; /* file counts per LangKind */
+    int lang_counts[LANG_KIND_COUNT] = {}; /* file counts per LangKind */
 
     /* Navigation breadcrumbs & pinned nodes */
     std::vector<int> breadcrumbs;

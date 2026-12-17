@@ -16,6 +16,7 @@ static ImU32 lang_accent_col(LangKind lk, int alpha) {
         case LangKind::Cpp:    return IM_COL32(155, 130, 245, alpha); /* periwinkle indigo */
         case LangKind::Python: return IM_COL32(70, 205, 155, alpha);  /* teal emerald */
         case LangKind::CSharp: return IM_COL32(178, 122, 248, alpha); /* vibrant violet */
+        case LangKind::Java:   return IM_COL32(238, 120, 82, alpha);  /* terracotta orange */
         default:               return IM_COL32(110, 125, 148, alpha);
     }
 }

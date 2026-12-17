@@ -77,6 +77,7 @@ struct ScriptPlayer {
 
 static bool skip_scan_dir(const fs::path &root_dir, const std::string &name) {
     if (name == ".git" || name == ".managerc_tucache" || name == "build" || name == "bin" ||
+        name == ".gradle" || name == "gradle" || name == "target" || name == ".idea" ||
         name == "third_party" || name == "node_modules" ||
         name == "Library" || name == "Temp" || name == "Obj" ||
         name == "Logs" || name == "UserSettings" || name == "steamworks-sdk") return true;
@@ -107,7 +108,7 @@ static bool is_index_fresh(const fs::path &dir, const fs::path &marshal_path) {
             if (ext == ".c" || ext == ".cpp" || ext == ".cc" || ext == ".cxx" ||
                 ext == ".h" || ext == ".hpp" ||
                 ext == ".asm" || ext == ".inc" || ext == ".s" || ext == ".S" ||
-                ext == ".uasm" || ext == ".py" || ext == ".cs") {
+                ext == ".uasm" || ext == ".py" || ext == ".cs" || ext == ".java") {
                 auto ft = it->last_write_time(ec);
                 if (!ec && ft > idx_time) return false;
             }
@@ -145,7 +146,7 @@ static bool build_introspect_argv(const char *argv0, const std::string &dir_str,
             std::string ext = it->path().extension().string();
             if (ext == ".c" || ext == ".cpp" || ext == ".cc" || ext == ".cxx" ||
                 ext == ".asm" || ext == ".inc" || ext == ".s" || ext == ".S" ||
-                ext == ".uasm" || ext == ".py" || ext == ".cs") {
+                ext == ".uasm" || ext == ".py" || ext == ".cs" || ext == ".java") {
                 src_files.push_back(it->path().string());
             } else if (ext == ".h" || ext == ".hpp") {
                 h_files.push_back(it->path().string());

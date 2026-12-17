@@ -652,14 +652,14 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
     }
 
     int distinct_langs = 0;
-    for (int l = 1; l <= 5; l++) if (st.lang_counts[l] > 0) distinct_langs++;
+    for (int l = 1; l < LANG_KIND_COUNT; l++) if (st.lang_counts[l] > 0) distinct_langs++;
     if (distinct_langs >= 2) {
         ImGui::SameLine();
         const char *cur_l = (st.active_lang == 0) ? "All Langs" : viewer_lang_name((LangKind)st.active_lang);
         ImGui::SetNextItemWidth(92.0f);
         if (ImGui::BeginCombo("##lang_filter", cur_l)) {
             if (ImGui::Selectable("All Langs", st.active_lang == 0)) st.active_lang = 0;
-            for (int l = 1; l <= 5; l++) {
+            for (int l = 1; l < LANG_KIND_COUNT; l++) {
                 if (st.lang_counts[l] == 0) continue;
                 char llbl[48];
                 snprintf(llbl, sizeof(llbl), "%s (%d)", viewer_lang_name((LangKind)l), st.lang_counts[l]);
