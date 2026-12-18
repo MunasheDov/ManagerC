@@ -220,6 +220,7 @@ enum PalAction : uint8_t {
     PACT_CP_DEPTH_DELTA,    /* arg = +1 or -1 */
     PACT_CP_TOGGLE_STATIC,
     PACT_SAVE_PINS,
+    PACT_CHECK_UPDATES,
     PACT_CLEAR_SEL,
     PACT_SET_TARGET,        /* arg = target idx (-1 = all) */
     PACT_OPEN_RECENT,       /* arg = recent_paths idx */
@@ -253,6 +254,7 @@ static void execute_pal_action(ViewerState &st, PalAction act, int arg, float ca
         case PACT_TOGGLE_TIMELINE: st.timeline.open = !st.timeline.open; break;
         case PACT_TOGGLE_BLAME: st.show_blame_gutter = !st.show_blame_gutter; break;
         case PACT_OPEN_DIALOG: viewer_request_open_dialog(st); break;
+        case PACT_CHECK_UPDATES: viewer_updater_check(true); break;
         case PACT_REINDEX: st.reindex_requested = true; break;
         case PACT_FIT_VIEW:
             viewer_nav_record_before_move(st);
@@ -486,6 +488,11 @@ void viewer_draw_command_palette(ViewerState &st, float canvas_w, float canvas_h
     add_cmd("Codepath: Decrease Depth (-)", "Shrink call graph one level", "", 64, PACT_CP_DEPTH_DELTA, -1);
     add_cmd("Codepath: Toggle Static Functions", st.codepath_show_static ? "Currently ON" : "Currently OFF", "", 63, PACT_CP_TOGGLE_STATIC);
     add_cmd("Pins: Save Pins (pins.mcpin)", "Persist pinned nodes & positions", "", 62, PACT_SAVE_PINS);
+    {
+        char upd_det[128];
+        snprintf(upd_det, sizeof(upd_det), "Installed %s — check GitHub Releases", viewer_app_version());
+        add_cmd("App: Check for Updates", upd_det, "", 61, PACT_CHECK_UPDATES);
+    }
     add_cmd("Selection: Clear Selection", "Deselect current node or edge", "Esc", 60, PACT_CLEAR_SEL);
 
     /* Build Targets */

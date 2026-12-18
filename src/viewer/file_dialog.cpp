@@ -30,20 +30,31 @@ static constexpr int PICK_ROWS = 10;
 static constexpr size_t MAX_DIR_ENTRIES = 4096;
 static constexpr size_t MAX_RECENTS = 16;
 
-/* ---------- Recent projects persistence ---------- */
+/* ---------- App config dir, Recent projects, and persistent state.ini ---------- */
 
-static fs::path recents_file_path() {
+std::string viewer_config_dir() {
+    if (const char *ov = std::getenv("MANAGERC_CONFIG_DIR")) {
+        if (ov[0]) return std::string(ov);
+    }
 #ifdef _WIN32
     const char *appdata = std::getenv("LOCALAPPDATA");
-    if (appdata && appdata[0]) return fs::path(appdata) / "managerc" / "recent.txt";
+    if (appdata && appdata[0]) return (fs::path(appdata) / "managerc").string();
     const char *profile = std::getenv("USERPROFILE");
-    if (profile && profile[0]) return fs::path(profile) / ".config" / "managerc" / "recent.txt";
+    if (profile && profile[0]) return (fs::path(profile) / ".config" / "managerc").string();
 #endif
     const char *xdg = std::getenv("XDG_CONFIG_HOME");
-    if (xdg && xdg[0]) return fs::path(xdg) / "managerc" / "recent.txt";
+    if (xdg && xdg[0]) return (fs::path(xdg) / "managerc").string();
     const char *home = std::getenv("HOME");
-    if (home && home[0]) return fs::path(home) / ".config" / "managerc" / "recent.txt";
-    return fs::path(".managerc_recent.txt");
+    if (home && home[0]) return (fs::path(home) / ".config" / "managerc").string();
+    return ".managerc_config";
+}
+
+static fs::path recents_file_path() {
+    return fs::path(viewer_config_dir()) / "recent.txt";
+}
+
+static fs::path state_file_path() {
+    return fs::path(viewer_config_dir()) / "state.ini";
 }
 
 void viewer_load_recents(ViewerState &st) {
@@ -93,13 +104,92 @@ void viewer_add_recent(ViewerState &st, const std::string &path) {
         st.recent_paths.end());
     st.recent_paths.insert(st.recent_paths.begin(), norm);
     if (st.recent_paths.size() > MAX_RECENTS) st.recent_paths.resize(MAX_RECENTS);
+    st.last_project = norm;
     viewer_save_recents(st);
+    viewer_save_app_state(st);
 }
 
 void viewer_remove_recent(ViewerState &st, size_t idx) {
     if (idx >= st.recent_paths.size()) return;
+    bool was_last = (st.recent_paths[idx] == st.last_project);
     st.recent_paths.erase(st.recent_paths.begin() + (ptrdiff_t)idx);
+    if (was_last) {
+        st.last_project = st.recent_paths.empty() ? std::string() : st.recent_paths[0];
+        viewer_save_app_state(st);
+    }
     viewer_save_recents(st);
+}
+
+void viewer_load_app_state(ViewerState &st) {
+    fs::path p = state_file_path();
+    McMappedFile mf;
+    if (!mc_mmap_open(p.string().c_str(), &mf)) return;
+    const char *cur = mf.data;
+    const char *end = mf.data + mf.size;
+    const char *lp = nullptr;
+    uint32_t llen = 0;
+    while (mc_next_line(&cur, end, &lp, &llen)) {
+        if (llen == 0) continue;
+        std::string line(lp, llen);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#' || line[0] == ';') continue;
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = line.substr(0, eq);
+        std::string val = line.substr(eq + 1);
+        if (key == "last_project") {
+            st.last_project = val;
+        } else if (key == "ui_font_scale") {
+            float v = (float)std::atof(val.c_str());
+            if (v >= 0.75f && v <= 2.00f) st.ui_font_scale = v;
+        } else if (key == "inspector_w_dip") {
+            float v = (float)std::atof(val.c_str());
+            if (v >= 0.0f && v <= 2400.0f) st.inspector_w_dip = v;
+        } else if (key == "use_sdf_rects") {
+            st.use_sdf_rects = (std::atoi(val.c_str()) != 0);
+        } else if (key == "show_file_edges") {
+            st.show_file_edges = (std::atoi(val.c_str()) != 0);
+        } else if (key == "show_hover_edges") {
+            st.show_hover_edges = (std::atoi(val.c_str()) != 0);
+        } else if (key == "buoyancy_by_heat") {
+            st.buoyancy_by_heat = (std::atoi(val.c_str()) != 0);
+        } else if (key == "view_mode") {
+            int vm = std::atoi(val.c_str());
+            if (vm >= 0 && vm <= (int)ViewMode::Buoyancy) st.view_mode = (ViewMode)vm;
+        }
+    }
+    mc_mmap_close(&mf);
+}
+
+void viewer_save_app_state(const ViewerState &st) {
+    fs::path p = state_file_path();
+    std::error_code ec;
+    if (p.has_parent_path()) fs::create_directories(p.parent_path(), ec);
+    fs::path tmp = p;
+    tmp += ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::trunc | std::ios::binary);
+        if (!out.is_open()) return;
+        out << "last_project=" << st.last_project << "\n";
+        out << "ui_font_scale=" << st.ui_font_scale << "\n";
+        out << "inspector_w_dip=" << st.inspector_w_dip << "\n";
+        out << "use_sdf_rects=" << (st.use_sdf_rects ? 1 : 0) << "\n";
+        out << "show_file_edges=" << (st.show_file_edges ? 1 : 0) << "\n";
+        out << "show_hover_edges=" << (st.show_hover_edges ? 1 : 0) << "\n";
+        out << "buoyancy_by_heat=" << (st.buoyancy_by_heat ? 1 : 0) << "\n";
+        out << "view_mode=" << (int)st.view_mode << "\n";
+        out.flush();
+        if (!out.good()) return;
+    }
+#ifdef _WIN32
+    MoveFileExA(tmp.string().c_str(), p.string().c_str(), MOVEFILE_REPLACE_EXISTING);
+#else
+    fs::rename(tmp, p, ec);
+    if (ec) {
+        fs::remove(p, ec);
+        fs::rename(tmp, p, ec);
+    }
+#endif
 }
 
 /* ---------- Prospero pathpick.cpp logic ---------- */
@@ -377,10 +467,25 @@ static bool modal_enter_pressed() {
     return ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false);
 }
 
+static fs::path strip_trailing_seps(const fs::path &p) {
+    fs::path cur = p;
+    while (cur.has_relative_path() && cur.filename().empty()) {
+        fs::path up = cur.parent_path();
+        if (up == cur) break;
+        cur = up;
+    }
+    return cur;
+}
+
 void viewer_request_open_dialog(ViewerState &st, const std::string &initial_path) {
+    /* Reentrant guard: pressing Ctrl+O while already open shouldn't queue a ghost reopen. */
+    if (st.open_dialog_shown && initial_path.empty()) {
+        return;
+    }
     st.open_dialog_req = true;
     st.open_dialog_err.clear();
     st.open_dialog_dropdown = false;
+    st.open_dialog_refocus = false;
     st.open_dialog_sel = -1;
     st.open_dialog_top = 0;
     st.open_dialog_atend = true;
@@ -388,13 +493,18 @@ void viewer_request_open_dialog(ViewerState &st, const std::string &initial_path
 
     std::string seed = initial_path;
     if (seed.empty()) {
-        if (!st.index_path.empty()) {
+        /* Start at the PARENT folder of the open project so reopening Open...
+           shows sibling projects and never digs deeper into the open repo. */
+        std::string active_ref = !st.project_dir.empty() ? st.project_dir : st.index_path;
+        if (!active_ref.empty()) {
             std::error_code ec;
-            fs::path p = fs::weakly_canonical(fs::path(st.index_path), ec);
-            if (!ec) {
-                fs::path dir = fs::is_directory(p, ec) ? p : p.parent_path();
-                if (!dir.empty()) seed = dir.string();
-            }
+            fs::path p = fs::weakly_canonical(fs::path(active_ref), ec);
+            if (ec) p = fs::path(active_ref);
+            fs::path proj_dir = fs::is_directory(p, ec) ? p : p.parent_path();
+            proj_dir = strip_trailing_seps(proj_dir);
+            fs::path parent = proj_dir.parent_path();
+            fs::path chosen = (!parent.empty() && parent != proj_dir) ? parent : proj_dir;
+            if (!chosen.empty()) seed = chosen.string();
         }
         if (seed.empty()) {
             std::error_code ec;
@@ -480,7 +590,10 @@ void viewer_draw_open_dialog(ViewerState &st) {
     ImVec2 center = vp->GetCenter();
     ImGui::SetNextWindowPos(center, ImGuiCond_Appearing, ImVec2(0.5f, 0.35f));
 
-    if (!ImGui::BeginPopupModal(popup_id, nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 5.0f * us);
+    bool modal_open = ImGui::BeginPopupModal(popup_id, nullptr, ImGuiWindowFlags_AlwaysAutoResize);
+    ImGui::PopStyleVar();
+    if (!modal_open) {
         return;
     }
     st.open_dialog_shown = true;
@@ -698,9 +811,13 @@ void viewer_draw_open_dialog(ViewerState &st) {
     bool cancel = ImGui::Button("Cancel", ImVec2(120.0f * us, 0.0f)) || ImGui::Shortcut(ImGuiKey_Escape);
     if (ok) {
         if (validate_and_submit_path(st, st.open_dialog_buf)) {
+            st.open_dialog_dropdown = false;
+            st.open_dialog_refocus = false;
             ImGui::CloseCurrentPopup();
         }
     } else if (cancel) {
+        st.open_dialog_dropdown = false;
+        st.open_dialog_refocus = false;
         ImGui::CloseCurrentPopup();
     }
 
@@ -710,8 +827,10 @@ void viewer_draw_open_dialog(ViewerState &st) {
         ImGui::Separator();
         ImGui::Spacing();
         ImGui::TextDisabled("Recent Projects & Indexes:");
-        float list_h = std::min(168.0f, (float)st.recent_paths.size() * 26.0f + 10.0f);
-        ImGui::BeginChild("##recent_list", ImVec2(560.0f, list_h), true);
+        float list_w = std::min(560.0f * us, std::max(260.0f, vp->Size.x - 48.0f * us));
+        float row_h = ImGui::GetTextLineHeightWithSpacing() + 4.0f * us;
+        float list_h = std::min(180.0f * us, (float)st.recent_paths.size() * row_h + 12.0f * us);
+        ImGui::BeginChild("##recent_list", ImVec2(list_w, list_h), true);
         int remove_idx = -1;
         for (size_t i = 0; i < st.recent_paths.size(); i++) {
             const std::string &rp = st.recent_paths[i];
@@ -729,14 +848,16 @@ void viewer_draw_open_dialog(ViewerState &st) {
             char lbl[512];
             snprintf(lbl, sizeof(lbl), "%s  %s  (%s)",
                      is_dir ? "[dir]" : "[idx]", base.c_str(), parent.c_str());
-            if (ImGui::Selectable(lbl, false, 0, ImVec2(avail_w - 28.0f, 0.0f))) {
+            if (ImGui::Selectable(lbl, false, 0, ImVec2(avail_w - 28.0f * us, 0.0f))) {
                 if (validate_and_submit_path(st, rp)) {
+                    st.open_dialog_dropdown = false;
+                    st.open_dialog_refocus = false;
                     ImGui::CloseCurrentPopup();
                 }
             }
             if (!exists) ImGui::PopStyleColor();
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", rp.c_str());
-            ImGui::SameLine(avail_w - 22.0f);
+            ImGui::SameLine(avail_w - 22.0f * us);
             if (ImGui::SmallButton("x")) remove_idx = (int)i;
             ImGui::PopID();
         }

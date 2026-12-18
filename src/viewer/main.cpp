@@ -806,6 +806,10 @@ int main(int argc, char **argv) {
             fflush(stdout); fflush(stderr);
             return r;
         }
+        if (!strcmp(argv[1], "--version") || !strcmp(argv[1], "-v")) {
+            printf("ManagerC %s\n", viewer_app_version());
+            return 0;
+        }
     }
 
     ViewBench bench;
@@ -837,11 +841,39 @@ int main(int argc, char **argv) {
     BgIndexer bg_indexer;
     bg_indexer.pool = work_pool;
     viewer_load_recents(st);
+    if (!headless_check && !script_path) {
+        viewer_load_app_state(st);
+    }
+    viewer_updater_init(work_pool, argv[0], !headless_check && !script_path);
 
     bool loaded_initial = false;
+    bool from_auto_reopen = false;
     std::string initial_target;
     if (path) {
         initial_target = path;
+    } else if (!headless_check && !script_path) {
+        std::error_code ec;
+        if (!st.last_project.empty() && fs::exists(st.last_project, ec)) {
+            initial_target = st.last_project;
+            from_auto_reopen = true;
+        }
+        if (initial_target.empty()) {
+            for (const auto &rp : st.recent_paths) {
+                ec.clear();
+                if (!rp.empty() && fs::exists(rp, ec)) {
+                    initial_target = rp;
+                    from_auto_reopen = true;
+                    break;
+                }
+            }
+        }
+        if (initial_target.empty()) {
+            ec.clear();
+            if (fs::exists("codebase_index.mcidx", ec)) {
+                initial_target = "codebase_index.mcidx";
+                from_auto_reopen = true;
+            }
+        }
     } else {
         std::error_code ec;
         if (fs::exists("codebase_index.mcidx", ec)) {
@@ -855,9 +887,10 @@ int main(int argc, char **argv) {
         if (!open_project_or_index(st, argv[0], initial_target, use_bg, false, nullptr, 0.0f, 0.0f,
                                    !headless_check && !script_path, load_err)) {
             fprintf(stderr, "viewer: %s\n", load_err.c_str());
-            return 1;
+            if (!from_auto_reopen) return 1;
+        } else {
+            loaded_initial = true;
         }
-        loaded_initial = true;
     }
 
     if (headless_check) {
@@ -1164,7 +1197,8 @@ int main(int argc, char **argv) {
         bool need_active = first_frame || script_path != nullptr ||
                            st.cam.easing || st.bg_indexing || st.git_history.loading ||
                            st.async_relayout_needed || st.reindex_requested ||
-                           !st.pending_open_path.empty() ||
+                           !st.pending_open_path.empty() || st.open_dialog_refocus ||
+                           viewer_updater_is_active() ||
                            (st.timeline.open && (st.timeline.playing || st.timeline.animating || st.timeline.node_deltas_loading)) ||
                            (st.status_time > 0.0 && ImGui::GetTime() - st.status_time < 4.5) ||
                            idle_frames < 4;
@@ -1178,7 +1212,8 @@ int main(int argc, char **argv) {
             } else {
                 /* Periodic wakeup (4 Hz) to drain any non-WorkPool async completions (e.g. git_history). */
                 work_pool_drain_ui(work_pool);
-                if (!st.bg_indexing && !st.async_relayout_needed && !st.git_history.loading) {
+                if (!st.bg_indexing && !st.async_relayout_needed && !st.git_history.loading &&
+                    !viewer_updater_is_active()) {
                     continue;
                 }
             }
@@ -1424,6 +1459,9 @@ int main(int argc, char **argv) {
         viewer_draw_open_dialog(st);
         viewer_draw_command_palette(st, canvas_w, canvas_h);
         viewer_draw_note_popup(st);
+        viewer_updater_tick(st);
+        viewer_updater_draw_modal(st);
+        if (st.quit_requested) running = false;
 
         /* Non-blocking background indexing & layout progress overlay */
         if (st.bg_indexing) {
@@ -1818,6 +1856,8 @@ int main(int argc, char **argv) {
                 } else if (cmd == "sdf") {
                     int v = 1; iss >> v;
                     st.use_sdf_rects = (v != 0);
+                } else if (cmd == "check_updates") {
+                    viewer_updater_check(true);
                 } else if (cmd == "quit") {
                     running = false;
                 }
@@ -1841,6 +1881,9 @@ int main(int argc, char **argv) {
     }
     if (spikes) fclose(spikes);
     if (bench.csv) { fclose(bench.csv); exit_code = 1; }
+    if (!script_path && !headless_check) {
+        viewer_save_app_state(st);
+    }
 
     work_pool_shutdown(work_pool);
     viewer_stop_git_history();
@@ -1853,5 +1896,6 @@ int main(int argc, char **argv) {
     SDL_Quit();
     core_free(&st.idx);
     mc_prof_shutdown();
+    viewer_updater_relaunch_if_ready();
     return exit_code;
 }

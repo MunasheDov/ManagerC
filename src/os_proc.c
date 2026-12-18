@@ -393,6 +393,39 @@ int os_proc_run_lines(const char *const *argv, const OsProcOpts *opts,
     return 1;
 }
 
+int os_proc_launch_detached(const char *const *argv, const char *raw_win_cmdline, const char *cwd) {
+    char *cmdline = NULL;
+    if (raw_win_cmdline && raw_win_cmdline[0]) {
+        size_t n = strlen(raw_win_cmdline) + 1;
+        cmdline = (char *)malloc(n);
+        if (!cmdline) return 0;
+        memcpy(cmdline, raw_win_cmdline, n);
+    } else {
+        if (!argv || !argv[0]) return 0;
+        cmdline = build_cmdline(argv);
+        if (!cmdline) return 0;
+    }
+
+    STARTUPINFOA si;
+    memset(&si, 0, sizeof(si));
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi;
+    memset(&pi, 0, sizeof(pi));
+
+    const char *dir = (cwd && cwd[0]) ? cwd : NULL;
+    DWORD flags = CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB;
+    BOOL ok = CreateProcessA(NULL, cmdline, NULL, NULL, FALSE, flags, NULL, dir, &si, &pi);
+    if (!ok) {
+        /* Some job objects forbid CREATE_BREAKAWAY_FROM_JOB; retry without it. */
+        ok = CreateProcessA(NULL, cmdline, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, dir, &si, &pi);
+    }
+    free(cmdline);
+    if (!ok) return 0;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return 1;
+}
+
 #else /* POSIX / Linux */
 
 #include <errno.h>
@@ -652,6 +685,34 @@ int os_proc_run_lines(const char *const *argv, const OsProcOpts *opts,
     close(rfd);
     int rc = reap_child(pid, killed);
     if (out_exit_code) *out_exit_code = rc;
+    return 1;
+}
+
+int os_proc_launch_detached(const char *const *argv, const char *raw_win_cmdline, const char *cwd) {
+    (void)raw_win_cmdline;
+    if (!argv || !argv[0]) return 0;
+    pid_t pid = fork();
+    if (pid < 0) return 0;
+    if (pid == 0) {
+        setsid();
+        pid_t gpid = fork();
+        if (gpid < 0) _exit(127);
+        if (gpid > 0) _exit(0);
+        if (cwd && cwd[0]) {
+            if (chdir(cwd) != 0) { /* ignore, continue in inherited cwd */ }
+        }
+        int devnull = open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+            dup2(devnull, STDIN_FILENO);
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            if (devnull > 2) close(devnull);
+        }
+        execvp(argv[0], (char *const *)argv);
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     return 1;
 }
 

@@ -74,6 +74,7 @@ IMGUI_INC := -Ithird_party/imgui -Ithird_party/imgui/backends -Ithird_party/imgu
 HOST_CC ?= $(if $(filter Windows_NT,$(OS)),gcc,cc)
 HOST_EXE := $(if $(filter Windows_NT,$(OS)),.exe,)
 TESTBIN := $(BUILD)/test
+MC_VERSION ?= $(shell git describe --tags --match "v*" --always --dirty 2>/dev/null || echo dev)
 
 CORE_OBJ := $(BUILD)/core.o $(BUILD)/mc_prof.o $(BUILD)/mc_diag.o $(BUILD)/os_proc.o
 CLI_OBJ  := $(BUILD)/introspect.o $(BUILD)/mc_dump.o $(BUILD)/diff_contracts.o $(BUILD)/mc_prof_dump.o
@@ -89,7 +90,7 @@ IMGUI_SRCS := third_party/imgui/imgui.cpp \
               third_party/imgui/backends/imgui_impl_sdl2.cpp \
               third_party/imgui/backends/imgui_impl_opengl3.cpp
 IMGUI_OBJ  := $(patsubst third_party/imgui/%.cpp,$(BUILD)/imgui/%.o,$(IMGUI_SRCS))
-VIEWER_SRCS := src/viewer/main.cpp src/viewer/graph_layout.cpp src/viewer/canvas.cpp src/viewer/panels.cpp src/viewer/pins.cpp src/viewer/targets.cpp src/viewer/file_dialog.cpp src/viewer/command_palette.cpp src/viewer/git_diff.cpp src/viewer/git_history.cpp src/viewer/sdf_renderer.cpp src/viewer/work_pool.cpp
+VIEWER_SRCS := src/viewer/main.cpp src/viewer/graph_layout.cpp src/viewer/canvas.cpp src/viewer/panels.cpp src/viewer/pins.cpp src/viewer/targets.cpp src/viewer/file_dialog.cpp src/viewer/command_palette.cpp src/viewer/git_diff.cpp src/viewer/git_history.cpp src/viewer/sdf_renderer.cpp src/viewer/work_pool.cpp src/viewer/updater.cpp
 VIEWER_OBJ  := $(patsubst src/viewer/%.cpp,$(BUILD)/viewer/%.o,$(VIEWER_SRCS)) $(BUILD)/viewer/embedded_fonts.o
 ifeq ($(TARGET),win64)
 VIEWER_OBJ  += $(BUILD)/viewer/managerc_res.o
@@ -158,6 +159,10 @@ endif
 $(BUILD)/imgui/%.o: third_party/imgui/%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -w $(IMGUI_INC) $(SDL_CFLAGS) $(FT_CFLAGS) -MMD -MP -c $< -o $@
+
+$(BUILD)/viewer/updater.o: src/viewer/updater.cpp src/viewer/viewer_state.h src/viewer/work_pool.h include/os_proc.h
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -DMC_VERSION="\"$(MC_VERSION)\"" $(INC) $(IMGUI_INC) $(SDL_CFLAGS) $(FT_CFLAGS) -MMD -MP -c $< -o $@
 
 $(BUILD)/viewer/%.o: src/viewer/%.cpp src/viewer/viewer_state.h src/viewer/git_history.h include/core.h include/schema.h include/mc_prof.h include/mc_cli.h
 	@mkdir -p $(dir $@)

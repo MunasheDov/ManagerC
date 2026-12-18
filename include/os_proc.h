@@ -53,6 +53,12 @@ typedef void (*OsProcLineFn)(const char *line, size_t len, void *ctx);
 int os_proc_run_lines(const char *const *argv, const OsProcOpts *opts,
                       OsProcLineFn on_line, void *ctx, int *out_exit_code);
 
+/* Launch a detached background process that outlives this process (e.g. post-update relaunch).
+   On Windows, if raw_win_cmdline is non-NULL, it is passed directly to CreateProcessA; otherwise
+   argv[] is quoted. On POSIX, argv[] is execvp'd in a new session (double-fork + setsid).
+   Returns 1 on launch, 0 on failure. */
+int os_proc_launch_detached(const char *const *argv, const char *raw_win_cmdline, const char *cwd);
+
 #ifdef __cplusplus
 }
 #endif

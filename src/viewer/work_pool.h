@@ -44,7 +44,8 @@ enum WorkLane {
     WORK_LANE_GITHIST = 2, /* git log history */
     WORK_LANE_GITDIFF = 3, /* git diff / status */
     WORK_LANE_BLAME   = 4, /* per-file git blame */
-    WORK_LANE_COUNT   = 5
+    WORK_LANE_UPDATE  = 5, /* GitHub Releases auto-updater (curl check/download) */
+    WORK_LANE_COUNT   = 6
 };
 
 #endif /* MANAGERC_WORK_POOL_H */

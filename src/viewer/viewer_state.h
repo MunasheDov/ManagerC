@@ -474,7 +474,9 @@ struct ViewerState {
     std::vector<PathEntry> open_dialog_cached_ents;
 
     std::vector<std::string> recent_paths;
+    std::string last_project;               /* persisted in state.ini; reopened on launch */
     std::string pending_open_path;          /* set by dialog/recents, handled in main loop */
+    bool quit_requested = false;            /* e.g. auto-updater ready to relaunch */
 };
 
 /* graph_layout.cpp */
@@ -518,13 +520,28 @@ void viewer_discover_targets(ViewerState &st);
 bool viewer_node_in_active_target(const ViewerState &st, int node_idx);
 bool viewer_container_in_active_target(const ViewerState &st, const ContainerBox &c);
 
-/* file_dialog.cpp (Prospero / raddbg-style path picker + recent projects) */
+/* file_dialog.cpp (Prospero / raddbg-style path picker + recent projects + state.ini) */
+std::string viewer_config_dir();
 void viewer_load_recents(ViewerState &st);
 void viewer_save_recents(const ViewerState &st);
 void viewer_add_recent(ViewerState &st, const std::string &path);
 void viewer_remove_recent(ViewerState &st, size_t idx);
+void viewer_load_app_state(ViewerState &st);
+void viewer_save_app_state(const ViewerState &st);
 void viewer_request_open_dialog(ViewerState &st, const std::string &initial_path = "");
 void viewer_draw_open_dialog(ViewerState &st);
+
+/* updater.cpp (Prospero-style curl self-updater against GitHub Releases) */
+struct WorkPool;
+void viewer_updater_init(WorkPool *pool, const char *argv0, bool allow_auto_check);
+void viewer_updater_check(bool manual);
+bool viewer_updater_is_active();
+bool viewer_updater_has_offer();
+const char *viewer_updater_offer_tag();
+void viewer_updater_tick(ViewerState &st);
+void viewer_updater_draw_modal(ViewerState &st);
+void viewer_updater_relaunch_if_ready();
+const char *viewer_app_version();
 
 /* command_palette.cpp (Prospero Ctrl+K / raddbg-inspired command & symbol palette) */
 void viewer_request_command_palette(ViewerState &st, const char *initial_query = "");

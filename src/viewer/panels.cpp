@@ -765,6 +765,27 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
         st.status_msg = ok ? "Saved pins.mcpin" : "Failed to save pins.mcpin";
         st.status_time = ImGui::GetTime();
     }
+    {
+        char upd_lbl[48];
+        bool has_offer = viewer_updater_has_offer();
+        if (has_offer) {
+            snprintf(upd_lbl, sizeof(upd_lbl), "Update %s", viewer_updater_offer_tag());
+        } else {
+            snprintf(upd_lbl, sizeof(upd_lbl), "Update");
+        }
+        flow_item(btn_w(upd_lbl));
+        if (has_offer) {
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.18f, 0.52f, 0.34f, 1.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.24f, 0.62f, 0.42f, 1.0f));
+        }
+        if (ImGui::SmallButton(upd_lbl)) {
+            viewer_updater_check(true);
+        }
+        if (has_offer) ImGui::PopStyleColor(2);
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetTooltip("ManagerC %s — Check for updates", viewer_app_version());
+        }
+    }
 
     /* Row 3 (optional): Codepath controls + Path breadcrumbs + Pins (auto-wrapping) */
     if (has_bar3) {

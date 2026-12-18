@@ -27,11 +27,14 @@ jobs:
             gcc g++ make pkg-config libsdl2-dev libfreetype-dev libgl-dev libclang1-14 binutils
 
       - name: Build and verify Linux binary
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          make -j"$(nproc)" CC=gcc CXX=g++ all
-          make -j"$(nproc)" CC=gcc CXX=g++ check
+          make -j"$(nproc)" CC=gcc CXX=g++ MC_VERSION="${TAG}" all
+          ./bin/ManagerC --version
+          make -j"$(nproc)" CC=gcc CXX=g++ MC_VERSION="${TAG}" check
 
-      - name: Package Linux release archive
+      - name: Package Linux release archive and raw updater binary
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
@@ -39,14 +42,17 @@ jobs:
           mkdir -p "${STAGE}"
           cp bin/ManagerC "${STAGE}/"
           strip --strip-unneeded "${STAGE}/ManagerC"
+          cp "${STAGE}/ManagerC" "ManagerC-linux-x86_64"
           cp LICENSE docs/BUILD.md "${STAGE}/"
           tar -czf "${STAGE}.tar.gz" "${STAGE}"
-          ls -lh "${STAGE}/ManagerC" "${STAGE}.tar.gz"
+          ls -lh "ManagerC-linux-x86_64" "${STAGE}.tar.gz"
 
       - uses: actions/upload-artifact@v4
         with:
           name: release-linux-x86_64
-          path: ManagerC-*-linux-x86_64.tar.gz
+          path: |
+            ManagerC-*-linux-x86_64.tar.gz
+            ManagerC-linux-x86_64
 
   build-win64:
     runs-on: ubuntu-22.04
@@ -60,27 +66,32 @@ jobs:
             g++-mingw-w64-x86-64-posix p7zip-full zip curl make
 
       - name: Cross-compile self-contained Win64 bundle
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          make -j"$(nproc)" win
+          make -j"$(nproc)" MC_VERSION="${TAG}" win
           ls -lh bin/win64
 
-      - name: Package Win64 release archive
+      - name: Package Win64 release archive and raw updater exe
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           STAGE="ManagerC-${TAG}-win64"
           mkdir -p "${STAGE}"
           cp bin/win64/ManagerC.exe bin/win64/*.dll "${STAGE}/"
+          cp bin/win64/ManagerC.exe "ManagerC.exe"
           cp -r bin/win64/lib "${STAGE}/"
           rm -f "${STAGE}/lib/clang/.copied"
           cp LICENSE docs/BUILD.md "${STAGE}/"
           zip -rq "${STAGE}.zip" "${STAGE}"
-          ls -lh "${STAGE}/ManagerC.exe" "${STAGE}.zip"
+          ls -lh "ManagerC.exe" "${STAGE}.zip"
 
       - uses: actions/upload-artifact@v4
         with:
           name: release-win64
-          path: ManagerC-*-win64.zip
+          path: |
+            ManagerC-*-win64.zip
+            ManagerC.exe
 
   test-win64:
     needs: build-win64
@@ -102,6 +113,8 @@ jobs:
           New-Item -ItemType Directory -Force -Path test_out | Out-Null
 
           $env:MC_NO_CACHE = "1"
+          & "$bin\ManagerC.exe" --version | Out-Host
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$bin\ManagerC.exe" --introspect --dir samples/packet_demo --out test_out/packet_demo.mcidx
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$bin\ManagerC.exe" --dump test_out/packet_demo.mcidx | Select-Object -First 25
@@ -120,6 +133,10 @@ jobs:
     needs: [build-linux, test-win64]
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - uses: actions/download-artifact@v4
         with:
           path: release-assets
@@ -130,14 +147,32 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          cd release-assets
-          sha256sum ManagerC-* > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" ManagerC-* SHA256SUMS.txt --repo "${GITHUB_REPOSITORY}" --clobber
+          prev=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)
+          if [ -n "$prev" ]; then
+            changelog=$(git log --no-merges --pretty=format:"- %s (%h)" "${prev}..${TAG}" | head -n 40)
           else
-            gh release create "${TAG}" ManagerC-* SHA256SUMS.txt \
+            changelog=$(git log --no-merges -n 15 --pretty=format:"- %s (%h)" "${TAG}")
+          fi
+
+          cd release-assets
+          sha256sum ManagerC* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          cat > /tmp/release_notes.md <<EOF
+          ### Downloads
+          - **Windows (x64):** \`ManagerC-${TAG}-win64.zip\` — single executable \`ManagerC.exe\` + third-party runtime DLLs (\`SDL2.dll\`, \`libclang.dll\`, Clang built-in headers). Requires OpenGL 3.3+ and Microsoft Visual C++ 2015–2022 Redistributable (x64) for C/C++ indexing; optional \`git.exe\` in \`PATH\` for Timeline/Heatmap/Diff views.
+          - **Linux (x86_64, glibc 2.35+ / Ubuntu 22.04+):** \`ManagerC-${TAG}-linux-x86_64.tar.gz\` — single \`ManagerC\` executable. Requires \`libsdl2-2.0-0\`, \`libfreetype6\`, OpenGL 3.3+, and optional \`libclang1-14\` (loaded dynamically only when indexing C/C++ codebases).
+          - **Auto-updater raw binaries:** \`ManagerC.exe\` and \`ManagerC-linux-x86_64\` (verified against \`SHA256SUMS.txt\`).
+          EOF
+          if [ -n "$changelog" ]; then
+            printf '\n### Changes\n%s\n' "$changelog" >> /tmp/release_notes.md
+          fi
+
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" ManagerC* SHA256SUMS.txt --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            gh release create "${TAG}" ManagerC* SHA256SUMS.txt \
               --repo "${GITHUB_REPOSITORY}" \
               --title "ManagerC ${TAG}" \
-              --notes $'### Downloads\n- **Windows (x64):** `ManagerC-'"${TAG}"$'-win64.zip` — single executable `ManagerC.exe` + third-party runtime DLLs (`SDL2.dll`, `libclang.dll`, Clang built-in headers). Requires OpenGL 3.3+ and Microsoft Visual C++ 2015–2022 Redistributable (x64) for C/C++ indexing; optional `git.exe` in `PATH` for Timeline/Heatmap/Diff views.\n- **Linux (x86_64, glibc 2.35+ / Ubuntu 22.04+):** `ManagerC-'"${TAG}"$'-linux-x86_64.tar.gz` — single `ManagerC` executable. Requires `libsdl2-2.0-0`, `libfreetype6`, OpenGL 3.3+, and optional `libclang1-14` (loaded dynamically only when indexing C/C++ codebases).\n'
+              --notes-file /tmp/release_notes.md
           fi
