@@ -1,7 +1,8 @@
 /*
- * core.c — Marshall load/write of codebase_index.marshal + prompt packing.
- * See include/schema.h for the on-disk contract and include/core.h.
+ * core.c — Native binary index/diff/pins I/O (MCIDX/MCDIF/MCPIN),
+ *          shared project scanner helpers, prompt packing, and mmap I/O.
  */
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,209 +19,169 @@
 #include <sys/stat.h>
 #endif
 #include "core.h"
-#include "marshal.h"
 
-#define CHK(cond, msg) do { if (!(cond)) { if (errmsg && ecap) snprintf(errmsg, ecap, "%s", (msg)); goto fail; } } while (0)
-#define CHKRC(rc, msg) do { MarshalAccessReturnCode _rc = (rc); if (_rc != MARSHAL_ARC_SUCCESS && _rc != MARSHAL_ARC_SUCCESS_CREATED) { if (errmsg && ecap) snprintf(errmsg, ecap, "%s (marshal rc=%d)", (msg), (int)_rc); goto fail; } } while (0)
-#define SET_TEXT(h, id, idx, field, val) CHKRC(marshal_text_index_set((h), (id), (idx), (char *)(field), (char *)(val)), field)
-
-/** v1/v2 store only uint32 scalars and fixed text. Share the wire widths
- * between the writer and reader; native text buffers can be wider. */
-typedef struct {
-    char *name;
-    size_t offset, capacity;
-    uint32_t vector;
-} Column;
-#define COL(T, field, n) {#field, offsetof(T, field), sizeof(((T *)0)->field), n}
-#define COLUMNS(k) k##_cols, (sizeof k##_cols / sizeof *k##_cols)
-static const Column file_cols[] = {
-    COL(FileRow, sid, 256),
-    COL(FileRow, path, 256),
-    COL(FileRow, is_header, 1),
-    COL(FileRow, tu_count, 1),
-    COL(FileRow, cluster, 1),
-};
-static const Column struct_cols[] = {
-    COL(StructRow, sid, 256),
-    COL(StructRow, name, 128),
-    COL(StructRow, file_sid, 256),
-    COL(StructRow, file_idx, 1),
-    COL(StructRow, line, 1),
-    COL(StructRow, col, 1),
-    COL(StructRow, is_public, 1),
-    COL(StructRow, is_opaque, 1),
-    COL(StructRow, size_bytes, 1),
-    COL(StructRow, align_bytes, 1),
-    COL(StructRow, field_count, 1),
-    COL(StructRow, field_start, 1),
-};
-static const Column field_cols[] = {
-    COL(FieldRow, sid, 256),
-    COL(FieldRow, name, 128),
-    COL(FieldRow, type_spelling, 128),
-    COL(FieldRow, offset, 1),
-    COL(FieldRow, size_bytes, 1),
-    COL(FieldRow, is_bitfield, 1),
-    COL(FieldRow, bitfield_width, 1),
-};
-static const Column func_cols[] = {
-    COL(FuncRow, sid, 256),
-    COL(FuncRow, name, 128),
-    COL(FuncRow, file_sid, 256),
-    COL(FuncRow, file_idx, 1),
-    COL(FuncRow, line, 1),
-    COL(FuncRow, col, 1),
-    COL(FuncRow, end_line, 1),
-    COL(FuncRow, is_public, 1),
-    COL(FuncRow, is_static, 1),
-    COL(FuncRow, is_definition, 1),
-    COL(FuncRow, return_spelling, 128),
-    COL(FuncRow, signature, 256),
-    COL(FuncRow, src_start, 1),
-    COL(FuncRow, src_count, 1),
-};
-static const Column edge_cols[] = {
-    COL(EdgeRow, sid, 256),
-    COL(EdgeRow, kind, 1),
-    COL(EdgeRow, from_fn, 1),
-    COL(EdgeRow, to_fn, 1),
-    COL(EdgeRow, struct_idx, 1),
-    COL(EdgeRow, field_idx, 1),
-    COL(EdgeRow, line, 1),
-    COL(EdgeRow, col, 1),
-    COL(EdgeRow, target_name, 128),
-};
-static const Column src_cols[] = {
-    COL(SourceRow, sid, 256),
-    COL(SourceRow, fn_idx, 1),
-    COL(SourceRow, kind, 1),
-    COL(SourceRow, line, 1),
-    COL(SourceRow, col, 1),
-    COL(SourceRow, in_loop, 1),
-    COL(SourceRow, in_branch, 1),
-    COL(SourceRow, grouped_count, 1),
-    COL(SourceRow, text, 256),
-};
-static const Column cluster_cols[] = {
-    COL(ClusterRow, sid, 256),
-    COL(ClusterRow, name, 128),
-    COL(ClusterRow, file_count, 1),
-    COL(ClusterRow, internal_weight, 1),
-    COL(ClusterRow, external_weight, 1),
-    COL(ClusterRow, modularity_x1000, 1),
-};
-
-static MarshalTypeID row_type(MarshalHandleHeader *h, char *name, const Column *cols, size_t n) {
-    MarshalStructMember m[16] = {0};
-    if (n > sizeof m / sizeof *m) return 0;
-    for (size_t j = 0; j < n; j++) {
-        m[j].name = cols[j].name;
-        m[j].vector = cols[j].vector;
-        m[j].type = m[j].vector == 1 ? MARSHAL_TYPE_UINT32 : MARSHAL_TYPE_TEXT;
-    }
-    return marshal_struct_allocate(h, name, "ManagerC index row", 0, n, m);
-}
-
-/** Bind fields once per table. Never cast packed bytes to possibly unaligned C rows. */
-static void *read_rows(MarshalHandleHeader *h, char *name, uint32_t count,
-                       size_t stride, const Column *cols, size_t n, int bulk) {
-    MarshalAccessReturnCode rc;
-    MarshalAllocationID id = marshal_pointer_root_get(h, name, &rc);
-    if (rc != MARSHAL_ARC_SUCCESS || !id || n > 16) return NULL;
-    size_t bytes, offsets[16];
-    MarshalTypeID type;
-    const uint8 *src = marshal_allocation_get(h, id, &bytes, &type, NULL, NULL);
-    if (!src || !MARSHAL_TYPE_IS_STRUCT(type)) return NULL;
-    size_t width = marshal_type_sizeof(h, type);
-    if (!width || bytes % width || bytes / width != count) return NULL;
-    const uint32_t one = 1;
-    int direct = bulk && *(const uint8 *)&one && width == stride;
-    for (size_t j = 0; j < n; j++) {
-        const Column *c = cols + j;
-        MarshalTypeID kind;
-        uint32_t vector;
-        if (!marshal_struct_member_lookup_by_name(h, type, c->name, &kind, NULL, &vector,
-                                                 NULL, NULL, NULL, &offsets[j], NULL)) return NULL;
-        size_t size = c->vector == 1 ? 4 : c->vector;
-        if (kind != (c->vector == 1 ? MARSHAL_TYPE_UINT32 : MARSHAL_TYPE_TEXT) ||
-            vector != c->vector || size > c->capacity || size > width || offsets[j] > width - size)
-            return NULL;
-        if (offsets[j] != c->offset || size != c->capacity) direct = 0;
-    }
-    uint8 *dst = calloc(count, stride);
-    if (!dst) return NULL;
-    if (direct) memcpy(dst, src, bytes);
-    for (uint32_t i = 0; i < count; i++, src += width) {
-        for (size_t j = 0; j < n; j++) {
-            const Column *c = cols + j;
-            const uint8 *p = src + offsets[j];
-            uint8 *q = dst + i * stride + c->offset;
-            if (c->vector != 1) {
-                const uint8 *end = memchr(p, 0, c->vector);
-                if (!end) { free(dst); return NULL; }
-                if (!direct) memcpy(q, p, end - p);
-            } else if (!direct) {
-                uint32_t value = p[0] | (uint32_t)p[1]<<8 | (uint32_t)p[2]<<16 | (uint32_t)p[3]<<24;
-                memcpy(q, &value, sizeof value);
-            }
-        }
-    }
-    return dst;
-}
-
-/** Keep the map local. Completed indexes own every row even after a file replacement. */
-static int load_index(const char *path, CodebaseIndex *out, char *errmsg, size_t ecap, int graph) {
-    McMappedFile map = {0};
-    MarshalHandleHeader header = {0};
-    int ok = 0;
-    memset(out, 0, sizeof(*out));
-    CHK(mc_mmap_open(path, &map) && map.size, "cannot map marshal file");
-    MarshalHandleHeader *h = marshal_handle_create_static(&header, (uint8 *)map.data, map.size, MARSHAL_VL_VERIFY);
-    CHK(h, "invalid marshal file");
-    MarshalAccessReturnCode rc;
-    uint32_t version = marshal_uint32_root_get(h, "version", 0, &rc);
-    CHK(rc == MARSHAL_ARC_SUCCESS && version >= INDEX_VERSION_MIN && version <= INDEX_VERSION,
-        "bad or unsupported index version");
-    out->generated_at = marshal_uint32_root_get(h, "generated_at", 0, &rc);
-    CHK(rc == MARSHAL_ARC_SUCCESS, "missing generated_at");
-#define LOAD(k, key, rows, count, T) do { \
-    out->count = marshal_uint32_root_get(h, #count, 0, &rc); \
-    CHK(rc == MARSHAL_ARC_SUCCESS, "missing " #count); \
-    if (out->count) { \
-        size_t skip = version == 1 && k##_cols == &file_cols[0]; \
-        out->rows = read_rows(h, #key, out->count, sizeof(T), COLUMNS(k) - skip, graph); \
-        CHK(out->rows, "invalid or unavailable " #key); \
+#define CHK(cond, msg) do { \
+    if (!(cond)) { \
+        if (errmsg && ecap) snprintf(errmsg, ecap, "%s", (msg)); \
+        goto fail; \
     } \
 } while (0)
-    LOAD(file, files, files, file_count, FileRow);
-    LOAD(struct, structs, structs, struct_count, StructRow);
-    LOAD(field, fields, fields, field_count, FieldRow);
-    LOAD(func, functions, funcs, function_count, FuncRow);
-    LOAD(edge, edges, edges, edge_count, EdgeRow);
-    if (!graph) LOAD(src, sources, sources, source_count, SourceRow);
-    if (version >= 2) LOAD(cluster, clusters, clusters, cluster_count, ClusterRow);
-#undef LOAD
-    if (version == 1)
-        for (uint32_t i = 0; i < out->file_count; i++) out->files[i].cluster = INDEX_INVALID_IDX;
-    if (graph)
-        for (uint32_t i = 0; i < out->function_count; i++) out->funcs[i].src_start = out->funcs[i].src_count = 0;
-    ok = 1;
-fail:
-    mc_mmap_close(&map);
-    if (!ok) core_free(out);
-    return ok;
+
+/* ------------------------------------------------------------------ */
+/* Little-endian encoding & growable byte/string buffers               */
+/* ------------------------------------------------------------------ */
+
+static inline void put_u32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
 }
 
-int core_load_graph(const char *path, CodebaseIndex *out, char *errmsg, size_t ecap) {
-    return load_index(path, out, errmsg, ecap, 1);
+static inline void put_u64(uint8_t *p, uint64_t v) {
+    put_u32(p, (uint32_t)(v & 0xFFFFFFFFu));
+    put_u32(p + 4, (uint32_t)(v >> 32));
 }
 
-int core_load_index(const char *path, CodebaseIndex *out, char *errmsg, size_t ecap) {
-    return load_index(path, out, errmsg, ecap, 0);
+static inline uint32_t get_u32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-/** Replacing the name rather than truncating the file protects active readers. */
-static int publish_index(MarshalHandleHeader *h, const char *path) {
+static inline uint64_t get_u64(const uint8_t *p) {
+    return (uint64_t)get_u32(p) | ((uint64_t)get_u32(p + 4) << 32);
+}
+
+typedef struct {
+    uint8_t *data;
+    size_t   len;
+    size_t   cap;
+    int      oom;
+} ByteBuf;
+
+static int bb_reserve(ByteBuf *b, size_t extra) {
+    if (b->oom) return 0;
+    if (extra > SIZE_MAX - b->len) { b->oom = 1; return 0; }
+    size_t need = b->len + extra;
+    if (need <= b->cap) return 1;
+    size_t nc = b->cap ? b->cap : 4096;
+    while (nc < need) {
+        if (nc > SIZE_MAX / 2) { nc = need; break; }
+        nc *= 2;
+    }
+    uint8_t *p = (uint8_t *)realloc(b->data, nc);
+    if (!p) { b->oom = 1; return 0; }
+    b->data = p;
+    b->cap = nc;
+    return 1;
+}
+
+static void bb_u32(ByteBuf *b, uint32_t v) {
+    if (!bb_reserve(b, 4)) return;
+    put_u32(b->data + b->len, v);
+    b->len += 4;
+}
+
+static void bb_bytes(ByteBuf *b, const void *src, size_t n) {
+    if (!n || !bb_reserve(b, n)) return;
+    memcpy(b->data + b->len, src, n);
+    b->len += n;
+}
+
+/* Deduplicating NUL-terminated string pool (offset 0 is always ""). */
+typedef struct {
+    ByteBuf   buf;
+    uint32_t *slots; /* hash table storing (offset + 1); 0 = empty */
+    uint32_t  mask;
+    uint32_t  count;
+} StrPool;
+
+static uint32_t fnv1a_mem(const char *s, size_t n) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint8_t)s[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static int sp_init(StrPool *sp) {
+    memset(sp, 0, sizeof(*sp));
+    if (!bb_reserve(&sp->buf, 1024)) return 0;
+    sp->buf.data[sp->buf.len++] = '\0'; /* offset 0 = "" */
+    uint32_t cap = 1024;
+    sp->slots = (uint32_t *)calloc(cap, sizeof(uint32_t));
+    if (!sp->slots) { free(sp->buf.data); sp->buf.data = NULL; return 0; }
+    sp->mask = cap - 1;
+    return 1;
+}
+
+static void sp_free(StrPool *sp) {
+    free(sp->buf.data);
+    free(sp->slots);
+    memset(sp, 0, sizeof(*sp));
+}
+
+static int sp_grow(StrPool *sp) {
+    uint32_t ncap = (sp->mask + 1) * 2;
+    uint32_t *ns = (uint32_t *)calloc(ncap, sizeof(uint32_t));
+    if (!ns) { sp->buf.oom = 1; return 0; }
+    uint32_t nmask = ncap - 1;
+    for (uint32_t i = 0; i <= sp->mask; i++) {
+        uint32_t v = sp->slots[i];
+        if (!v) continue;
+        uint32_t off = v - 1;
+        const char *s = (const char *)sp->buf.data + off;
+        uint32_t idx = fnv1a_mem(s, strlen(s)) & nmask;
+        while (ns[idx]) idx = (idx + 1) & nmask;
+        ns[idx] = v;
+    }
+    free(sp->slots);
+    sp->slots = ns;
+    sp->mask = nmask;
+    return 1;
+}
+
+static uint32_t sp_intern(StrPool *sp, const char *s) {
+    if (!s || !s[0] || sp->buf.oom) return 0;
+    size_t n = strlen(s);
+    if ((sp->count + 1) * 10 >= (sp->mask + 1) * 7) {
+        if (!sp_grow(sp)) return 0;
+    }
+    uint32_t h = fnv1a_mem(s, n);
+    uint32_t idx = h & sp->mask;
+    while (sp->slots[idx]) {
+        uint32_t off = sp->slots[idx] - 1;
+        const char *cand = (const char *)sp->buf.data + off;
+        if (memcmp(cand, s, n + 1) == 0) return off;
+        idx = (idx + 1) & sp->mask;
+    }
+    if (sp->buf.len > UINT32_MAX - n - 1) { sp->buf.oom = 1; return 0; }
+    uint32_t off = (uint32_t)sp->buf.len;
+    bb_bytes(&sp->buf, s, n + 1);
+    if (sp->buf.oom) return 0;
+    sp->slots[idx] = off + 1;
+    sp->count++;
+    return off;
+}
+
+static int read_pool_str(const uint8_t *pool, size_t pool_size, uint32_t off,
+                         char *dst, size_t dst_cap) {
+    if (!dst || !dst_cap) return 0;
+    if (off >= pool_size) return 0;
+    const uint8_t *p = pool + off;
+    size_t avail = pool_size - off;
+    const uint8_t *nul = (const uint8_t *)memchr(p, 0, avail);
+    if (!nul) return 0;
+    size_t len = (size_t)(nul - p);
+    if (len >= dst_cap) len = dst_cap - 1;
+    if (len > 0) memcpy(dst, p, len);
+    dst[len] = '\0';
+    return 1;
+}
+
+/* Atomic file publish: write temp file, close, then replace destination. */
+static int publish_file(const char *path, const void *buf, size_t len) {
 #ifdef _WIN32
     static volatile LONG s_seq = 0;
     LONG seq = InterlockedIncrement(&s_seq);
@@ -229,7 +190,7 @@ static int publish_index(MarshalHandleHeader *h, const char *path) {
     if (!tmp) return 0;
     snprintf(tmp, n, "%s.%lu.%ld.tmp", path, (unsigned long)GetCurrentProcessId(), (long)seq);
     FILE *f = fopen(tmp, "wb");
-    int ok = f && marshal_handle_write_to_handle(h, f);
+    int ok = f && (len == 0 || fwrite(buf, 1, len, f) == len);
     if (f && fclose(f) != 0) ok = 0;
     if (ok) {
         ok = 0;
@@ -247,186 +208,614 @@ static int publish_index(MarshalHandleHeader *h, const char *path) {
     free(tmp);
     return ok;
 #else
-    size_t n = strlen(path) + sizeof ".XXXXXX";
-    char *tmp = malloc(n);
+    size_t n = strlen(path) + sizeof(".XXXXXX");
+    char *tmp = (char *)malloc(n);
     if (!tmp) return 0;
     snprintf(tmp, n, "%s.XXXXXX", path);
     int fd = mkstemp(tmp);
     FILE *f = fd < 0 ? NULL : fdopen(fd, "wb");
-    int ok = f && marshal_handle_write_to_handle(h, f);
-    if (f) { if (fclose(f)) ok = 0; }
+    int ok = f && (len == 0 || fwrite(buf, 1, len, f) == len);
+    if (f) { if (fclose(f) != 0) ok = 0; }
     else if (fd >= 0) close(fd);
-    if (ok) ok = rename(tmp, path) == 0;
+    if (ok) ok = (rename(tmp, path) == 0);
     if (!ok && fd >= 0) unlink(tmp);
     free(tmp);
     return ok;
 #endif
 }
 
-int core_write_index(const char *path, const CodebaseIndex *idx, char *errmsg, size_t ecap) {
-    MarshalHandleHeader *h = NULL;
-    int ok = 0;
-    MarshalAllocationID files_id, structs_id, fields_id, funcs_id, edges_id, srcs_id, clusters_id;
-    MarshalTypeID t_file, t_struct, t_field, t_func, t_edge, t_src, t_cluster;
+/* ------------------------------------------------------------------ */
+/* MCIDX v3: CodebaseIndex binary serialization                        */
+/* ------------------------------------------------------------------ */
 
-    /* Programmatic schema (FastC weather-demo pattern):
-       create_root + marshal_struct_allocate + *_root_set_create.
-       The C-text parser path caps TEXT vectors at 256 and mis-declares
-       pointer members without a typed pointee, so we build the schema
-       through the API instead. See include/schema.h. */
-    {
-        /* Size the handle generously up front: Marshall handles that must
-           grow mid-write can fail member adds (observed rc=7 at 1MiB for
-           a ~2.4k-edge index). Estimate 4 KiB/row + slack, min 128 MiB. */
-        size_t est = ((size_t)idx->file_count + idx->struct_count + idx->field_count +
-                      idx->function_count + idx->edge_count + idx->source_count +
-                      idx->cluster_count) * 4096u + (4u << 20);
-        if (est < (128u << 20)) est = 128u << 20;
-        h = marshal_handle_create_root(est, "CodebaseIndex", 0, "ManagerC codebase index v2");
+enum {
+    MCIDX_SEC_FILES    = 0,
+    MCIDX_SEC_STRUCTS  = 1,
+    MCIDX_SEC_FIELDS   = 2,
+    MCIDX_SEC_FUNCS    = 3,
+    MCIDX_SEC_EDGES    = 4,
+    MCIDX_SEC_SOURCES  = 5,
+    MCIDX_SEC_CLUSTERS = 6,
+    MCIDX_SEC_GSTR     = 7,
+    MCIDX_SEC_SSTR     = 8,
+    MCIDX_NUM_SECTIONS = 9,
+    MCIDX_HEADER_SIZE  = 48 + MCIDX_NUM_SECTIONS * 16 /* 192 bytes */
+};
+
+static const uint8_t k_mcidx_magic[8] = {'M','C','I','D','X',0,0,0};
+static const uint8_t k_mcdif_magic[8] = {'M','C','D','I','F',0,0,0};
+static const uint8_t k_mcpin_magic[8] = {'M','C','P','I','N',0,0,0};
+
+static int check_section(size_t file_size, uint64_t off, uint64_t sz,
+                         uint32_t count, size_t row_bytes) {
+    if (off < MCIDX_HEADER_SIZE || off > file_size || sz > file_size - off) return 0;
+    if (row_bytes > 0) {
+        if ((uint64_t)count * (uint64_t)row_bytes != sz) return 0;
     }
-    CHK(h != NULL, "marshal create_root failed");
+    return 1;
+}
 
-    t_file = row_type(h, "FileRow", COLUMNS(file));
-    t_struct = row_type(h, "StructRow", COLUMNS(struct));
-    t_field = row_type(h, "FieldRow", COLUMNS(field));
-    t_func = row_type(h, "FuncRow", COLUMNS(func));
-    t_edge = row_type(h, "EdgeRow", COLUMNS(edge));
-    t_src = row_type(h, "SourceRow", COLUMNS(src));
-    t_cluster = row_type(h, "ClusterRow", COLUMNS(cluster));
-    CHK(t_file && t_struct && t_field && t_func && t_edge && t_src && t_cluster, "marshal row type alloc failed");
+static int load_index(const char *path, CodebaseIndex *out, char *errmsg, size_t ecap, int graph_only) {
+    McMappedFile map = {0};
+    int ok = 0;
+    memset(out, 0, sizeof(*out));
+    CHK(mc_mmap_open(path, &map) && map.size >= MCIDX_HEADER_SIZE, "cannot map or truncated index file");
 
-    /* Add all scalar root members BEFORE allocating large row arrays so Marshall's
-       schema-growth walk runs while section 4 only contains the root struct. */
-    CHKRC(marshal_uint32_root_set_create(h, "version", INDEX_VERSION), "set version");
-    CHKRC(marshal_uint32_root_set_create(h, "file_count", idx->file_count), "set file_count");
-    CHKRC(marshal_uint32_root_set_create(h, "struct_count", idx->struct_count), "set struct_count");
-    CHKRC(marshal_uint32_root_set_create(h, "field_count", idx->field_count), "set field_count");
-    CHKRC(marshal_uint32_root_set_create(h, "function_count", idx->function_count), "set function_count");
-    CHKRC(marshal_uint32_root_set_create(h, "edge_count", idx->edge_count), "set edge_count");
-    CHKRC(marshal_uint32_root_set_create(h, "source_count", idx->source_count), "set source_count");
-    CHKRC(marshal_uint32_root_set_create(h, "cluster_count", idx->cluster_count), "set cluster_count");
-    CHKRC(marshal_uint32_root_set_create(h, "generated_at", idx->generated_at), "set generated_at");
+    const uint8_t *base = (const uint8_t *)map.data;
+    CHK(memcmp(base, k_mcidx_magic, 8) == 0, "invalid index magic");
+    uint32_t version = get_u32(base + 8);
+    CHK(version == INDEX_VERSION, "unsupported index version");
+    out->generated_at = get_u32(base + 12);
 
-    files_id = structs_id = fields_id = funcs_id = edges_id = srcs_id = clusters_id = MARSHAL_ALLOCATION_NULL;
-    if (idx->file_count)
-        CHK(marshal_allocation_allocate(h, idx->file_count, t_file, &files_id, NULL, 0, TRUE) != NULL, "alloc files failed");
-    if (idx->struct_count)
-        CHK(marshal_allocation_allocate(h, idx->struct_count, t_struct, &structs_id, NULL, 0, TRUE) != NULL, "alloc structs failed");
-    if (idx->field_count)
-        CHK(marshal_allocation_allocate(h, idx->field_count, t_field, &fields_id, NULL, 0, TRUE) != NULL, "alloc fields failed");
-    if (idx->function_count)
-        CHK(marshal_allocation_allocate(h, idx->function_count, t_func, &funcs_id, NULL, 0, TRUE) != NULL, "alloc functions failed");
-    if (idx->edge_count)
-        CHK(marshal_allocation_allocate(h, idx->edge_count, t_edge, &edges_id, NULL, 0, TRUE) != NULL, "alloc edges failed");
-    if (idx->source_count)
-        CHK(marshal_allocation_allocate(h, idx->source_count, t_src, &srcs_id, NULL, 0, TRUE) != NULL, "alloc sources failed");
-    if (idx->cluster_count)
-        CHK(marshal_allocation_allocate(h, idx->cluster_count, t_cluster, &clusters_id, NULL, 0, TRUE) != NULL, "alloc clusters failed");
+    uint32_t counts[7];
+    for (int i = 0; i < 7; i++) counts[i] = get_u32(base + 16 + (size_t)i * 4);
 
-    {
-        struct { const char *name; MarshalAllocationID id; } ps[7] = {
-            {"files", files_id}, {"structs", structs_id}, {"fields", fields_id},
-            {"functions", funcs_id}, {"edges", edges_id}, {"sources", srcs_id},
-            {"clusters", clusters_id}
-        };
-        for (int pi = 0; pi < 7; pi++) {
-            if (!ps[pi].id) continue;
-            MarshalAccessReturnCode prc = marshal_pointer_root_set_create(h, (char *)ps[pi].name, ps[pi].id);
-            CHKRC(prc, "set row ptr");
+    uint64_t sec_off[MCIDX_NUM_SECTIONS], sec_sz[MCIDX_NUM_SECTIONS];
+    for (int i = 0; i < MCIDX_NUM_SECTIONS; i++) {
+        sec_off[i] = get_u64(base + 48 + (size_t)i * 16);
+        sec_sz[i]  = get_u64(base + 48 + (size_t)i * 16 + 8);
+    }
+
+    static const size_t row_bytes[7] = {
+        5 * 4, 12 * 4, 7 * 4, 14 * 4, 9 * 4, 9 * 4, 6 * 4
+    };
+    for (int i = 0; i < 7; i++) {
+        CHK(check_section(map.size, sec_off[i], sec_sz[i], counts[i], row_bytes[i]),
+            "corrupt table section bounds");
+    }
+    CHK(check_section(map.size, sec_off[MCIDX_SEC_SSTR], sec_sz[MCIDX_SEC_SSTR], 0, 0) &&
+        sec_sz[MCIDX_SEC_SSTR] >= 1,
+        "corrupt source string pool bounds");
+    CHK(check_section(map.size, sec_off[MCIDX_SEC_GSTR], sec_sz[MCIDX_SEC_GSTR], 0, 0) &&
+        sec_sz[MCIDX_SEC_GSTR] >= 1 &&
+        base[sec_off[MCIDX_SEC_GSTR]] == 0 &&
+        base[sec_off[MCIDX_SEC_GSTR] + sec_sz[MCIDX_SEC_GSTR] - 1] == 0,
+        "corrupt graph string pool");
+
+    const uint8_t *gstr = base + sec_off[MCIDX_SEC_GSTR];
+    size_t gstr_sz = (size_t)sec_sz[MCIDX_SEC_GSTR];
+
+    out->file_count     = counts[0];
+    out->struct_count   = counts[1];
+    out->field_count    = counts[2];
+    out->function_count = counts[3];
+    out->edge_count     = counts[4];
+    out->source_count   = graph_only ? 0u : counts[5];
+    out->cluster_count  = counts[6];
+
+    if (out->file_count) {
+        out->files = (FileRow *)calloc(out->file_count, sizeof(FileRow));
+        CHK(out->files, "oom files");
+        const uint8_t *p = base + sec_off[MCIDX_SEC_FILES];
+        for (uint32_t i = 0; i < out->file_count; i++, p += 20) {
+            FileRow *r = &out->files[i];
+            CHK(read_pool_str(gstr, gstr_sz, get_u32(p + 0), r->sid, sizeof(r->sid)), "bad file sid");
+            CHK(read_pool_str(gstr, gstr_sz, get_u32(p + 4), r->path, sizeof(r->path)), "bad file path");
+            r->is_header = get_u32(p + 8);
+            r->tu_count  = get_u32(p + 12);
+            r->cluster   = get_u32(p + 16);
         }
     }
 
-    uint32_t i;
-    for (i = 0; i < idx->file_count; i++) {
-        const FileRow *r = &idx->files[i];
-        SET_TEXT(h, files_id, i, "sid", r->sid);
-        SET_TEXT(h, files_id, i, "path", r->path);
-        CHKRC(marshal_uint32_index_set(h, files_id, i, "is_header", r->is_header), "file is_header");
-        CHKRC(marshal_uint32_index_set(h, files_id, i, "tu_count", r->tu_count), "file tu_count");
-        CHKRC(marshal_uint32_index_set(h, files_id, i, "cluster", r->cluster), "file cluster");
-    }
-    for (i = 0; i < idx->struct_count; i++) {
-        const StructRow *r = &idx->structs[i];
-        SET_TEXT(h, structs_id, i, "sid", r->sid);
-        SET_TEXT(h, structs_id, i, "name", r->name);
-        SET_TEXT(h, structs_id, i, "file_sid", r->file_sid);
-        CHKRC(marshal_uint32_index_set(h, structs_id, i, "file_idx", r->file_idx), "struct file_idx");
-        CHKRC(marshal_uint32_index_set(h, structs_id, i, "line", r->line), "struct line");
-        CHKRC(marshal_uint32_index_set(h, structs_id, i, "col", r->col), "struct col");
-        CHKRC(marshal_uint32_index_set(h, structs_id, i, "is_public", r->is_public), "struct is_public");
-        CHKRC(marshal_uint32_index_set(h, structs_id, i, "is_opaque", r->is_opaque), "struct is_opaque");
-        CHKRC(marshal_uint32_index_set(h, structs_id, i, "size_bytes", r->size_bytes), "struct size");
-        CHKRC(marshal_uint32_index_set(h, structs_id, i, "align_bytes", r->align_bytes), "struct align");
-        CHKRC(marshal_uint32_index_set(h, structs_id, i, "field_count", r->field_count), "struct field_count");
-        CHKRC(marshal_uint32_index_set(h, structs_id, i, "field_start", r->field_start), "struct field_start");
-    }
-    for (i = 0; i < idx->field_count; i++) {
-        const FieldRow *r = &idx->fields[i];
-        SET_TEXT(h, fields_id, i, "sid", r->sid);
-        SET_TEXT(h, fields_id, i, "name", r->name);
-        SET_TEXT(h, fields_id, i, "type_spelling", r->type_spelling);
-        CHKRC(marshal_uint32_index_set(h, fields_id, i, "offset", r->offset), "field offset");
-        CHKRC(marshal_uint32_index_set(h, fields_id, i, "size_bytes", r->size_bytes), "field size");
-        CHKRC(marshal_uint32_index_set(h, fields_id, i, "is_bitfield", r->is_bitfield), "field bitfield");
-        CHKRC(marshal_uint32_index_set(h, fields_id, i, "bitfield_width", r->bitfield_width), "field bitfield width");
-    }
-    for (i = 0; i < idx->function_count; i++) {
-        const FuncRow *r = &idx->funcs[i];
-        SET_TEXT(h, funcs_id, i, "sid", r->sid);
-        SET_TEXT(h, funcs_id, i, "name", r->name);
-        SET_TEXT(h, funcs_id, i, "file_sid", r->file_sid);
-        CHKRC(marshal_uint32_index_set(h, funcs_id, i, "file_idx", r->file_idx), "func file_idx");
-        CHKRC(marshal_uint32_index_set(h, funcs_id, i, "line", r->line), "func line");
-        CHKRC(marshal_uint32_index_set(h, funcs_id, i, "col", r->col), "func col");
-        CHKRC(marshal_uint32_index_set(h, funcs_id, i, "end_line", r->end_line), "func end_line");
-        CHKRC(marshal_uint32_index_set(h, funcs_id, i, "is_public", r->is_public), "func is_public");
-        CHKRC(marshal_uint32_index_set(h, funcs_id, i, "is_static", r->is_static), "func is_static");
-        CHKRC(marshal_uint32_index_set(h, funcs_id, i, "is_definition", r->is_definition), "func is_definition");
-        SET_TEXT(h, funcs_id, i, "return_spelling", r->return_spelling);
-        SET_TEXT(h, funcs_id, i, "signature", r->signature);
-        CHKRC(marshal_uint32_index_set(h, funcs_id, i, "src_start", r->src_start), "func src_start");
-        CHKRC(marshal_uint32_index_set(h, funcs_id, i, "src_count", r->src_count), "func src_count");
-    }
-    for (i = 0; i < idx->edge_count; i++) {
-        const EdgeRow *r = &idx->edges[i];
-        SET_TEXT(h, edges_id, i, "sid", r->sid);
-        CHKRC(marshal_uint32_index_set(h, edges_id, i, "kind", r->kind), "edge kind");
-        CHKRC(marshal_uint32_index_set(h, edges_id, i, "from_fn", r->from_fn), "edge from_fn");
-        CHKRC(marshal_uint32_index_set(h, edges_id, i, "to_fn", r->to_fn), "edge to_fn");
-        CHKRC(marshal_uint32_index_set(h, edges_id, i, "struct_idx", r->struct_idx), "edge struct_idx");
-        CHKRC(marshal_uint32_index_set(h, edges_id, i, "field_idx", r->field_idx), "edge field_idx");
-        CHKRC(marshal_uint32_index_set(h, edges_id, i, "line", r->line), "edge line");
-        CHKRC(marshal_uint32_index_set(h, edges_id, i, "col", r->col), "edge col");
-        SET_TEXT(h, edges_id, i, "target_name", r->target_name);
-    }
-    for (i = 0; i < idx->source_count; i++) {
-        const SourceRow *r = &idx->sources[i];
-        SET_TEXT(h, srcs_id, i, "sid", r->sid);
-        CHKRC(marshal_uint32_index_set(h, srcs_id, i, "fn_idx", r->fn_idx), "src fn_idx");
-        CHKRC(marshal_uint32_index_set(h, srcs_id, i, "kind", r->kind), "src kind");
-        CHKRC(marshal_uint32_index_set(h, srcs_id, i, "line", r->line), "src line");
-        CHKRC(marshal_uint32_index_set(h, srcs_id, i, "col", r->col), "src col");
-        CHKRC(marshal_uint32_index_set(h, srcs_id, i, "in_loop", r->in_loop), "src in_loop");
-        CHKRC(marshal_uint32_index_set(h, srcs_id, i, "in_branch", r->in_branch), "src in_branch");
-        CHKRC(marshal_uint32_index_set(h, srcs_id, i, "grouped_count", r->grouped_count ? r->grouped_count : 1), "src grouped_count");
-        SET_TEXT(h, srcs_id, i, "text", r->text);
+    if (out->struct_count) {
+        out->structs = (StructRow *)calloc(out->struct_count, sizeof(StructRow));
+        CHK(out->structs, "oom structs");
+        const uint8_t *p = base + sec_off[MCIDX_SEC_STRUCTS];
+        for (uint32_t i = 0; i < out->struct_count; i++, p += 48) {
+            StructRow *r = &out->structs[i];
+            CHK(read_pool_str(gstr, gstr_sz, get_u32(p + 0), r->sid, sizeof(r->sid)), "bad struct sid");
+            CHK(read_pool_str(gstr, gstr_sz, get_u32(p + 4), r->name, sizeof(r->name)), "bad struct name");
+            CHK(read_pool_str(gstr, gstr_sz, get_u32(p + 8), r->file_sid, sizeof(r->file_sid)), "bad struct file_sid");
+            r->file_idx    = get_u32(p + 12);
+            r->line        = get_u32(p + 16);
+            r->col         = get_u32(p + 20);
+            r->is_public   = get_u32(p + 24);
+            r->is_opaque   = get_u32(p + 28);
+            r->size_bytes  = get_u32(p + 32);
+            r->align_bytes = get_u32(p + 36);
+            r->field_count = get_u32(p + 40);
+            r->field_start = get_u32(p + 44);
+        }
     }
 
-    for (i = 0; i < idx->cluster_count; i++) {
-        const ClusterRow *r = &idx->clusters[i];
-        SET_TEXT(h, clusters_id, i, "sid", r->sid);
-        SET_TEXT(h, clusters_id, i, "name", r->name);
-        CHKRC(marshal_uint32_index_set(h, clusters_id, i, "file_count", r->file_count), "cluster file_count");
-        CHKRC(marshal_uint32_index_set(h, clusters_id, i, "internal_weight", r->internal_weight), "cluster internal_weight");
-        CHKRC(marshal_uint32_index_set(h, clusters_id, i, "external_weight", r->external_weight), "cluster external_weight");
-        CHKRC(marshal_uint32_index_set(h, clusters_id, i, "modularity_x1000", r->modularity_x1000), "cluster modularity");
+    if (out->field_count) {
+        out->fields = (FieldRow *)calloc(out->field_count, sizeof(FieldRow));
+        CHK(out->fields, "oom fields");
+        const uint8_t *p = base + sec_off[MCIDX_SEC_FIELDS];
+        for (uint32_t i = 0; i < out->field_count; i++, p += 28) {
+            FieldRow *r = &out->fields[i];
+            CHK(read_pool_str(gstr, gstr_sz, get_u32(p + 0), r->sid, sizeof(r->sid)), "bad field sid");
+            CHK(read_pool_str(gstr, gstr_sz, get_u32(p + 4), r->name, sizeof(r->name)), "bad field name");
+            CHK(read_pool_str(gstr, gstr_sz, get_u32(p + 8), r->type_spelling, sizeof(r->type_spelling)), "bad field type");
+            r->offset         = get_u32(p + 12);
+            r->size_bytes     = get_u32(p + 16);
+            r->is_bitfield    = get_u32(p + 20);
+            r->bitfield_width = get_u32(p + 24);
+        }
     }
 
-    CHK(publish_index(h, path), "marshal write to file failed");
+    if (out->function_count) {
+        out->funcs = (FuncRow *)calloc(out->function_count, sizeof(FuncRow));
+        CHK(out->funcs, "oom funcs");
+        const uint8_t *p = base + sec_off[MCIDX_SEC_FUNCS];
+        for (uint32_t i = 0; i < out->function_count; i++, p += 56) {
+            FuncRow *r = &out->funcs[i];
+            CHK(read_pool_str(gstr, gstr_sz, get_u32(p + 0), r->sid, sizeof(r->sid)), "bad func sid");
+            CHK(read_pool_str(gstr, gstr_sz, get_u32(p + 4), r->name, sizeof(r->name)), "bad func name");
+            CHK(read_pool_str(gstr, gstr_sz, get_u32(p + 8), r->file_sid, sizeof(r->file_sid)), "bad func file_sid");
+            r->file_idx      = get_u32(p + 12);
+            r->line          = get_u32(p + 16);
+            r->col           = get_u32(p + 20);
+            r->end_line      = get_u32(p + 24);
+            r->is_public     = get_u32(p + 28);
+            r->is_static     = get_u32(p + 32);
+            r->is_definition = get_u32(p + 36);
+            CHK(read_pool_str(gstr, gstr_sz, get_u32(p + 40), r->return_spelling, sizeof(r->return_spelling)), "bad func ret");
+            CHK(read_pool_str(gstr, gstr_sz, get_u32(p + 44), r->signature, sizeof(r->signature)), "bad func sig");
+            r->src_start = graph_only ? 0u : get_u32(p + 48);
+            r->src_count = graph_only ? 0u : get_u32(p + 52);
+        }
+    }
+
+    if (out->edge_count) {
+        out->edges = (EdgeRow *)calloc(out->edge_count, sizeof(EdgeRow));
+        CHK(out->edges, "oom edges");
+        const uint8_t *p = base + sec_off[MCIDX_SEC_EDGES];
+        for (uint32_t i = 0; i < out->edge_count; i++, p += 36) {
+            EdgeRow *r = &out->edges[i];
+            CHK(read_pool_str(gstr, gstr_sz, get_u32(p + 0), r->sid, sizeof(r->sid)), "bad edge sid");
+            r->kind       = get_u32(p + 4);
+            r->from_fn    = get_u32(p + 8);
+            r->to_fn      = get_u32(p + 12);
+            r->struct_idx = get_u32(p + 16);
+            r->field_idx  = get_u32(p + 20);
+            r->line       = get_u32(p + 24);
+            r->col        = get_u32(p + 28);
+            CHK(read_pool_str(gstr, gstr_sz, get_u32(p + 32), r->target_name, sizeof(r->target_name)), "bad edge target");
+        }
+    }
+
+    if (out->cluster_count) {
+        out->clusters = (ClusterRow *)calloc(out->cluster_count, sizeof(ClusterRow));
+        CHK(out->clusters, "oom clusters");
+        const uint8_t *p = base + sec_off[MCIDX_SEC_CLUSTERS];
+        for (uint32_t i = 0; i < out->cluster_count; i++, p += 24) {
+            ClusterRow *r = &out->clusters[i];
+            CHK(read_pool_str(gstr, gstr_sz, get_u32(p + 0), r->sid, sizeof(r->sid)), "bad cluster sid");
+            CHK(read_pool_str(gstr, gstr_sz, get_u32(p + 4), r->name, sizeof(r->name)), "bad cluster name");
+            r->file_count       = get_u32(p + 8);
+            r->internal_weight  = get_u32(p + 12);
+            r->external_weight  = get_u32(p + 16);
+            r->modularity_x1000 = get_u32(p + 20);
+        }
+    }
+
+    if (!graph_only && out->source_count) {
+        CHK(check_section(map.size, sec_off[MCIDX_SEC_SSTR], sec_sz[MCIDX_SEC_SSTR], 0, 0) &&
+            sec_sz[MCIDX_SEC_SSTR] >= 1 &&
+            base[sec_off[MCIDX_SEC_SSTR]] == 0 &&
+            base[sec_off[MCIDX_SEC_SSTR] + sec_sz[MCIDX_SEC_SSTR] - 1] == 0,
+            "corrupt source string pool");
+        const uint8_t *sstr = base + sec_off[MCIDX_SEC_SSTR];
+        size_t sstr_sz = (size_t)sec_sz[MCIDX_SEC_SSTR];
+        out->sources = (SourceRow *)calloc(out->source_count, sizeof(SourceRow));
+        CHK(out->sources, "oom sources");
+        const uint8_t *p = base + sec_off[MCIDX_SEC_SOURCES];
+        for (uint32_t i = 0; i < out->source_count; i++, p += 36) {
+            SourceRow *r = &out->sources[i];
+            CHK(read_pool_str(sstr, sstr_sz, get_u32(p + 0), r->sid, sizeof(r->sid)), "bad src sid");
+            r->fn_idx        = get_u32(p + 4);
+            r->kind          = get_u32(p + 8);
+            r->line          = get_u32(p + 12);
+            r->col           = get_u32(p + 16);
+            r->in_loop       = get_u32(p + 20);
+            r->in_branch     = get_u32(p + 24);
+            r->grouped_count = get_u32(p + 28);
+            CHK(read_pool_str(sstr, sstr_sz, get_u32(p + 32), r->text, sizeof(r->text)), "bad src text");
+        }
+    }
+
     ok = 1;
 fail:
-    if (h) marshal_handle_free(h);
+    mc_mmap_close(&map);
+    if (!ok) core_free(out);
     return ok;
+}
+
+int core_load_graph(const char *path, CodebaseIndex *out, char *errmsg, size_t ecap) {
+    return load_index(path, out, errmsg, ecap, 1);
+}
+
+int core_load_index(const char *path, CodebaseIndex *out, char *errmsg, size_t ecap) {
+    return load_index(path, out, errmsg, ecap, 0);
+}
+
+int core_write_index(const char *path, const CodebaseIndex *idx, char *errmsg, size_t ecap) {
+    ByteBuf out = {0};
+    StrPool gstr = {0}, sstr = {0};
+    int ok = 0;
+
+    CHK(idx && path && path[0], "invalid arguments");
+    CHK(sp_init(&gstr) && sp_init(&sstr), "oom string pools");
+
+    uint8_t zero_hdr[MCIDX_HEADER_SIZE];
+    memset(zero_hdr, 0, sizeof(zero_hdr));
+    bb_bytes(&out, zero_hdr, sizeof(zero_hdr));
+
+    uint64_t sec_off[MCIDX_NUM_SECTIONS] = {0};
+    uint64_t sec_sz[MCIDX_NUM_SECTIONS]  = {0};
+
+    /* 0: files */
+    sec_off[MCIDX_SEC_FILES] = out.len;
+    for (uint32_t i = 0; i < idx->file_count; i++) {
+        const FileRow *r = &idx->files[i];
+        bb_u32(&out, sp_intern(&gstr, r->sid));
+        bb_u32(&out, sp_intern(&gstr, r->path));
+        bb_u32(&out, r->is_header);
+        bb_u32(&out, r->tu_count);
+        bb_u32(&out, r->cluster);
+    }
+    sec_sz[MCIDX_SEC_FILES] = out.len - sec_off[MCIDX_SEC_FILES];
+
+    /* 1: structs */
+    sec_off[MCIDX_SEC_STRUCTS] = out.len;
+    for (uint32_t i = 0; i < idx->struct_count; i++) {
+        const StructRow *r = &idx->structs[i];
+        bb_u32(&out, sp_intern(&gstr, r->sid));
+        bb_u32(&out, sp_intern(&gstr, r->name));
+        bb_u32(&out, sp_intern(&gstr, r->file_sid));
+        bb_u32(&out, r->file_idx);
+        bb_u32(&out, r->line);
+        bb_u32(&out, r->col);
+        bb_u32(&out, r->is_public);
+        bb_u32(&out, r->is_opaque);
+        bb_u32(&out, r->size_bytes);
+        bb_u32(&out, r->align_bytes);
+        bb_u32(&out, r->field_count);
+        bb_u32(&out, r->field_start);
+    }
+    sec_sz[MCIDX_SEC_STRUCTS] = out.len - sec_off[MCIDX_SEC_STRUCTS];
+
+    /* 2: fields */
+    sec_off[MCIDX_SEC_FIELDS] = out.len;
+    for (uint32_t i = 0; i < idx->field_count; i++) {
+        const FieldRow *r = &idx->fields[i];
+        bb_u32(&out, sp_intern(&gstr, r->sid));
+        bb_u32(&out, sp_intern(&gstr, r->name));
+        bb_u32(&out, sp_intern(&gstr, r->type_spelling));
+        bb_u32(&out, r->offset);
+        bb_u32(&out, r->size_bytes);
+        bb_u32(&out, r->is_bitfield);
+        bb_u32(&out, r->bitfield_width);
+    }
+    sec_sz[MCIDX_SEC_FIELDS] = out.len - sec_off[MCIDX_SEC_FIELDS];
+
+    /* 3: functions */
+    sec_off[MCIDX_SEC_FUNCS] = out.len;
+    for (uint32_t i = 0; i < idx->function_count; i++) {
+        const FuncRow *r = &idx->funcs[i];
+        bb_u32(&out, sp_intern(&gstr, r->sid));
+        bb_u32(&out, sp_intern(&gstr, r->name));
+        bb_u32(&out, sp_intern(&gstr, r->file_sid));
+        bb_u32(&out, r->file_idx);
+        bb_u32(&out, r->line);
+        bb_u32(&out, r->col);
+        bb_u32(&out, r->end_line);
+        bb_u32(&out, r->is_public);
+        bb_u32(&out, r->is_static);
+        bb_u32(&out, r->is_definition);
+        bb_u32(&out, sp_intern(&gstr, r->return_spelling));
+        bb_u32(&out, sp_intern(&gstr, r->signature));
+        bb_u32(&out, r->src_start);
+        bb_u32(&out, r->src_count);
+    }
+    sec_sz[MCIDX_SEC_FUNCS] = out.len - sec_off[MCIDX_SEC_FUNCS];
+
+    /* 4: edges */
+    sec_off[MCIDX_SEC_EDGES] = out.len;
+    for (uint32_t i = 0; i < idx->edge_count; i++) {
+        const EdgeRow *r = &idx->edges[i];
+        bb_u32(&out, sp_intern(&gstr, r->sid));
+        bb_u32(&out, r->kind);
+        bb_u32(&out, r->from_fn);
+        bb_u32(&out, r->to_fn);
+        bb_u32(&out, r->struct_idx);
+        bb_u32(&out, r->field_idx);
+        bb_u32(&out, r->line);
+        bb_u32(&out, r->col);
+        bb_u32(&out, sp_intern(&gstr, r->target_name));
+    }
+    sec_sz[MCIDX_SEC_EDGES] = out.len - sec_off[MCIDX_SEC_EDGES];
+
+    /* 6: clusters (grouped before sources so graph pages stay contiguous) */
+    sec_off[MCIDX_SEC_CLUSTERS] = out.len;
+    for (uint32_t i = 0; i < idx->cluster_count; i++) {
+        const ClusterRow *r = &idx->clusters[i];
+        bb_u32(&out, sp_intern(&gstr, r->sid));
+        bb_u32(&out, sp_intern(&gstr, r->name));
+        bb_u32(&out, r->file_count);
+        bb_u32(&out, r->internal_weight);
+        bb_u32(&out, r->external_weight);
+        bb_u32(&out, r->modularity_x1000);
+    }
+    sec_sz[MCIDX_SEC_CLUSTERS] = out.len - sec_off[MCIDX_SEC_CLUSTERS];
+
+    /* 7: graph string pool */
+    sec_off[MCIDX_SEC_GSTR] = out.len;
+    bb_bytes(&out, gstr.buf.data, gstr.buf.len);
+    sec_sz[MCIDX_SEC_GSTR] = gstr.buf.len;
+
+    /* 5: sources (placed after graph so core_load_graph never faults these pages) */
+    sec_off[MCIDX_SEC_SOURCES] = out.len;
+    for (uint32_t i = 0; i < idx->source_count; i++) {
+        const SourceRow *r = &idx->sources[i];
+        bb_u32(&out, sp_intern(&sstr, r->sid));
+        bb_u32(&out, r->fn_idx);
+        bb_u32(&out, r->kind);
+        bb_u32(&out, r->line);
+        bb_u32(&out, r->col);
+        bb_u32(&out, r->in_loop);
+        bb_u32(&out, r->in_branch);
+        bb_u32(&out, r->grouped_count ? r->grouped_count : 1u);
+        bb_u32(&out, sp_intern(&sstr, r->text));
+    }
+    sec_sz[MCIDX_SEC_SOURCES] = out.len - sec_off[MCIDX_SEC_SOURCES];
+
+    /* 8: source string pool */
+    sec_off[MCIDX_SEC_SSTR] = out.len;
+    bb_bytes(&out, sstr.buf.data, sstr.buf.len);
+    sec_sz[MCIDX_SEC_SSTR] = sstr.buf.len;
+
+    CHK(!out.oom && !gstr.buf.oom && !sstr.buf.oom, "out of memory serializing index");
+
+    /* Patch header */
+    memcpy(out.data, k_mcidx_magic, 8);
+    put_u32(out.data + 8,  INDEX_VERSION);
+    put_u32(out.data + 12, idx->generated_at);
+    put_u32(out.data + 16, idx->file_count);
+    put_u32(out.data + 20, idx->struct_count);
+    put_u32(out.data + 24, idx->field_count);
+    put_u32(out.data + 28, idx->function_count);
+    put_u32(out.data + 32, idx->edge_count);
+    put_u32(out.data + 36, idx->source_count);
+    put_u32(out.data + 40, idx->cluster_count);
+    put_u32(out.data + 44, 0u);
+    for (int i = 0; i < MCIDX_NUM_SECTIONS; i++) {
+        put_u64(out.data + 48 + (size_t)i * 16,     sec_off[i]);
+        put_u64(out.data + 48 + (size_t)i * 16 + 8, sec_sz[i]);
+    }
+
+    CHK(publish_file(path, out.data, out.len), "failed to write index file");
+    ok = 1;
+fail:
+    free(out.data);
+    sp_free(&gstr);
+    sp_free(&sstr);
+    return ok;
+}
+
+/* ------------------------------------------------------------------ */
+/* MCDIF v1 & MCPIN v1 binary I/O                                      */
+/* ------------------------------------------------------------------ */
+
+enum { SIMPLE_HDR_SIZE = 32 }; /* magic[8], ver(4), count(4), str_off(8), str_sz(8) */
+
+int core_write_diff(const char *path, const DiffEvent *events, uint32_t count,
+                    char *errmsg, size_t ecap) {
+    ByteBuf out = {0};
+    StrPool sp = {0};
+    int ok = 0;
+    CHK(path && path[0] && sp_init(&sp), "invalid args or oom");
+
+    uint8_t hdr[SIMPLE_HDR_SIZE] = {0};
+    bb_bytes(&out, hdr, sizeof(hdr));
+    for (uint32_t i = 0; i < count; i++) {
+        bb_u32(&out, events[i].kind);
+        bb_u32(&out, sp_intern(&sp, events[i].sid));
+        bb_u32(&out, sp_intern(&sp, events[i].detail));
+    }
+    uint64_t str_off = out.len;
+    bb_bytes(&out, sp.buf.data, sp.buf.len);
+    CHK(!out.oom && !sp.buf.oom, "oom writing diff");
+
+    memcpy(out.data, k_mcdif_magic, 8);
+    put_u32(out.data + 8,  1u);
+    put_u32(out.data + 12, count);
+    put_u64(out.data + 16, str_off);
+    put_u64(out.data + 24, sp.buf.len);
+    CHK(publish_file(path, out.data, out.len), "failed to write diff file");
+    ok = 1;
+fail:
+    free(out.data);
+    sp_free(&sp);
+    return ok;
+}
+
+int core_load_diff(const char *path, DiffEvent **out_events, uint32_t *out_count,
+                   char *errmsg, size_t ecap) {
+    McMappedFile map = {0};
+    DiffEvent *evs = NULL;
+    int ok = 0;
+    if (out_events) *out_events = NULL;
+    if (out_count) *out_count = 0;
+
+    CHK(mc_mmap_open(path, &map) && map.size >= SIMPLE_HDR_SIZE, "cannot map diff file");
+    const uint8_t *base = (const uint8_t *)map.data;
+    CHK(memcmp(base, k_mcdif_magic, 8) == 0 && get_u32(base + 8) == 1u, "invalid diff header");
+    uint32_t count = get_u32(base + 12);
+    uint64_t str_off = get_u64(base + 16);
+    uint64_t str_sz  = get_u64(base + 24);
+    uint64_t tbl_end = SIMPLE_HDR_SIZE + (uint64_t)count * 12u;
+    CHK(tbl_end <= map.size && str_off >= tbl_end && str_off <= map.size &&
+        str_sz <= map.size - str_off && str_sz >= 1 &&
+        base[str_off] == 0 && base[str_off + str_sz - 1] == 0, "corrupt diff bounds");
+
+    if (count) {
+        evs = (DiffEvent *)calloc(count, sizeof(DiffEvent));
+        CHK(evs, "oom diff events");
+        const uint8_t *p = base + SIMPLE_HDR_SIZE;
+        const uint8_t *sp = base + str_off;
+        for (uint32_t i = 0; i < count; i++, p += 12) {
+            evs[i].kind = get_u32(p + 0);
+            CHK(read_pool_str(sp, (size_t)str_sz, get_u32(p + 4), evs[i].sid, sizeof(evs[i].sid)), "bad diff sid");
+            CHK(read_pool_str(sp, (size_t)str_sz, get_u32(p + 8), evs[i].detail, sizeof(evs[i].detail)), "bad diff detail");
+        }
+    }
+    if (out_events) *out_events = evs; else free(evs);
+    if (out_count) *out_count = count;
+    ok = 1;
+fail:
+    if (!ok) free(evs);
+    mc_mmap_close(&map);
+    return ok;
+}
+
+int core_write_pins(const char *path, const PinRow *pins, uint32_t count) {
+    ByteBuf out = {0};
+    StrPool sp = {0};
+    int ok = 0;
+    if (!path || !path[0] || !sp_init(&sp)) return 0;
+
+    uint8_t hdr[SIMPLE_HDR_SIZE] = {0};
+    bb_bytes(&out, hdr, sizeof(hdr));
+    for (uint32_t i = 0; i < count; i++) {
+        bb_u32(&out, sp_intern(&sp, pins[i].sid));
+        bb_u32(&out, pins[i].x_bits);
+        bb_u32(&out, pins[i].y_bits);
+        bb_u32(&out, pins[i].pos_pinned);
+        bb_u32(&out, pins[i].tray_pinned);
+        bb_u32(&out, pins[i].is_sync);
+    }
+    uint64_t str_off = out.len;
+    bb_bytes(&out, sp.buf.data, sp.buf.len);
+    if (!out.oom && !sp.buf.oom) {
+        memcpy(out.data, k_mcpin_magic, 8);
+        put_u32(out.data + 8,  1u);
+        put_u32(out.data + 12, count);
+        put_u64(out.data + 16, str_off);
+        put_u64(out.data + 24, sp.buf.len);
+        ok = publish_file(path, out.data, out.len);
+    }
+    free(out.data);
+    sp_free(&sp);
+    return ok;
+}
+
+int core_load_pins(const char *path, PinRow **out_pins, uint32_t *out_count) {
+    McMappedFile map = {0};
+    PinRow *rows = NULL;
+    int ok = 0;
+    if (out_pins) *out_pins = NULL;
+    if (out_count) *out_count = 0;
+    if (!mc_mmap_open(path, &map) || map.size < SIMPLE_HDR_SIZE) goto fail;
+
+    const uint8_t *base = (const uint8_t *)map.data;
+    if (memcmp(base, k_mcpin_magic, 8) != 0 || get_u32(base + 8) != 1u) goto fail;
+    uint32_t count = get_u32(base + 12);
+    uint64_t str_off = get_u64(base + 16);
+    uint64_t str_sz  = get_u64(base + 24);
+    uint64_t tbl_end = SIMPLE_HDR_SIZE + (uint64_t)count * 24u;
+    if (tbl_end > map.size || str_off < tbl_end || str_off > map.size ||
+        str_sz > map.size - str_off || str_sz < 1 ||
+        base[str_off] != 0 || base[str_off + str_sz - 1] != 0) goto fail;
+
+    if (count) {
+        rows = (PinRow *)calloc(count, sizeof(PinRow));
+        if (!rows) goto fail;
+        const uint8_t *p = base + SIMPLE_HDR_SIZE;
+        const uint8_t *sp = base + str_off;
+        for (uint32_t i = 0; i < count; i++, p += 24) {
+            if (!read_pool_str(sp, (size_t)str_sz, get_u32(p + 0), rows[i].sid, sizeof(rows[i].sid)))
+                goto fail;
+            rows[i].x_bits      = get_u32(p + 4);
+            rows[i].y_bits      = get_u32(p + 8);
+            rows[i].pos_pinned  = get_u32(p + 12);
+            rows[i].tray_pinned = get_u32(p + 16);
+            rows[i].is_sync     = get_u32(p + 20);
+        }
+    }
+    if (out_pins) *out_pins = rows; else free(rows);
+    if (out_count) *out_count = count;
+    ok = 1;
+fail:
+    if (!ok) free(rows);
+    mc_mmap_close(&map);
+    return ok;
+}
+
+/* ------------------------------------------------------------------ */
+/* Shared project directory & extension classification                 */
+/* ------------------------------------------------------------------ */
+
+static int str_eq_ci(const char *a, const char *b) {
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+        a++; b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+int mc_skip_scan_dir(const char *name, int is_unity_root, int has_src_sibling) {
+    if (!name || !name[0]) return 1;
+    static const char *const k_common[] = {
+        ".git", ".managerc_tucache", "build", "builds", "bin", "obj", "exportedobj",
+        ".gradle", "gradle", "target", ".idea", ".vs", ".vscode", ".consulo",
+        ".external-build-work", ".venv", "venv", "__pycache__", "third_party",
+        "node_modules", "library", "library_external", "temp", "logs", "usersettings",
+        "memorycaptures", "profilercaptures", "recordings", "artifacts",
+        "codecoverage", "serverdata", "steamworks-sdk", NULL
+    };
+    for (int i = 0; k_common[i]; i++) {
+        if (str_eq_ci(name, k_common[i])) return 1;
+    }
+    if (has_src_sibling && str_eq_ci(name, "samples")) return 1;
+    if (is_unity_root) {
+        static const char *const k_unity[] = {
+            "_packages", "plugins", "unity-ui-extensions",
+            "ingamedebugconsole", "shadercontrol", "packages", NULL
+        };
+        for (int i = 0; k_unity[i]; i++) {
+            if (str_eq_ci(name, k_unity[i])) return 1;
+        }
+    }
+    return 0;
+}
+
+int mc_classify_src_ext(const char *path) {
+    if (!path) return 0;
+    const char *base = path;
+    for (const char *p = path; *p; p++) {
+        if (*p == '/' || *p == '\\') base = p + 1;
+    }
+    const char *dot = strrchr(base, '.');
+    if (!dot || dot == base) return 0;
+    if (str_eq_ci(dot, ".c") || str_eq_ci(dot, ".cpp") ||
+        str_eq_ci(dot, ".cc") || str_eq_ci(dot, ".cxx")) return 1;
+    if (str_eq_ci(dot, ".asm") || str_eq_ci(dot, ".inc") || str_eq_ci(dot, ".s") ||
+        str_eq_ci(dot, ".uasm") || str_eq_ci(dot, ".py") || str_eq_ci(dot, ".cs") ||
+        str_eq_ci(dot, ".java")) return 2;
+    if (str_eq_ci(dot, ".h") || str_eq_ci(dot, ".hpp")) return 3;
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -451,7 +840,6 @@ uint32_t core_find_struct(const CodebaseIndex *idx, const char *name) {
 }
 
 uint32_t core_find_field(const CodebaseIndex *idx, const char *name, uint32_t struct_idx) {
-    /* name may be "Struct.field" or plain "field" */
     const char *dot = strchr(name, '.');
     if (struct_idx == INDEX_INVALID_IDX && dot) {
         char sname[128];
@@ -520,6 +908,8 @@ static const char *short_file_label(const CodebaseIndex *idx, uint32_t file_idx,
     if (file_idx < idx->file_count) {
         const char *p = idx->files[file_idx].path;
         const char *s = strrchr(p, '/');
+        const char *bs = strrchr(p, '\\');
+        if (bs && (!s || bs > s)) s = bs;
         return s ? s + 1 : p;
     }
     return "?";
@@ -541,6 +931,8 @@ static void compute_project_root(const CodebaseIndex *idx, char *out, size_t cap
         out[plen] = '\0';
     }
     char *sl = strrchr(out, '/');
+    char *bs = strrchr(out, '\\');
+    if (bs && (!sl || bs > sl)) sl = bs;
     if (sl) {
         if (sl == out) out[1] = '\0';
         else *sl = '\0';
@@ -625,45 +1017,6 @@ long core_pack_prompt(const CodebaseIndex *idx, const Annotation *annots, int n_
 
 long core_estimate_tokens(const char *text) {
     return text ? (long)(strlen(text) / 4) : 0;
-}
-
-int core_clipboard_copy(const char *text) {
-#ifdef _WIN32
-    if (!text) return 0;
-    size_t len = strlen(text) + 1;
-    if (!OpenClipboard(NULL)) return 0;
-    EmptyClipboard();
-    HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, len);
-    if (!hmem) { CloseClipboard(); return 0; }
-    void *dst = GlobalLock(hmem);
-    if (dst) {
-        memcpy(dst, text, len);
-        GlobalUnlock(hmem);
-    }
-    int ok = SetClipboardData(CF_TEXT, hmem) != NULL;
-    if (!ok) GlobalFree(hmem);
-    CloseClipboard();
-    return ok;
-#else
-    /* Try common clipboard tools in order; first success wins. */
-    static const char *cmds[] = {
-        "wl-copy", "xclip -selection clipboard", "xsel --clipboard --input", "pbcopy", NULL
-    };
-    char tmpl[] = "/tmp/managerc_clip_XXXXXX";
-    int fd = mkstemp(tmpl);
-    if (fd < 0) return 0;
-    FILE *f = fdopen(fd, "w");
-    if (!f) { unlink(tmpl); return 0; }
-    fputs(text, f);
-    fclose(f);
-    for (int i = 0; cmds[i]; i++) {
-        char cmd[512];
-        snprintf(cmd, sizeof(cmd), "%s < %s >/dev/null 2>&1", cmds[i], tmpl);
-        if (system(cmd) == 0) { unlink(tmpl); return 1; }
-    }
-    unlink(tmpl);
-    return 0;
-#endif
 }
 
 /* ------------------------------------------------------------------ */

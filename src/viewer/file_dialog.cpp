@@ -421,7 +421,7 @@ static bool validate_and_submit_path(ViewerState &st, const std::string &raw) {
         t = trim_spaces(t.substr(1, t.size() - 2));
     }
     if (t.empty()) {
-        st.open_dialog_err = "Type a project folder or .marshal index path";
+        st.open_dialog_err = "Type a project folder or .mcidx index path";
         return false;
     }
     std::string exp = expand_home_path(t);
@@ -453,12 +453,12 @@ static bool validate_and_submit_path(ViewerState &st, const std::string &raw) {
     }
     if (fs::is_regular_file(exp, ec)) {
         std::string ext = fs::path(exp).extension().string();
-        if (equal_fold(ext, ".marshal")) {
+        if (equal_fold(ext, ".mcidx")) {
             st.pending_open_path = exp;
             st.open_dialog_err.clear();
             return true;
         }
-        st.open_dialog_err = "Select a project directory or a .marshal index file";
+        st.open_dialog_err = "Select a project directory or a .mcidx index file";
         return false;
     }
     st.open_dialog_err = "Path is not a directory or regular file";
@@ -487,7 +487,7 @@ void viewer_draw_open_dialog(ViewerState &st) {
 
     bool enter = modal_enter_pressed();
 
-    ImGui::TextUnformatted("Which project directory or .marshal index?");
+    ImGui::TextUnformatted("Which project directory or .mcidx index?");
 
 #ifdef _WIN32
     {
@@ -581,7 +581,7 @@ void viewer_draw_open_dialog(ViewerState &st) {
         }
     }
 
-    ImGui::InputTextWithHint("##cwd", "A path on this computer (directory or .marshal)",
+    ImGui::InputTextWithHint("##cwd", "A path on this computer (directory or .mcidx)",
                              st.open_dialog_buf, sizeof(st.open_dialog_buf),
                              pf.flags, pathcb, &pf.cb);
 
@@ -650,9 +650,9 @@ void viewer_draw_open_dialog(ViewerState &st) {
                 }
                 ImGui::PopID();
 
-                bool is_marshal = !p.is_dir && p.name.size() > 8 &&
-                                  p.name.compare(p.name.size() - 8, 8, ".marshal") == 0;
-                ImU32 base_col = is_marshal ? marshal_col : text_col;
+                bool is_index = !p.is_dir && p.name.size() > 6 &&
+                                p.name.compare(p.name.size() - 6, 6, ".mcidx") == 0;
+                ImU32 base_col = is_index ? marshal_col : text_col;
                 std::vector<uint8_t> m = pathmarks(p.name, pf.cb.q.filter);
                 float x = at.x;
                 for (size_t k = 0; k < p.name.size(); ) {

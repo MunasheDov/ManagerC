@@ -1,5 +1,8 @@
 build/
 bin/
+*.mcidx
+*.mcdiff
+*.mcpin
 *.marshal
 *.spall
 imgui.ini

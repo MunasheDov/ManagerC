@@ -5,8 +5,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include "core.h"
+#include "mc_cli.h"
 
-int main(int argc, char **argv) {
+int mc_dump_main(int argc, char **argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: mc_dump <index.marshal> [--grep TEXT] [--fn NAME]\n");
         return 2;

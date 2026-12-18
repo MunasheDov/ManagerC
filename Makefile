@@ -1,17 +1,10 @@
-# ManagerC — C codebase introspection & spatial prompting (design doc:
-# docs/c_codebase_introspection_spatial_prompting_design_doc.md)
+# ManagerC — Codebase introspection & spatial prompting
 #
 # Quick targets (run `make help` for all options):
-#   make            -> Linux native binaries in bin/
-#   make test       -> Linux semantic fixtures, profiler, and ASan/UBSan gate
-#   make win        -> Self-contained Win64 bundle in bin/win64/ (cross-compiled or MSYS2)
-#   make win-test   -> Verify Win64 binaries under Wine (or natively on Windows)
-#
-# Vendored deps (see third_party/VENDORED.md):
-#   Marshall  — third_party/marshal (FastC's libunravel source set)
-#   libclang  — system runtime /usr/lib/llvm-14/lib/libclang.so.1,
-#               vendored header third_party/clang-c/Index.h (override
-#               with LIBCLANG_INC=/path/to/clang-c if you install libclang-dev)
+#   make            -> Linux binary: bin/ManagerC
+#   make test       -> Linux semantic fixtures, contracts, profiler, and ASan/UBSan gate
+#   make win        -> Self-contained Win64 bundle in bin/win64/ (ManagerC.exe + runtime DLLs)
+#   make win-test   -> Verify Win64 bundle under Wine (or natively on Windows)
 
 ifeq ($(OS),Windows_NT)
 TARGET ?= win64
@@ -38,9 +31,11 @@ WIN_DEPS ?= build/win64/deps
 WIN_SDL2 ?= $(WIN_DEPS)/sdl2/x86_64-w64-mingw32
 WIN_LLVM ?= $(WIN_DEPS)/llvm
 WIN_FREETYPE ?= $(WIN_DEPS)/freetype
-CFLAGS   := -O2 -g -D_WIN32_WINNT=0x0601 -D__USE_MINGW_ANSI_STDIO=1 -Wall -Wextra -Wno-unused-parameter
-CXXFLAGS := -O2 -g -std=c++17 -D_WIN32_WINNT=0x0601 -D__USE_MINGW_ANSI_STDIO=1 -fno-exceptions -fno-rtti -fno-threadsafe-statics -Wall -Wextra -Wno-unused-parameter
-LDFLAGS  := -static-libgcc -static-libstdc++ -Wl,--stack,8388608
+WIN_DBG  := $(if $(filter 1,$(DEBUG)),-g,)
+WIN_STRIP := $(if $(filter 1,$(DEBUG)),,-Wl,-s)
+CFLAGS   := -O2 $(WIN_DBG) -ffunction-sections -fdata-sections -D_WIN32_WINNT=0x0601 -D__USE_MINGW_ANSI_STDIO=1 -Wall -Wextra -Wno-unused-parameter
+CXXFLAGS := -O2 $(WIN_DBG) -ffunction-sections -fdata-sections -std=c++17 -D_WIN32_WINNT=0x0601 -D__USE_MINGW_ANSI_STDIO=1 -fno-exceptions -fno-rtti -fno-threadsafe-statics -Wall -Wextra -Wno-unused-parameter
+LDFLAGS  := -static-libgcc -static-libstdc++ -Wl,--gc-sections $(WIN_STRIP) -Wl,--stack,8388608
 VIEWER_LDFLAGS := -mwindows
 SYS_LIBS := -lm -Wl,-Bstatic,--whole-archive -lwinpthread -Wl,--no-whole-archive,-Bdynamic
 SDL_CFLAGS := -I$(WIN_SDL2)/include -I$(WIN_SDL2)/include/SDL2
@@ -48,7 +43,6 @@ SDL_LIBS   := $(WIN_SDL2)/lib/libSDL2.dll.a
 FT_CFLAGS  := -DIMGUI_ENABLE_FREETYPE -I$(WIN_FREETYPE)/include -I$(WIN_FREETYPE)/include/freetype2
 FT_LIBS    := $(if $(wildcard $(WIN_FREETYPE)/lib/libfreetype.a),$(WIN_FREETYPE)/lib/libfreetype.a,$(WIN_FREETYPE)/lib/libfreetype.dll.a)
 GL_LIBS    := -lopengl32
-LIBCLANG   := $(if $(wildcard $(WIN_LLVM)/lib/libclang.lib),$(WIN_LLVM)/lib/libclang.lib,$(WIN_LLVM)/lib/libclang.dll.a)
 LIBCLANG_INC :=
 else
 CC      ?= clang
@@ -57,9 +51,9 @@ AR      ?= ar
 EXE     :=
 BUILD   ?= build
 BIN     ?= bin
-CFLAGS  ?= -O2 -g -Wall -Wextra -Wno-unused-parameter
-CXXFLAGS ?= -O2 -g -std=c++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics -Wall -Wextra -Wno-unused-parameter
-LDFLAGS ?= -rdynamic
+CFLAGS  ?= -O2 -g -ffunction-sections -fdata-sections -Wall -Wextra -Wno-unused-parameter
+CXXFLAGS ?= -O2 -g -ffunction-sections -fdata-sections -std=c++17 -fno-exceptions -fno-rtti -fno-threadsafe-statics -Wall -Wextra -Wno-unused-parameter
+LDFLAGS ?= -rdynamic -Wl,--gc-sections
 VIEWER_LDFLAGS :=
 SYS_LIBS := -lm -lpthread -ldl
 SDL_CFLAGS := $(shell pkg-config --cflags sdl2 2>/dev/null)
@@ -67,13 +61,6 @@ SDL_LIBS   := $(shell pkg-config --libs sdl2 2>/dev/null || echo -lSDL2)
 FT_CFLAGS  := -DIMGUI_ENABLE_FREETYPE $(shell pkg-config --cflags freetype2 2>/dev/null || echo -I/usr/include/freetype2)
 FT_LIBS    := $(shell pkg-config --libs freetype2 2>/dev/null || echo -lfreetype)
 GL_LIBS    := $(shell pkg-config --libs gl 2>/dev/null || echo -lGL)
-# Link the system libclang runtime directly (only libclang.so.1 may be
-# installed without a -dev symlink). LIBCLANG_PATH is overridable.
-LIBCLANG_PATH ?= $(firstword $(wildcard /usr/lib/llvm-14/lib) $(shell llvm-config --libdir 2>/dev/null) /usr/lib/llvm-14/lib)
-LIBCLANG := $(firstword $(wildcard $(LIBCLANG_PATH)/libclang.so.1 $(LIBCLANG_PATH)/libclang.so))
-ifeq ($(LIBCLANG),)
-LIBCLANG := -lclang
-endif
 LIBCLANG_INC :=
 ifeq ($(wildcard third_party/clang-c/Index.h),)
 LIBCLANG_INC := -I/usr/lib/llvm-14/include
@@ -82,23 +69,17 @@ endif
 
 CFLAGS += -Werror $(INSTRUMENT)
 CXXFLAGS += -Werror $(INSTRUMENT)
-INC     := -Iinclude -Ithird_party/marshal -Ithird_party -Ithird_party/stb
+INC     := -Iinclude -Ithird_party -Ithird_party/stb
 IMGUI_INC := -Ithird_party/imgui -Ithird_party/imgui/backends -Ithird_party/imgui/misc/freetype
 HOST_CC ?= $(if $(filter Windows_NT,$(OS)),gcc,cc)
 HOST_EXE := $(if $(filter Windows_NT,$(OS)),.exe,)
-
-MARSHAL_SRCS := $(shell ls third_party/marshal/marshal_*.c | grep -vE '(deprecated|old|orderd)') \
-                third_party/marshal/marshal_code_gen_test.c \
-                third_party/marshal/f_text.c
-# The vendored set above already excludes test/demo/main/micro sources
-# (we copied FastC's libunravel build set); filtering is belt-and-braces.
-MARSHAL_SRCS := $(filter-out %_demo.c %_main.c %_micro.c, $(MARSHAL_SRCS))
-# marshal_code_gen_test.c is required: marshal_pack_struct's test helper
-# references marshal_code_gen_rand{i,f} (same reason FastC links it).
+TESTBIN := $(BUILD)/test
 
 CORE_OBJ := $(BUILD)/core.o $(BUILD)/mc_prof.o $(BUILD)/mc_diag.o $(BUILD)/os_proc.o
-MARS_OBJ := $(patsubst third_party/marshal/%.c,$(BUILD)/marshal/%.o,$(MARSHAL_SRCS))
-LIBMARS := $(BUILD)/libmarshal.a
+CLI_OBJ  := $(BUILD)/introspect.o $(BUILD)/mc_dump.o $(BUILD)/diff_contracts.o $(BUILD)/mc_prof_dump.o
+
+FRONTEND_SRCS := src/frontends/fe_asm.c src/frontends/fe_python.c src/frontends/fe_csharp.c src/frontends/fe_java.c
+FRONTEND_OBJ  := $(patsubst src/frontends/%.c,$(BUILD)/frontends/%.o,$(FRONTEND_SRCS))
 
 IMGUI_SRCS := third_party/imgui/imgui.cpp \
               third_party/imgui/imgui_draw.cpp \
@@ -115,20 +96,12 @@ VIEWER_OBJ  += $(BUILD)/viewer/managerc_res.o
 endif
 
 .PHONY: all clean test test-stress distclean prof debug help win win-deps win-test
-all: $(BIN)/introspect$(EXE) $(BIN)/ManagerC$(EXE) $(BIN)/mc_dump$(EXE) $(BIN)/diff_contracts$(EXE) $(BIN)/mc_prof_dump$(EXE)
+all: $(BIN)/ManagerC$(EXE)
 ifeq ($(TARGET),win64)
 all: $(BIN)/SDL2.dll $(BIN)/libclang.dll $(BIN)/lib/clang/.copied
 endif
 
-$(BUILD)/marshal/%.o: third_party/marshal/%.c
-	@mkdir -p $(BUILD)/marshal
-	$(CC) $(CFLAGS) -w -Ithird_party/marshal -c $< -o $@
-
-$(LIBMARS): $(MARS_OBJ)
-	@mkdir -p $(BUILD)
-	$(AR) rcs $@ $^
-
-$(BUILD)/core.o: src/core.c include/core.h include/schema.h third_party/marshal/marshal.h
+$(BUILD)/core.o: src/core.c include/core.h include/schema.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(INC) -MMD -MP -c $< -o $@
 
@@ -144,16 +117,25 @@ $(BUILD)/os_proc.o: src/os_proc.c include/os_proc.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(INC) -MMD -MP -c $< -o $@
 
-FRONTEND_SRCS := src/frontends/fe_asm.c src/frontends/fe_python.c src/frontends/fe_csharp.c src/frontends/fe_java.c
-FRONTEND_OBJ  := $(patsubst src/frontends/%.c,$(BUILD)/frontends/%.o,$(FRONTEND_SRCS))
+$(BUILD)/introspect.o: src/introspect.c include/core.h include/schema.h include/frontend.h include/mc_diag.h include/mc_cli.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(INC) $(LIBCLANG_INC) -MMD -MP -c $< -o $@
 
-$(BUILD)/frontends/%.o: src/frontends/%.c include/frontend.h include/schema.h
-	@mkdir -p $(BUILD)/frontends
+$(BUILD)/mc_dump.o: src/mc_dump.c include/core.h include/schema.h include/mc_cli.h
+	@mkdir -p $(BUILD)
 	$(CC) $(CFLAGS) $(INC) -MMD -MP -c $< -o $@
 
-$(BIN)/introspect$(EXE): src/introspect.c $(FRONTEND_OBJ) $(CORE_OBJ) $(LIBMARS)
-	@mkdir -p $(BIN)
-	$(CC) $(CFLAGS) $(LDFLAGS) $(INC) $(LIBCLANG_INC) -o $@ src/introspect.c $(FRONTEND_OBJ) $(CORE_OBJ) $(LIBMARS) $(LIBCLANG) $(SYS_LIBS)
+$(BUILD)/diff_contracts.o: src/diff_contracts.c include/core.h include/schema.h include/mc_cli.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(INC) -MMD -MP -c $< -o $@
+
+$(BUILD)/mc_prof_dump.o: src/mc_prof_dump.c third_party/spall.h include/mc_cli.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CFLAGS) $(INC) -MMD -MP -c $< -o $@
+
+$(BUILD)/frontends/%.o: src/frontends/%.c include/frontend.h include/schema.h include/core.h
+	@mkdir -p $(BUILD)/frontends
+	$(CC) $(CFLAGS) $(INC) -MMD -MP -c $< -o $@
 
 build/embed_fonts$(HOST_EXE): scripts/embed_fonts.c
 	@mkdir -p build
@@ -177,25 +159,13 @@ $(BUILD)/imgui/%.o: third_party/imgui/%.cpp
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -w $(IMGUI_INC) $(SDL_CFLAGS) $(FT_CFLAGS) -MMD -MP -c $< -o $@
 
-$(BUILD)/viewer/%.o: src/viewer/%.cpp src/viewer/viewer_state.h src/viewer/git_history.h include/core.h include/schema.h include/mc_prof.h
+$(BUILD)/viewer/%.o: src/viewer/%.cpp src/viewer/viewer_state.h src/viewer/git_history.h include/core.h include/schema.h include/mc_prof.h include/mc_cli.h
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) $(INC) $(IMGUI_INC) $(SDL_CFLAGS) $(FT_CFLAGS) -MMD -MP -c $< -o $@
 
-$(BIN)/ManagerC$(EXE): $(VIEWER_OBJ) $(IMGUI_OBJ) $(CORE_OBJ) $(LIBMARS)
+$(BIN)/ManagerC$(EXE): $(VIEWER_OBJ) $(IMGUI_OBJ) $(CLI_OBJ) $(FRONTEND_OBJ) $(CORE_OBJ)
 	@mkdir -p $(BIN)
-	$(CXX) $(CXXFLAGS) $(LDFLAGS) $(VIEWER_LDFLAGS) -o $@ $(VIEWER_OBJ) $(IMGUI_OBJ) $(CORE_OBJ) $(LIBMARS) $(SDL_LIBS) $(FT_LIBS) $(GL_LIBS) $(SYS_LIBS)
-
-$(BIN)/mc_dump$(EXE): src/mc_dump.c $(CORE_OBJ) $(LIBMARS)
-	@mkdir -p $(BIN)
-	$(CC) $(CFLAGS) $(LDFLAGS) $(INC) -o $@ src/mc_dump.c $(CORE_OBJ) $(LIBMARS) $(SYS_LIBS)
-
-$(BIN)/diff_contracts$(EXE): src/diff_contracts.c $(CORE_OBJ) $(LIBMARS)
-	@mkdir -p $(BIN)
-	$(CC) $(CFLAGS) $(LDFLAGS) $(INC) -o $@ src/diff_contracts.c $(CORE_OBJ) $(LIBMARS) $(SYS_LIBS)
-
-$(BIN)/mc_prof_dump$(EXE): src/mc_prof_dump.c third_party/spall.h
-	@mkdir -p $(BIN)
-	$(CC) $(CFLAGS) $(LDFLAGS) $(INC) -o $@ src/mc_prof_dump.c
+	$(CXX) $(CXXFLAGS) $(LDFLAGS) $(VIEWER_LDFLAGS) -o $@ $(VIEWER_OBJ) $(IMGUI_OBJ) $(CLI_OBJ) $(FRONTEND_OBJ) $(CORE_OBJ) $(SDL_LIBS) $(FT_LIBS) $(GL_LIBS) $(SYS_LIBS)
 
 ifeq ($(TARGET),win64)
 $(BIN)/SDL2.dll: $(WIN_SDL2)/bin/SDL2.dll
@@ -212,28 +182,28 @@ $(BIN)/lib/clang/.copied: $(WIN_LLVM)/bin/libclang.dll
 	@touch $@
 endif
 
--include $(CORE_OBJ:.o=.d) $(FRONTEND_OBJ:.o=.d) $(VIEWER_OBJ:.o=.d) $(IMGUI_OBJ:.o=.d)
-$(BIN)/introspect$(EXE) $(BIN)/mc_dump$(EXE) $(BIN)/diff_contracts$(EXE): $(wildcard include/*.h)
-$(CORE_OBJ) $(FRONTEND_OBJ) $(VIEWER_OBJ) $(BIN)/mc_prof_dump$(EXE): Makefile
+-include $(CORE_OBJ:.o=.d) $(CLI_OBJ:.o=.d) $(FRONTEND_OBJ:.o=.d) $(VIEWER_OBJ:.o=.d) $(IMGUI_OBJ:.o=.d)
+$(CORE_OBJ) $(CLI_OBJ) $(FRONTEND_OBJ) $(VIEWER_OBJ): Makefile
 
-$(BIN)/check_graph $(BIN)/index_contract $(BIN)/marshal_review: $(BIN)/%: tests/%.c $(CORE_OBJ) $(LIBMARS)
-	@mkdir -p $(BIN)
+# Test and benchmark helpers live under $(BUILD)/test so bin/ stays clean.
+$(TESTBIN)/check_graph $(TESTBIN)/index_contract: $(TESTBIN)/%: tests/%.c $(CORE_OBJ)
+	@mkdir -p $(TESTBIN)
 	$(CC) $(CFLAGS) $(INC) -o $@ $^ -lm -lpthread -ldl
 
-$(BIN)/prof_test: tests/prof_test.c $(BUILD)/mc_prof.o $(BUILD)/mc_diag.o
-	@mkdir -p $(BIN)
+$(TESTBIN)/prof_test: tests/prof_test.c $(BUILD)/mc_prof.o $(BUILD)/mc_diag.o
+	@mkdir -p $(TESTBIN)
 	$(CC) $(CFLAGS) -g $(INC) $(LDFLAGS) -o $@ $^ -pthread -ldl
 
-$(BIN)/stress_test: tests/stress_test.cpp $(BUILD)/viewer/work_pool.o $(BUILD)/os_proc.o $(BUILD)/mc_prof.o include/mc_base.h
-	@mkdir -p $(BIN)
+$(TESTBIN)/stress_test: tests/stress_test.cpp $(BUILD)/viewer/work_pool.o $(BUILD)/os_proc.o $(BUILD)/mc_prof.o include/mc_base.h
+	@mkdir -p $(TESTBIN)
 	$(CXX) $(CXXFLAGS) $(INC) $(SDL_CFLAGS) -o $@ $(filter-out %.h,$^) $(SDL_LIBS) -lpthread
 
-$(BIN)/bench_gate: scripts/bench_gate.c $(BUILD)/os_proc.o
-	@mkdir -p $(BIN)
+$(TESTBIN)/bench_gate: scripts/bench_gate.c $(BUILD)/os_proc.o
+	@mkdir -p $(TESTBIN)
 	$(CC) $(CFLAGS) $(INC) -o $@ $^
 
-$(BIN)/check_sanitizers: tests/check_sanitizers.c $(BUILD)/os_proc.o
-	@mkdir -p $(BIN)
+$(TESTBIN)/check_sanitizers: tests/check_sanitizers.c $(BUILD)/os_proc.o
+	@mkdir -p $(TESTBIN)
 	$(CC) $(CFLAGS) $(INC) -o $@ $^
 
 .PHONY: gate check stress test-tsan bench prof-coz
@@ -241,30 +211,29 @@ $(BIN)/check_sanitizers: tests/check_sanitizers.c $(BUILD)/os_proc.o
 test gate: check
 	$(MAKE) test-stress
 
-check: all $(BIN)/check_graph $(BIN)/prof_test $(BIN)/index_contract $(BIN)/marshal_review
-	MC_NO_CACHE=1 $(BIN)/check_graph $(BIN) $(BUILD)/test
-	timeout 10s $(BIN)/index_contract $(BUILD)/test/packet_demo.marshal $(BUILD)/test
-	timeout 10s $(BIN)/marshal_review
-	timeout 20s $(BIN)/prof_test $(BIN)/mc_prof_dump
+check: all $(TESTBIN)/check_graph $(TESTBIN)/prof_test $(TESTBIN)/index_contract
+	MC_NO_CACHE=1 $(TESTBIN)/check_graph $(BIN) $(BUILD)/test
+	timeout 10s $(TESTBIN)/index_contract $(BUILD)/test/packet_demo.mcidx $(BUILD)/test
+	timeout 20s $(TESTBIN)/prof_test $(BIN)/ManagerC
 
-stress: $(BIN)/stress_test
-	timeout 30s $(BIN)/stress_test
+stress: $(TESTBIN)/stress_test
+	timeout 30s $(TESTBIN)/stress_test
 
 SAN_FLAGS = -O1 -fno-pie -no-pie -fno-omit-frame-pointer -fno-sanitize-recover=all
-test-stress: $(BIN)/check_sanitizers
+test-stress: $(TESTBIN)/check_sanitizers
 	$(MAKE) BUILD=build/san BIN=build/san/bin INSTRUMENT="$(SAN_FLAGS) -fsanitize=address,undefined" check stress
-	$(BIN)/check_sanitizers build/san/bin/stress_test
+	$(TESTBIN)/check_sanitizers build/san/test/stress_test
 
 test-tsan:
 	$(MAKE) BUILD=build/tsan BIN=build/tsan/bin INSTRUMENT="$(SAN_FLAGS) -fsanitize=thread" stress
 
-bench: all $(BIN)/bench_gate
-	$(BIN)/bench_gate --build '$(CC) $(CFLAGS)' $(BENCH_ARGS)
+bench: all $(TESTBIN)/bench_gate
+	$(TESTBIN)/bench_gate --build '$(CC) $(CFLAGS)' $(BENCH_ARGS)
 
 prof-coz:
 	@command -v coz >/dev/null || { echo 'Requires coz and coz.h'; exit 1; }
 	$(MAKE) BUILD=build/coz BIN=build/coz/bin INSTRUMENT=-DMC_COZ all
-	coz run --- build/coz/bin/$(or $(PROGRAM),introspect) $(ARGS)
+	coz run --- build/coz/bin/ManagerC $(ARGS)
 
 WIN_SDL2_URL ?= https://github.com/libsdl-org/SDL/releases/download/release-2.30.11/SDL2-devel-2.30.11-mingw.tar.gz
 WIN_LLVM_URL ?= https://github.com/llvm/llvm-project/releases/download/llvmorg-14.0.6/LLVM-14.0.6-win64.exe
@@ -285,12 +254,12 @@ win-deps:
 		tar -xzf "$(WIN_DEPS_DIR)/sdl2.tar.gz" -C "$(WIN_DEPS_DIR)/sdl2" --strip-components=1; \
 		rm -f "$(WIN_DEPS_DIR)/sdl2.tar.gz"; \
 	fi
-	@if [ ! -f "$(WIN_DEPS_DIR)/llvm/bin/libclang.dll" ] || [ ! -f "$(WIN_DEPS_DIR)/llvm/lib/libclang.lib" ] || [ ! -d "$(WIN_DEPS_DIR)/llvm/lib/clang" ]; then \
-		echo "Fetching Windows LLVM 14 libclang (dll, import lib, builtin headers)..."; \
+	@if [ ! -f "$(WIN_DEPS_DIR)/llvm/bin/libclang.dll" ] || [ ! -d "$(WIN_DEPS_DIR)/llvm/lib/clang" ]; then \
+		echo "Fetching Windows LLVM 14 libclang (dll and builtin headers)..."; \
 		command -v 7z >/dev/null || { echo "Error: 7z is required to extract LLVM win64 archive (sudo apt install p7zip-full)"; exit 1; }; \
 		mkdir -p "$(WIN_DEPS_DIR)/llvm"; \
 		curl -fL --retry 3 -o "$(WIN_DEPS_DIR)/llvm.exe" "$(WIN_LLVM_URL)"; \
-		7z x -y "-o$(WIN_DEPS_DIR)/llvm" "$(WIN_DEPS_DIR)/llvm.exe" bin/libclang.dll lib/libclang.lib lib/clang/14.0.6/include >/dev/null; \
+		7z x -y "-o$(WIN_DEPS_DIR)/llvm" "$(WIN_DEPS_DIR)/llvm.exe" bin/libclang.dll lib/clang/14.0.6/include >/dev/null; \
 		rm -f "$(WIN_DEPS_DIR)/llvm.exe"; \
 	fi
 	@if [ ! -f "$(WIN_DEPS_DIR)/freetype/lib/libfreetype.a" ]; then \
@@ -321,37 +290,37 @@ WINE ?= wine64
 win-test: win
 	@mkdir -p build/win64/test
 	@if [ "$(OS)" = "Windows_NT" ]; then RUN=""; else command -v $(WINE) >/dev/null || { echo "Requires $(WINE)"; exit 1; }; export WINEDEBUG=-all; RUN="$(WINE)"; fi; \
-	MC_NO_CACHE=1 $$RUN bin/win64/introspect.exe --files samples/packet_demo/sim.c samples/packet_demo/ui.c --out build/win64/test/packet_demo.marshal --src-root samples/packet_demo -Isamples/packet_demo && \
-	$$RUN bin/win64/mc_dump.exe build/win64/test/packet_demo.marshal >/dev/null && \
-	$$RUN bin/win64/diff_contracts.exe build/win64/test/packet_demo.marshal build/win64/test/packet_demo.marshal build/win64/test/diff.marshal && \
-	$$RUN bin/win64/ManagerC.exe build/win64/test/packet_demo.marshal --headless-check && \
-	MC_NO_CACHE=1 $$RUN bin/win64/introspect.exe --files tests/fixtures/java/Counter.java --out build/win64/test/java.marshal --src-root tests/fixtures/java && \
-	$$RUN bin/win64/ManagerC.exe build/win64/test/java.marshal --headless-check
+	MC_NO_CACHE=1 $$RUN bin/win64/ManagerC.exe --introspect --dir samples/packet_demo --out build/win64/test/packet_demo.mcidx && \
+	$$RUN bin/win64/ManagerC.exe --dump build/win64/test/packet_demo.mcidx >/dev/null && \
+	$$RUN bin/win64/ManagerC.exe --diff-contracts build/win64/test/packet_demo.mcidx build/win64/test/packet_demo.mcidx build/win64/test/diff.mcdiff && \
+	$$RUN bin/win64/ManagerC.exe build/win64/test/packet_demo.mcidx --headless-check && \
+	MC_NO_CACHE=1 $$RUN bin/win64/ManagerC.exe --introspect --dir tests/fixtures/java --out build/win64/test/java.mcidx && \
+	$$RUN bin/win64/ManagerC.exe build/win64/test/java.mcidx --headless-check
 
 help:
 	@printf '%s\n' \
 	  'ManagerC build targets:' \
-	  '  make            Build Linux binaries in bin/ (ManagerC, introspect, mc_dump, diff_contracts, mc_prof_dump)' \
+	  '  make            Build Linux single executable in bin/ManagerC' \
 	  '  make test       Run full Linux gate (graph fixtures, contracts, profiler, ASan/UBSan stress & controls)' \
-	  '  make win        Cross-compile self-contained Win64 bundle in bin/win64/ (auto-fetches SDL2 + libclang)' \
-	  '  make win-deps   Download/cache Win64 SDL2 & LLVM 14 libclang into build/win64/deps/' \
-	  '  make win-test   Build Win64 and smoke-test ManagerC, introspect, mc_dump, diff_contracts under Wine' \
+	  '  make win        Cross-compile self-contained Win64 bundle in bin/win64/ (ManagerC.exe + runtime DLLs)' \
+	  '  make win-deps   Download/cache Win64 SDL2, FreeType, and LLVM 14 libclang into build/win64/deps/' \
+	  '  make win-test   Build Win64 and smoke-test ManagerC.exe (--introspect, --dump, --diff-contracts, viewer) under Wine' \
 	  '  make bench      Run ManagerC (and optional RAMSHACKLE=path) performance benchmarks' \
-	  '  make debug      Build Linux binaries with ASan + UBSan' \
+	  '  make debug      Build Linux binary with ASan + UBSan' \
 	  '  make clean      Remove compiled objects and bin/ (preserves cached build/win64/deps/)' \
 	  '  make distclean  Remove all build outputs, caches, and downloaded Win64 deps' \
 	  '' \
 	  'Overrides:' \
+	  '  DEBUG=1                                Keep DWARF debug info in Win64 builds' \
 	  '  WIN_SDL2=/path/to/x86_64-w64-mingw32   Use existing MinGW SDL2 prefix' \
-	  '  WIN_LLVM=/path/to/LLVM                 Use existing Windows LLVM install (bin/libclang.dll + lib/libclang.lib)' \
-	  '  LIBCLANG_PATH=/path/to/llvm/lib        Override Linux libclang.so.1 directory'
+	  '  WIN_LLVM=/path/to/LLVM                 Use existing Windows LLVM install (bin/libclang.dll + lib/clang/...)'
 
 clean:
 	rm -rf $(BIN) bin/win64 build/win64/obj build/win64/test
-	rm -rf build/*.o build/*.d build/*.a build/marshal build/frontends build/viewer build/imgui build/san build/tsan build/coz build/test
+	rm -rf build/*.o build/*.d build/*.a build/frontends build/viewer build/imgui build/san build/tsan build/coz build/test
 
 distclean: clean
-	rm -rf build codebase_index.marshal *.marshal *.spall imgui.ini last_spikes.txt .managerc_files.txt .managerc_tucache
+	rm -rf build codebase_index.mcidx *.mcidx *.mcdiff *.mcpin *.marshal *.spall imgui.ini last_spikes.txt .managerc_files.txt .managerc_tucache
 
 prof:
 	python3 scripts/view_prof.py

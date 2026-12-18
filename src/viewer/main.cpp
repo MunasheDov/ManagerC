@@ -3,6 +3,7 @@
 #include "os_proc.h"
 #include "mc_prof.h"
 #include "mc_diag.h"
+#include "mc_cli.h"
 #include "sdf_renderer.h"
 #include "embedded_fonts.h"
 #include "imgui.h"
@@ -41,6 +42,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <unistd.h>
 #endif
 
 #define STB_IMAGE_WRITE_IMPLEMENTATION
@@ -96,69 +99,42 @@ struct ScriptPlayer {
 };
 
 
-static std::string to_lower_ascii(std::string s) {
-    for (char &c : s) {
-        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+static std::string self_exe_path(const char *argv0) {
+#ifdef _WIN32
+    char buf[4096];
+    DWORD n = GetModuleFileNameA(NULL, buf, sizeof(buf));
+    if (n > 0 && n < sizeof(buf)) return std::string(buf, n);
+#else
+    char buf[4096];
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n > 0) {
+        buf[n] = '\0';
+        return std::string(buf, (size_t)n);
     }
-    return s;
-}
-
-static bool skip_scan_dir(const fs::path &root_dir, const std::string &name) {
-    std::string lo = to_lower_ascii(name);
-    if (lo == ".git" || lo == ".managerc_tucache" || lo == "build" || lo == "builds" ||
-        lo == "bin" || lo == "obj" || lo == "exportedobj" ||
-        lo == ".gradle" || lo == "gradle" || lo == "target" ||
-        lo == ".idea" || lo == ".vs" || lo == ".vscode" || lo == ".consulo" ||
-        lo == ".external-build-work" || lo == ".venv" || lo == "venv" || lo == "__pycache__" ||
-        lo == "third_party" || lo == "node_modules" ||
-        lo == "library" || lo == "library_external" || lo == "temp" ||
-        lo == "logs" || lo == "usersettings" || lo == "memorycaptures" ||
-        lo == "profilercaptures" || lo == "recordings" || lo == "artifacts" ||
-        lo == "codecoverage" || lo == "serverdata" || lo == "steamworks-sdk") return true;
+#endif
     std::error_code ec;
-    if (lo == "samples" && fs::is_directory(root_dir / "src", ec)) return true;
-    /* In Unity projects (has Assets/), skip vendored Asset Store / plugin folders by default */
-    if (fs::is_directory(root_dir / "Assets", ec)) {
-        if (lo == "_packages" || lo == "plugins" || lo == "unity-ui-extensions" ||
-            lo == "ingamedebugconsole" || lo == "shadercontrol" || lo == "packages")
-            return true;
-    }
-    return false;
+    fs::path p = fs::weakly_canonical(fs::path(argv0 ? argv0 : "ManagerC"), ec);
+    return ec ? std::string(argv0 ? argv0 : "ManagerC") : p.string();
 }
 
-static bool is_supported_src_ext(const std::string &ext_raw, bool *out_is_c_like = nullptr) {
-    std::string ext = to_lower_ascii(ext_raw);
-    if (ext == ".c" || ext == ".cpp" || ext == ".cc" || ext == ".cxx") {
-        if (out_is_c_like) *out_is_c_like = true;
-        return true;
-    }
-    if (ext == ".asm" || ext == ".inc" || ext == ".s" || ext == ".uasm" ||
-        ext == ".py" || ext == ".cs" || ext == ".java") {
-        return true;
-    }
-    return false;
-}
-
-static bool is_supported_hdr_ext(const std::string &ext_raw) {
-    std::string ext = to_lower_ascii(ext_raw);
-    return ext == ".h" || ext == ".hpp";
-}
-
-static bool is_index_fresh(const fs::path &dir, const fs::path &marshal_path) {
+static bool is_index_fresh(const fs::path &dir, const fs::path &index_path) {
     std::error_code ec;
-    if (!fs::exists(marshal_path, ec) || fs::file_size(marshal_path, ec) < 2048) return false;
-    auto idx_time = fs::last_write_time(marshal_path, ec);
+    if (!fs::exists(index_path, ec) || fs::file_size(index_path, ec) < 192) return false;
+    auto idx_time = fs::last_write_time(index_path, ec);
     if (ec) return false;
+    int is_unity = fs::is_directory(dir / "Assets", ec) ? 1 : 0;
+    int has_src  = fs::is_directory(dir / "src", ec) ? 1 : 0;
+    ec.clear();
     for (auto it = fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied, ec);
          !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
         std::error_code eec;
         if (it->is_directory(eec)) {
-            if (skip_scan_dir(dir, it->path().filename().string())) it.disable_recursion_pending();
+            if (mc_skip_scan_dir(it->path().filename().string().c_str(), is_unity, has_src))
+                it.disable_recursion_pending();
             continue;
         }
         if (it->is_regular_file(eec)) {
-            std::string ext = it->path().extension().string();
-            if (is_supported_src_ext(ext) || is_supported_hdr_ext(ext)) {
+            if (mc_classify_src_ext(it->path().filename().string().c_str()) != 0) {
                 auto ft = it->last_write_time(eec);
                 if (!eec && ft > idx_time) return false;
             }
@@ -167,138 +143,16 @@ static bool is_index_fresh(const fs::path &dir, const fs::path &marshal_path) {
     return true;
 }
 
-static bool build_introspect_argv(const char *argv0, const std::string &dir_str,
-                                  const std::string &out_marshal, const std::string &files_list_path,
-                                  std::vector<std::string> &out_argv, int &out_total_tus) {
-    out_argv.clear();
-    std::error_code ec;
-    fs::path dir = fs::weakly_canonical(fs::path(dir_str), ec);
-    if (ec) { ec.clear(); dir = fs::path(dir_str); }
-    fs::path exe_dir;
-#ifdef _WIN32
-    char mod_buf[4096];
-    DWORD mod_n = GetModuleFileNameA(NULL, mod_buf, sizeof(mod_buf));
-    if (mod_n > 0 && mod_n < sizeof(mod_buf)) {
-        exe_dir = fs::path(mod_buf).parent_path();
-    } else {
-        exe_dir = fs::weakly_canonical(fs::path(argv0), ec).parent_path();
-        ec.clear();
-    }
-    fs::path introspect_bin = exe_dir / "introspect.exe";
-    if (!fs::exists(introspect_bin, ec)) introspect_bin = "introspect.exe";
-#else
-    exe_dir = fs::weakly_canonical(fs::path(argv0), ec).parent_path();
-    ec.clear();
-    fs::path introspect_bin = exe_dir / "introspect";
-    if (!fs::exists(introspect_bin, ec)) introspect_bin = "introspect";
-#endif
-    ec.clear();
-
-    out_total_tus = 0;
-    fs::path cc_json = dir / "compile_commands.json";
-    if (!fs::exists(cc_json, ec)) cc_json = dir / "build" / "compile_commands.json";
-
-    if (fs::exists(cc_json, ec)) {
-        out_argv = { introspect_bin.string(), cc_json.generic_string(), out_marshal, "--src-root", dir.generic_string() };
-        return true;
-    }
-
-    std::vector<std::string> src_files, h_files;
-    bool has_c_like = false;
-    ec.clear();
-    for (auto it = fs::recursive_directory_iterator(dir, fs::directory_options::skip_permission_denied, ec);
-         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
-        std::error_code eec;
-        if (it->is_directory(eec)) {
-            if (skip_scan_dir(dir, it->path().filename().string())) it.disable_recursion_pending();
-            continue;
-        }
-        if (it->is_regular_file(eec)) {
-            std::string ext = it->path().extension().string();
-            bool c_like = false;
-            if (is_supported_src_ext(ext, &c_like)) {
-                if (c_like) has_c_like = true;
-                src_files.push_back(it->path().generic_string());
-            } else if (is_supported_hdr_ext(ext)) {
-                h_files.push_back(it->path().generic_string());
-            }
-        }
-    }
-    if (src_files.empty() && !h_files.empty()) {
-        src_files = std::move(h_files);
-        has_c_like = true;
-    }
-    if (src_files.empty()) {
-        fprintf(stderr, "ManagerC: no supported source files found in '%s'\n", dir.string().c_str());
-        return false;
-    }
-    out_total_tus = (int)src_files.size();
-
-    /* Write file list to temporary manifest so we never pass a 110 KB shell cmdline. */
-    FILE *lf = fopen(files_list_path.c_str(), "wb");
-    if (!lf) return false;
-    for (const auto &f : src_files) {
-        fwrite(f.data(), 1, f.size(), lf);
-        fputc('\n', lf);
-    }
-    fclose(lf);
-
-    out_argv.push_back(introspect_bin.string());
-    out_argv.push_back("--files-from");
-    out_argv.push_back(files_list_path);
-    out_argv.push_back("--out");
-    out_argv.push_back(out_marshal);
-    out_argv.push_back("--src-root");
-    out_argv.push_back(dir.generic_string());
-
-    if (has_c_like) {
-        std::vector<std::string> inc_dirs;
-        auto add_inc = [&](const fs::path &p) {
-            if (inc_dirs.size() >= 60) return;
-            std::error_code iec;
-            if (fs::is_directory(p, iec)) inc_dirs.push_back(p.generic_string());
-        };
-        add_inc(dir);
-        ec.clear();
-        for (auto it = fs::directory_iterator(dir, fs::directory_options::skip_permission_denied, ec);
-             !ec && it != fs::directory_iterator(); it.increment(ec)) {
-            std::error_code eec;
-            if (!it->is_directory(eec)) continue;
-            std::string name = it->path().filename().string();
-            if (skip_scan_dir(dir, name)) continue;
-            add_inc(it->path());
-            if (name == "third_party" || name == "src") {
-                std::error_code sec;
-                for (auto sit = fs::directory_iterator(it->path(), fs::directory_options::skip_permission_denied, sec);
-                     !sec && sit != fs::directory_iterator(); sit.increment(sec)) {
-                    std::error_code seec;
-                    if (sit->is_directory(seec)) {
-                        add_inc(sit->path());
-                        if (fs::is_directory(sit->path() / "backends", seec)) add_inc(sit->path() / "backends");
-                    }
-                }
-            }
-        }
-        for (const auto &id : inc_dirs) out_argv.push_back("-I" + id);
-        std::error_code sdl_ec;
-        if (fs::is_directory("/usr/include/SDL2", sdl_ec)) out_argv.push_back("-I/usr/include/SDL2");
-    }
-    return true;
-}
-
-static bool index_directory_sync(const char *argv0, const std::string &dir_str, std::string &out_marshal) {
+static bool index_directory_sync(const char *argv0, const std::string &dir_str, std::string &out_index) {
     std::error_code ec;
     fs::path dir = fs::weakly_canonical(fs::path(dir_str), ec);
     if (ec) dir = fs::path(dir_str);
-    out_marshal = (dir / "codebase_index.marshal").string();
-    std::string flist = out_marshal + ".files.tmp";
-    std::vector<std::string> args;
-    int total_tus = 0;
-    if (!build_introspect_argv(argv0, dir_str, out_marshal, flist, args, total_tus)) return false;
-    std::vector<const char *> cargv;
-    cargv.reserve(args.size() + 1);
-    for (const auto &a : args) cargv.push_back(a.c_str());
-    cargv.push_back(nullptr);
+    out_index = (dir / "codebase_index.mcidx").string();
+    std::string self = self_exe_path(argv0);
+    std::string dir_gen = dir.generic_string();
+    const char *cargv[] = {
+        self.c_str(), "--introspect", "--dir", dir_gen.c_str(), "--out", out_index.c_str(), nullptr
+    };
     printf("ManagerC: indexing %s ...\n", dir.string().c_str());
     int rc = -1;
     std::string last_diag;
@@ -311,9 +165,7 @@ static bool index_directory_sync(const char *argv0, const std::string &dir_str, 
     OsProcOpts opts = {};
     opts.timeout_ms = 600000;
     opts.merge_stderr = 1;
-    os_proc_run_lines(cargv.data(), &opts, on_sync_line, &last_diag, &rc);
-    std::error_code rm_ec;
-    fs::remove(flist, rm_ec);
+    os_proc_run_lines(cargv, &opts, on_sync_line, &last_diag, &rc);
     if (rc != 0) {
         fprintf(stderr, "ManagerC: introspect failed (exit %d)%s%s\n", rc,
                 last_diag.empty() ? "" : ": ", last_diag.c_str());
@@ -326,7 +178,7 @@ struct BgIndexer;
 
 struct IndexJob {
     BgIndexer *self;
-    std::string argv0_s, dir_str, tmp_p, final_p, flist_p;
+    std::string argv0_s, dir_str, tmp_p, final_p;
     ViewMode vm;
     DiffScope dscope;
     bool buoyancy_heat;
@@ -425,25 +277,14 @@ static void bg_index_job_run(void *vp, const McCancel *cancel) {
     }
     if (mc_cancelled(cancel)) return;
     if (do_introspect) {
-        std::vector<std::string> args;
-        int total_tus = 0;
-        bool built = false;
-        {
-            MC_PROF_SCOPE("bg_indexer_build_cmd");
-            built = build_introspect_argv(j->argv0_s.c_str(), j->dir_str, j->tmp_p, j->flist_p, args, total_tus);
-        }
-        if (!built) {
-            j->job_err = "No supported source files found in " + j->dir_str;
-            return;
-        }
-        if (mc_cancelled(cancel)) { fs::remove(j->flist_p, f_ec); return; }
-        self->total.store(total_tus);
+        std::string self_bin = self_exe_path(j->argv0_s.c_str());
+        std::string dir_gen = fs::path(j->dir_str).generic_string();
+        if (mc_cancelled(cancel)) return;
         { std::lock_guard<std::mutex> lk(self->mu); self->stage = "Indexing"; }
 
-        std::vector<const char *> cargv;
-        cargv.reserve(args.size() + 1);
-        for (const auto &a : args) cargv.push_back(a.c_str());
-        cargv.push_back(nullptr);
+        const char *cargv[] = {
+            self_bin.c_str(), "--introspect", "--dir", dir_gen.c_str(), "--out", j->tmp_p.c_str(), nullptr
+        };
 
         int rc = -1;
         IntrospectLineCtx lctx;
@@ -454,9 +295,8 @@ static void bg_index_job_run(void *vp, const McCancel *cancel) {
             opts.timeout_ms = 600000;
             opts.merge_stderr = 1;
             opts.cancel_flag = cancel;
-            os_proc_run_lines(cargv.data(), &opts, bg_on_introspect_line, &lctx, &rc);
+            os_proc_run_lines(cargv, &opts, bg_on_introspect_line, &lctx, &rc);
         }
-        fs::remove(j->flist_p, f_ec);
         if (mc_cancelled(cancel)) { fs::remove(j->tmp_p, f_ec); return; }
         if (rc != 0) {
             fs::remove(j->tmp_p, f_ec);
@@ -482,7 +322,7 @@ static void bg_index_job_run(void *vp, const McCancel *cancel) {
     char lerr[256] = {};
     bool loaded_ok = false;
     {
-        MC_PROF_SCOPE("bg_indexer_load_marshal");
+        MC_PROF_SCOPE("bg_indexer_load_index");
         loaded_ok = core_load_graph(j->final_p.c_str(), &stg->idx, lerr, sizeof(lerr));
     }
     if (!loaded_ok) {
@@ -538,9 +378,8 @@ static bool bg_indexer_start(BgIndexer *bg, const char *argv0, const std::string
     std::error_code ec;
     fs::path dir = fs::weakly_canonical(fs::path(dir_str), ec);
     if (ec) dir = fs::path(dir_str);
-    std::string final_p = (dir / "codebase_index.marshal").string();
+    std::string final_p = (dir / "codebase_index.mcidx").string();
     std::string tmp_p   = final_p + ".tmp";
-    std::string flist_p = final_p + ".files.tmp";
 
     {
         std::lock_guard<std::mutex> lk(bg->mu);
@@ -563,7 +402,6 @@ static bool bg_indexer_start(BgIndexer *bg, const char *argv0, const std::string
     j->dir_str = dir.string();
     j->tmp_p = tmp_p;
     j->final_p = final_p;
-    j->flist_p = flist_p;
     j->vm = vm;
     j->dscope = dscope;
     j->buoyancy_heat = buoyancy_heat;
@@ -687,7 +525,7 @@ static void update_window_title(SDL_Window *window, const ViewerState &st) {
     std::error_code ec;
     fs::path p = fs::weakly_canonical(fs::path(st.index_path), ec);
     if (ec) p = fs::path(st.index_path);
-    std::string name = (p.filename() == "codebase_index.marshal" && p.has_parent_path())
+    std::string name = (p.filename() == "codebase_index.mcidx" && p.has_parent_path())
                      ? p.parent_path().filename().string()
                      : p.filename().string();
     std::string title = "ManagerC — " + (name.empty() ? p.string() : name);
@@ -762,7 +600,7 @@ static bool open_project_or_index(ViewerState &st, const char *argv0, const std:
         fs::path dir = fs::weakly_canonical(fs::path(target_path), ec);
         if (ec) dir = fs::path(target_path);
         st.project_dir = dir.string();
-        fs::path cached_marshal = dir / "codebase_index.marshal";
+        fs::path cached_marshal = dir / "codebase_index.mcidx";
 
         /* Interactive async path: NEVER block the UI thread (directory scan, introspect, load, layout all off-thread)! */
         if (bg) {
@@ -946,6 +784,30 @@ struct ViewBench {
 };
 
 int main(int argc, char **argv) {
+    /* CLI subcommands run before SDL/OpenGL init so ManagerC is a single binary. */
+    if (argc >= 2) {
+        if (!strcmp(argv[1], "--introspect")) {
+            int r = mc_introspect_main(argc - 1, argv + 1);
+            fflush(stdout); fflush(stderr);
+            return r;
+        }
+        if (!strcmp(argv[1], "--dump")) {
+            int r = mc_dump_main(argc - 1, argv + 1);
+            fflush(stdout); fflush(stderr);
+            return r;
+        }
+        if (!strcmp(argv[1], "--diff-contracts")) {
+            int r = mc_diff_contracts_main(argc - 1, argv + 1);
+            fflush(stdout); fflush(stderr);
+            return r;
+        }
+        if (!strcmp(argv[1], "--prof-dump")) {
+            int r = mc_prof_dump_main(argc - 1, argv + 1);
+            fflush(stdout); fflush(stderr);
+            return r;
+        }
+    }
+
     ViewBench bench;
     const char *path = nullptr;
     const char *script_path = nullptr;
@@ -982,8 +844,8 @@ int main(int argc, char **argv) {
         initial_target = path;
     } else {
         std::error_code ec;
-        if (fs::exists("codebase_index.marshal", ec)) {
-            initial_target = "codebase_index.marshal";
+        if (fs::exists("codebase_index.mcidx", ec)) {
+            initial_target = "codebase_index.mcidx";
         }
     }
 

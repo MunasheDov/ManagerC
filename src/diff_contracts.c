@@ -1,6 +1,6 @@
 /*
- * diff_contracts — 4-Event Structural Diff between two codebase_index.marshal
- * snapshots (design doc §2, §4). Outputs diff.marshal (Marshall binary).
+ * diff_contracts — 4-Event Structural Diff between two codebase indexes.
+ * Outputs a native MCDIF binary file.
  *
  * Events:
  *   0 = NEW_MUTATOR     (function gained MUTATE/INIT/DESTROY access to a struct/field)
@@ -8,55 +8,87 @@
  *   2 = LAYOUT_CHANGE   (struct size, alignment, or field count changed)
  *   3 = SIG_CHANGE      (public function signature changed)
  *
- * Usage: diff_contracts <prev.marshal> <curr.marshal> <diff.marshal>
+ * Usage: diff_contracts <prev.mcidx> <curr.mcidx> <diff.mcdiff>
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "core.h"
-#include "marshal.h"
+#include "mc_cli.h"
 
 typedef struct {
-    uint32_t kind;
-    char sid[256];
-    char detail[256];
-} DiffEvent;
+    DiffEvent *items;
+    uint32_t   count;
+    uint32_t   cap;
+} EventList;
 
-static DiffEvent *g_events = NULL;
-static uint32_t g_nevents = 0, g_cap = 0;
-
-static void add_event(uint32_t kind, const char *sid, const char *detail) {
-    if (g_nevents >= g_cap) {
-        g_cap = g_cap ? g_cap * 2 : 64;
-        g_events = realloc(g_events, g_cap * sizeof(DiffEvent));
+static void add_event(EventList *el, uint32_t kind, const char *sid, const char *detail) {
+    if (el->count >= el->cap) {
+        el->cap = el->cap ? el->cap * 2 : 64;
+        DiffEvent *n = (DiffEvent *)realloc(el->items, el->cap * sizeof(DiffEvent));
+        if (!n) { fprintf(stderr, "diff_contracts: out of memory\n"); exit(1); }
+        el->items = n;
     }
-    DiffEvent *ev = &g_events[g_nevents++];
+    DiffEvent *ev = &el->items[el->count++];
     ev->kind = kind;
     snprintf(ev->sid, sizeof(ev->sid), "%s", sid ? sid : "");
     snprintf(ev->detail, sizeof(ev->detail), "%s", detail ? detail : "");
 }
 
-static int find_struct_by_sid(const CodebaseIndex *idx, const char *sid) {
-    for (uint32_t i = 0; i < idx->struct_count; i++)
+typedef struct {
+    uint32_t *slots; /* stores index + 1; 0 = empty */
+    uint32_t  mask;
+} SidIndex;
+
+static uint32_t sid_hash(const char *s) {
+    uint32_t h = 2166136261u;
+    for (; *s; s++) { h ^= (uint8_t)*s; h *= 16777619u; }
+    return h;
+}
+
+static void sid_index_init(SidIndex *ix, uint32_t count) {
+    uint32_t cap = 64;
+    while (cap < count * 2) cap *= 2;
+    ix->slots = (uint32_t *)calloc(cap, sizeof(uint32_t));
+    ix->mask = cap - 1;
+}
+
+static int find_struct_by_sid(const CodebaseIndex *idx, const SidIndex *ix, const char *sid) {
+    if (!ix->slots) return -1;
+    uint32_t pos = sid_hash(sid) & ix->mask;
+    while (ix->slots[pos]) {
+        uint32_t i = ix->slots[pos] - 1;
         if (!strcmp(idx->structs[i].sid, sid)) return (int)i;
+        pos = (pos + 1) & ix->mask;
+    }
     return -1;
 }
 
-static int find_func_by_sid(const CodebaseIndex *idx, const char *sid) {
-    for (uint32_t i = 0; i < idx->function_count; i++)
+static int find_func_by_sid(const CodebaseIndex *idx, const SidIndex *ix, const char *sid) {
+    if (!ix->slots) return -1;
+    uint32_t pos = sid_hash(sid) & ix->mask;
+    while (ix->slots[pos]) {
+        uint32_t i = ix->slots[pos] - 1;
         if (!strcmp(idx->funcs[i].sid, sid)) return (int)i;
+        pos = (pos + 1) & ix->mask;
+    }
     return -1;
 }
 
-static int has_edge_sid(const CodebaseIndex *idx, const char *sid) {
-    for (uint32_t i = 0; i < idx->edge_count; i++)
+static int has_edge_sid(const CodebaseIndex *idx, const SidIndex *ix, const char *sid) {
+    if (!ix->slots) return 0;
+    uint32_t pos = sid_hash(sid) & ix->mask;
+    while (ix->slots[pos]) {
+        uint32_t i = ix->slots[pos] - 1;
         if (!strcmp(idx->edges[i].sid, sid)) return 1;
+        pos = (pos + 1) & ix->mask;
+    }
     return 0;
 }
 
-int main(int argc, char **argv) {
+int mc_diff_contracts_main(int argc, char **argv) {
     if (argc < 4) {
-        fprintf(stderr, "Usage: %s <prev.marshal> <curr.marshal> <diff.marshal>\n", argv[0]);
+        fprintf(stderr, "Usage: %s <prev.mcidx> <curr.mcidx> <diff.mcdiff>\n", argv[0]);
         return 2;
     }
 
@@ -72,10 +104,38 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    SidIndex prev_structs = {0}, prev_funcs = {0}, prev_edges = {0};
+    if (prev.struct_count) {
+        sid_index_init(&prev_structs, prev.struct_count);
+        for (uint32_t i = 0; i < prev.struct_count; i++) {
+            uint32_t pos = sid_hash(prev.structs[i].sid) & prev_structs.mask;
+            while (prev_structs.slots[pos]) pos = (pos + 1) & prev_structs.mask;
+            prev_structs.slots[pos] = i + 1;
+        }
+    }
+    if (prev.function_count) {
+        sid_index_init(&prev_funcs, prev.function_count);
+        for (uint32_t i = 0; i < prev.function_count; i++) {
+            uint32_t pos = sid_hash(prev.funcs[i].sid) & prev_funcs.mask;
+            while (prev_funcs.slots[pos]) pos = (pos + 1) & prev_funcs.mask;
+            prev_funcs.slots[pos] = i + 1;
+        }
+    }
+    if (prev.edge_count) {
+        sid_index_init(&prev_edges, prev.edge_count);
+        for (uint32_t i = 0; i < prev.edge_count; i++) {
+            uint32_t pos = sid_hash(prev.edges[i].sid) & prev_edges.mask;
+            while (prev_edges.slots[pos]) pos = (pos + 1) & prev_edges.mask;
+            prev_edges.slots[pos] = i + 1;
+        }
+    }
+
+    EventList evs = {0};
+
     /* 1. Layout / Wire Changes (kind = 2) */
     for (uint32_t i = 0; i < curr.struct_count; i++) {
         const StructRow *cs = &curr.structs[i];
-        int pi = find_struct_by_sid(&prev, cs->sid);
+        int pi = find_struct_by_sid(&prev, &prev_structs, cs->sid);
         if (pi < 0) continue;
         const StructRow *ps = &prev.structs[pi];
         if (cs->size_bytes != ps->size_bytes || cs->align_bytes != ps->align_bytes ||
@@ -84,7 +144,7 @@ int main(int argc, char **argv) {
             snprintf(det, sizeof(det), "size %u->%u align %u->%u fields %u->%u",
                      ps->size_bytes, cs->size_bytes, ps->align_bytes, cs->align_bytes,
                      ps->field_count, cs->field_count);
-            add_event(2, cs->sid, det);
+            add_event(&evs, 2, cs->sid, det);
         }
     }
 
@@ -92,67 +152,40 @@ int main(int argc, char **argv) {
     for (uint32_t i = 0; i < curr.function_count; i++) {
         const FuncRow *cf = &curr.funcs[i];
         if (cf->is_static) continue;
-        int pi = find_func_by_sid(&prev, cf->sid);
+        int pi = find_func_by_sid(&prev, &prev_funcs, cf->sid);
         if (pi < 0) continue;
         const FuncRow *pf = &prev.funcs[pi];
         if (strcmp(cf->signature, pf->signature) != 0) {
-            add_event(3, cf->sid, cf->signature);
+            add_event(&evs, 3, cf->sid, cf->signature);
         }
     }
 
     /* 3. New Mutators (kind = 0) and New Wall Crossings (kind = 1) */
     for (uint32_t i = 0; i < curr.edge_count; i++) {
         const EdgeRow *ce = &curr.edges[i];
-        if (has_edge_sid(&prev, ce->sid)) continue;
+        if (has_edge_sid(&prev, &prev_edges, ce->sid)) continue;
         if (ce->kind == EDGE_MUTATE || ce->kind == EDGE_INIT || ce->kind == EDGE_DESTROY) {
             if (ce->struct_idx < curr.struct_count)
-                add_event(0, curr.structs[ce->struct_idx].sid, ce->sid);
+                add_event(&evs, 0, curr.structs[ce->struct_idx].sid, ce->sid);
             if (ce->from_fn < curr.function_count)
-                add_event(0, curr.funcs[ce->from_fn].sid, ce->sid);
+                add_event(&evs, 0, curr.funcs[ce->from_fn].sid, ce->sid);
         }
         if (ce->from_fn < curr.function_count && ce->to_fn < curr.function_count) {
             uint32_t f1 = curr.funcs[ce->from_fn].file_idx;
             uint32_t f2 = curr.funcs[ce->to_fn].file_idx;
-            if (f1 != f2) add_event(1, curr.funcs[ce->from_fn].sid, ce->sid);
+            if (f1 != f2) add_event(&evs, 1, curr.funcs[ce->from_fn].sid, ce->sid);
         }
     }
 
-    /* Write diff.marshal */
-    size_t est = (size_t)g_nevents * 1024u + (1u << 20);
-    MarshalHandleHeader *h = marshal_handle_create_root(est, "DiffIndex", 0, "ManagerC 4-event diff v1");
-    if (!h) {
-        fprintf(stderr, "diff_contracts: marshal create_root failed\n");
-        core_free(&prev); core_free(&curr); free(g_events);
-        return 1;
-    }
+    int ok = core_write_diff(argv[3], evs.items, evs.count, err, sizeof(err));
+    if (!ok) fprintf(stderr, "diff_contracts: %s\n", err);
+    else printf("diff_contracts: %s -> %u structural diff events\n", argv[3], evs.count);
 
-    MarshalStructMember m[3];
-    memset(m, 0, sizeof(m));
-    m[0].type = MARSHAL_TYPE_UINT32; m[0].vector = 1;   m[0].name = "kind";
-    m[1].type = MARSHAL_TYPE_TEXT;   m[1].vector = 256; m[1].name = "sid";
-    m[2].type = MARSHAL_TYPE_TEXT;   m[2].vector = 256; m[2].name = "detail";
-
-    MarshalTypeID t_ev = marshal_struct_allocate(h, "DiffEventRow", "Structural diff event", 0, 3, m);
-    MarshalAllocationID evs_id = MARSHAL_ALLOCATION_NULL;
-    if (g_nevents > 0 && t_ev) {
-        marshal_allocation_allocate(h, g_nevents, t_ev, &evs_id, NULL, 0, TRUE);
-        marshal_pointer_root_set_create(h, "events", evs_id);
-    }
-    marshal_uint32_root_set_create(h, "version", 1);
-    marshal_uint32_root_set_create(h, "event_count", g_nevents);
-
-    for (uint32_t i = 0; i < g_nevents && evs_id; i++) {
-        marshal_uint32_index_set(h, evs_id, i, "kind", g_events[i].kind);
-        marshal_text_index_set(h, evs_id, i, "sid", g_events[i].sid);
-        marshal_text_index_set(h, evs_id, i, "detail", g_events[i].detail);
-    }
-
-    int ok = marshal_handle_write_to_file(h, argv[3]) == TRUE;
-    marshal_handle_free(h);
-    printf("diff_contracts: %s -> %u structural diff events\n", argv[3], g_nevents);
-
+    free(prev_structs.slots);
+    free(prev_funcs.slots);
+    free(prev_edges.slots);
     core_free(&prev);
     core_free(&curr);
-    free(g_events);
+    free(evs.items);
     return ok ? 0 : 1;
 }

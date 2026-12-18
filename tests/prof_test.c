@@ -59,7 +59,7 @@ static void check_trace(const char *dump) {
         close(output[0]);
         if (dup2(output[1], STDOUT_FILENO) < 0) _exit(126);
         close(output[1]);
-        execl(dump, dump, mc_prof_path(), "--spikes", "0", (char *)NULL);
+        execl(dump, dump, "--prof-dump", mc_prof_path(), "--spikes", "0", (char *)NULL);
         _exit(127);
     }
     close(output[1]);

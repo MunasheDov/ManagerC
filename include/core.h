@@ -12,42 +12,52 @@ extern "C" {
 
 /** Owned tables with inline strings. Release all rows with core_free. */
 typedef struct {
-    FileRow   *files;      uint32_t file_count;
-    StructRow *structs;    uint32_t struct_count;
-    FieldRow  *fields;     uint32_t field_count;
-    FuncRow   *funcs;      uint32_t function_count;
-    EdgeRow   *edges;      uint32_t edge_count;
-    SourceRow *sources;    uint32_t source_count;
-    ClusterRow *clusters;  uint32_t cluster_count; /* v2; 0 for v1 files */
-    uint32_t   generated_at;
+    FileRow    *files;     uint32_t file_count;
+    StructRow  *structs;   uint32_t struct_count;
+    FieldRow   *fields;    uint32_t field_count;
+    FuncRow    *funcs;     uint32_t function_count;
+    EdgeRow    *edges;     uint32_t edge_count;
+    SourceRow  *sources;   uint32_t source_count;
+    ClusterRow *clusters;  uint32_t cluster_count;
+    uint32_t    generated_at;
 } CodebaseIndex;
 
-/* Load + verify a .marshal index. Returns 1 on success. On failure
+/* Load + verify a .mcidx index. Returns 1 on success. On failure
    returns 0 and (if errmsg non-NULL) writes a short message. */
 int core_load_index(const char *path, CodebaseIndex *out, char *errmsg, size_t ecap);
 
 /** Load only the graph. No source table; function source ranges are zero. */
 int core_load_graph(const char *path, CodebaseIndex *out, char *errmsg, size_t ecap);
 
-/* Write an in-memory index to `path` as .marshal. Returns 1 on success. */
+/* Write an in-memory index to `path` atomically. Returns 1 on success. */
 int core_write_index(const char *path, const CodebaseIndex *idx, char *errmsg, size_t ecap);
 
-/* ---- Clustering helpers (Louvain results live in the index) ---- */
+/* ---- Structural diff (.mcdiff) & Pins (.mcpin) binary I/O ---- */
 
-/* Cluster id for a file row (INDEX_INVALID_IDX if unclustered/v1). */
+int core_write_diff(const char *path, const DiffEvent *events, uint32_t count,
+                    char *errmsg, size_t ecap);
+int core_load_diff(const char *path, DiffEvent **out_events, uint32_t *out_count,
+                   char *errmsg, size_t ecap);
+
+int core_write_pins(const char *path, const PinRow *pins, uint32_t count);
+int core_load_pins(const char *path, PinRow **out_pins, uint32_t *out_count);
+
+/* ---- Shared project directory & extension classification ---- */
+
+/* Returns 1 if directory `name` should be skipped during recursive scans. */
+int mc_skip_scan_dir(const char *name, int is_unity_root, int has_src_sibling);
+
+/* Classify a file path by extension:
+   0 = unsupported, 1 = C/C++ source, 2 = non-C frontend source, 3 = C/C++ header. */
+int mc_classify_src_ext(const char *path);
+
+/* ---- Lookup helpers & labels ---- */
+
 uint32_t core_file_cluster(const CodebaseIndex *idx, uint32_t file_idx);
-
-/* Find a function row by name (first match). INDEX_INVALID_IDX if none. */
 uint32_t core_find_func(const CodebaseIndex *idx, const char *name);
-
-/* Find a struct row by name (first match). INDEX_INVALID_IDX if none. */
 uint32_t core_find_struct(const CodebaseIndex *idx, const char *name);
-
-/* Find a field row by "Struct.field" sid or plain field name within struct_idx
-   (pass INDEX_INVALID_IDX for struct_idx to search all fields by name). */
 uint32_t core_find_field(const CodebaseIndex *idx, const char *name, uint32_t struct_idx);
 
-/* Human-readable labels. */
 const char *edge_kind_name(uint32_t kind);
 const char *source_kind_name(uint32_t kind);
 
@@ -68,18 +78,9 @@ typedef struct {
     int      level;       /* 0=signature 1=port skeleton 2=full body */
 } Annotation;
 
-/* Build a deduplicated Markdown prompt from `annots` and copy it to the
-   system clipboard (xclip/wl-copy/xsel fallback: attempts in order).
-   Returns number of characters generated (prompt length), or -1 on error.
-   The prompt is also returned via out_buf (truncated to out_cap-1). */
 long core_pack_prompt(const CodebaseIndex *idx, const Annotation *annots, int n_annots,
                       char *out_buf, size_t out_cap);
-
-/* Estimate tokens as chars/4 (design doc §5 live counter). */
 long core_estimate_tokens(const char *text);
-
-/* Copy `text` to the system clipboard. Returns 1 on success. */
-int core_clipboard_copy(const char *text);
 
 /* ---- Unified read-only mmap file loader (zero-copy, shared by introspect/frontends/viewer) ---- */
 
@@ -100,11 +101,9 @@ typedef struct {
     uint32_t     nlines;
 } McMappedLines;
 
-/* Map a regular file read-only (PROT_READ, MAP_PRIVATE). Returns 1 on success, 0 on error. */
 int  mc_mmap_open(const char *path, McMappedFile *out);
 void mc_mmap_close(McMappedFile *mf);
 
-/* Map a regular file read-only and index all line slices via memchr. Returns 1 on success, 0 on error. */
 int  mc_mmap_open_lines(const char *path, McMappedLines *out);
 void mc_mmap_close_lines(McMappedLines *ml);
 

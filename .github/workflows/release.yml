@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Release tag (e.g. v0.1.0)'
+        description: 'Release tag (e.g. v0.2.0)'
         required: true
         type: string
 
@@ -26,7 +26,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             gcc g++ make pkg-config libsdl2-dev libfreetype-dev libgl-dev libclang1-14 binutils
 
-      - name: Build and verify Linux binaries
+      - name: Build and verify Linux binary
         run: |
           make -j"$(nproc)" CC=gcc CXX=g++ all
           make -j"$(nproc)" CC=gcc CXX=g++ check
@@ -37,10 +37,11 @@ jobs:
         run: |
           STAGE="ManagerC-${TAG}-linux-x86_64"
           mkdir -p "${STAGE}"
-          cp bin/ManagerC bin/introspect bin/mc_dump bin/diff_contracts bin/mc_prof_dump "${STAGE}/"
+          cp bin/ManagerC "${STAGE}/"
+          strip --strip-unneeded "${STAGE}/ManagerC"
           cp LICENSE docs/BUILD.md "${STAGE}/"
           tar -czf "${STAGE}.tar.gz" "${STAGE}"
-          ls -lh "${STAGE}.tar.gz"
+          ls -lh "${STAGE}/ManagerC" "${STAGE}.tar.gz"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -69,12 +70,12 @@ jobs:
         run: |
           STAGE="ManagerC-${TAG}-win64"
           mkdir -p "${STAGE}"
-          cp bin/win64/*.exe bin/win64/*.dll "${STAGE}/"
+          cp bin/win64/ManagerC.exe bin/win64/*.dll "${STAGE}/"
           cp -r bin/win64/lib "${STAGE}/"
           rm -f "${STAGE}/lib/clang/.copied"
           cp LICENSE docs/BUILD.md "${STAGE}/"
           zip -rq "${STAGE}.zip" "${STAGE}"
-          ls -lh "${STAGE}.zip"
+          ls -lh "${STAGE}/ManagerC.exe" "${STAGE}.zip"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -101,18 +102,18 @@ jobs:
           New-Item -ItemType Directory -Force -Path test_out | Out-Null
 
           $env:MC_NO_CACHE = "1"
-          & "$bin\introspect.exe" --files samples/packet_demo/sim.c samples/packet_demo/ui.c --out test_out/packet_demo.marshal --src-root samples/packet_demo -Isamples/packet_demo
+          & "$bin\ManagerC.exe" --introspect --dir samples/packet_demo --out test_out/packet_demo.mcidx
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "$bin\mc_dump.exe" test_out/packet_demo.marshal | Select-Object -First 25
+          & "$bin\ManagerC.exe" --dump test_out/packet_demo.mcidx | Select-Object -First 25
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "$bin\diff_contracts.exe" test_out/packet_demo.marshal test_out/packet_demo.marshal test_out/diff.marshal
+          & "$bin\ManagerC.exe" --diff-contracts test_out/packet_demo.mcidx test_out/packet_demo.mcidx test_out/diff.mcdiff
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "$bin\ManagerC.exe" test_out/packet_demo.marshal --headless-check | Out-Host
+          & "$bin\ManagerC.exe" test_out/packet_demo.mcidx --headless-check | Out-Host
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          & "$bin\introspect.exe" --files tests/fixtures/java/Counter.java --out test_out/java.marshal --src-root tests/fixtures/java
+          & "$bin\ManagerC.exe" --introspect --dir tests/fixtures/java --out test_out/java.mcidx
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "$bin\ManagerC.exe" test_out/java.marshal --headless-check | Out-Host
+          & "$bin\ManagerC.exe" test_out/java.mcidx --headless-check | Out-Host
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   publish:
@@ -138,5 +139,5 @@ jobs:
             gh release create "${TAG}" ManagerC-* SHA256SUMS.txt \
               --repo "${GITHUB_REPOSITORY}" \
               --title "ManagerC ${TAG}" \
-              --notes $'### Downloads\n- **Windows (x64):** `ManagerC-'"${TAG}"$'-win64.zip` — self-contained bundle (`ManagerC.exe`, `introspect.exe`, `mc_dump.exe`, `diff_contracts.exe`, `mc_prof_dump.exe`, `SDL2.dll`, `libclang.dll`, Clang built-in headers). Requires OpenGL 3.3+ and Microsoft Visual C++ 2015–2022 Redistributable (x64); optional `git.exe` in `PATH` for Timeline/Heatmap/Diff views.\n- **Linux (x86_64, glibc 2.35+ / Ubuntu 22.04+):** `ManagerC-'"${TAG}"$'-linux-x86_64.tar.gz` — requires `libsdl2-2.0-0`, `libfreetype6`, OpenGL 3.3+, and `libclang1-14` (or build from source via `make` on other distros).\n'
+              --notes $'### Downloads\n- **Windows (x64):** `ManagerC-'"${TAG}"$'-win64.zip` — single executable `ManagerC.exe` + third-party runtime DLLs (`SDL2.dll`, `libclang.dll`, Clang built-in headers). Requires OpenGL 3.3+ and Microsoft Visual C++ 2015–2022 Redistributable (x64) for C/C++ indexing; optional `git.exe` in `PATH` for Timeline/Heatmap/Diff views.\n- **Linux (x86_64, glibc 2.35+ / Ubuntu 22.04+):** `ManagerC-'"${TAG}"$'-linux-x86_64.tar.gz` — single `ManagerC` executable. Requires `libsdl2-2.0-0`, `libfreetype6`, OpenGL 3.3+, and optional `libclang1-14` (loaded dynamically only when indexing C/C++ codebases).\n'
           fi

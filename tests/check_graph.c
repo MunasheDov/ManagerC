@@ -9,7 +9,6 @@
 #include <unistd.h>
 #include "os_proc.h"
 #include "core.h"
-#include "marshal.h"
 
 static int graph(const CodebaseIndex *g) {
     for (uint32_t i = 0; i < g->file_count; i++)
@@ -51,33 +50,16 @@ static int graph(const CodebaseIndex *g) {
     return 0;
 }
 
-static int events(MarshalHandleHeader *h) {
-    MarshalAccessReturnCode rc;
-    uint32_t version = marshal_uint32_root_get(h, "version", 0, &rc);
-    if (rc != MARSHAL_ARC_SUCCESS || version != 1) return 1;
-    uint32_t count = marshal_uint32_root_get(h, "event_count", 0, &rc);
-    if (rc != MARSHAL_ARC_SUCCESS) return 1;
-    if (!count) return 0;
-    MarshalAllocationID id = marshal_pointer_root_get(h, "events", &rc);
-    if (rc != MARSHAL_ARC_SUCCESS || !id) return 1;
-    for (uint32_t i = 0; i < count; i++) {
-        uint32_t kind = marshal_uint32_index_get(h, id, i, "kind", 0, &rc);
-        if (rc != MARSHAL_ARC_SUCCESS) return 1;
-        printf("%u %s ", kind, marshal_text_index_get(h, id, i, "sid", "", &rc));
-        if (rc != MARSHAL_ARC_SUCCESS) return 1;
-        puts(marshal_text_index_get(h, id, i, "detail", "", &rc));
-        if (rc != MARSHAL_ARC_SUCCESS) return 1;
-    }
-    return 0;
-}
-
 static int dump(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[1], "--diff")) {
-        MarshalHandleHeader *h = marshal_handle_read_file(argv[2], 0, MARSHAL_VL_VERIFY);
-        if (!h) return 1;
-        int status = events(h);
-        marshal_handle_free(h);
-        return status;
+        DiffEvent *evs = NULL;
+        uint32_t count = 0;
+        if (!core_load_diff(argv[2], &evs, &count, NULL, 0)) return 1;
+        for (uint32_t i = 0; i < count; i++) {
+            printf("%u %s %s\n", evs[i].kind, evs[i].sid, evs[i].detail);
+        }
+        free(evs);
+        return 0;
     }
     if (argc != 2) return 2;
     CodebaseIndex g;
@@ -195,17 +177,17 @@ static void check_index(Fixture test, int manifest) {
     if (!realpath(test.dir, root)) fail(test.dir);
     path(first, root, test.first, "");
     if (test.second) path(second, root, test.second, "");
-    fresh(target, name, ".marshal");
-    path(tool, bin, "introspect", "");
+    fresh(target, name, ".mcidx");
+    path(tool, bin, "ManagerC", "");
     if (manifest) {
         path(list, out, "files_from.txt", "");
         FILE *f = fopen(list, "w");
         if (!f || fprintf(f, "%s\n%s\n", first, second) < 0 || fclose(f)) fail(list);
-        free(RUN(tool, "--files-from", list, "--src-root", root, "--out", target));
+        free(RUN(tool, "--introspect", "--files-from", list, "--src-root", root, "--out", target));
     } else if (test.second) {
-        free(RUN(tool, "--files", first, second, "--src-root", root, "--out", target));
+        free(RUN(tool, "--introspect", "--files", first, second, "--src-root", root, "--out", target));
     } else {
-        free(RUN(tool, "--files", first, "--src-root", root, "--out", target));
+        free(RUN(tool, "--introspect", "--files", first, "--src-root", root, "--out", target));
     }
     /* Only Clang emits absolute FileRow SIDs. */
     char *actual = RUN(self, target);
@@ -215,7 +197,6 @@ static void check_index(Fixture test, int manifest) {
         if (!strncmp(p, root, n) && p[n] == '/') memmove(p, p+n+1, strlen(p+n+1)+1);
     }
     facts(name, test.name, actual, 0);
-    path(tool, bin, "ManagerC", "");
     path(profile, out, "headless.spall", "");
     char *report = RUN(tool, target, "--headless-check", "--prof-out", profile);
     if (!strstr(report, "viewer --headless-check: PASS")) fail("missing viewer result");
@@ -227,25 +208,24 @@ static void check_index(Fixture test, int manifest) {
 
 static void check_diff(void) {
     char tool[PATH_MAX], before[PATH_MAX], after[PATH_MAX], target[PATH_MAX];
-    path(tool, bin, "diff_contracts", "");
-    path(before, out, "before.marshal", "");
-    path(after, out, "after.marshal", "");
-    fresh(target, "diff", ".marshal");
-    free(RUN(tool, before, after, target));
+    path(tool, bin, "ManagerC", "");
+    path(before, out, "before.mcidx", "");
+    path(after, out, "after.mcidx", "");
+    fresh(target, "diff", ".mcdiff");
+    free(RUN(tool, "--diff-contracts", before, after, target));
     facts("diff", "diff", RUN(self, "--diff", target), 0);
-    fresh(target, "unchanged", ".marshal");
-    free(RUN(tool, after, after, target));
+    fresh(target, "unchanged", ".mcdiff");
+    free(RUN(tool, "--diff-contracts", after, after, target));
     facts("unchanged", NULL, RUN(self, "--diff", target), 0);
 }
 
 static void check_packet(void) {
     char packet[PATH_MAX], trace[PATH_MAX], tool[PATH_MAX];
-    path(packet, out, "packet_demo.marshal", "");
+    path(packet, out, "packet_demo.mcidx", "");
     fresh(trace, "hitch", ".spall");
     path(tool, bin, "ManagerC", "");
     char *log = RUN(tool, packet, "--headless-check", "--check-spike", "--prof-out", trace);
-    path(tool, bin, "mc_prof_dump", "");
-    char *zones = RUN(tool, trace, "--spikes", "50");
+    char *zones = RUN(tool, "--prof-dump", trace, "--spikes", "50");
     char *p = log, *line;
     while ((line = line_next(&p)) && !strstr(line, "scope=injected_hitch")) {}
     if (!line) fail("injected hitch missing from spike log");
@@ -257,17 +237,16 @@ static void check_packet(void) {
     free(log);
     free(zones);
 
-    path(tool, bin, "mc_dump", "");
     const char *symbols[] = {"fn sim_step", "fn ui_render"};
     for (int i = 0; i < 2; i++) {
-        char *text = RUN(tool, packet, "--fn", symbols[i]+3);
+        char *text = RUN(tool, "--dump", packet, "--fn", symbols[i]+3);
         p = text;
         while ((line = line_next(&p)) && strcmp(line, symbols[i])) {}
         if (!line) fail(symbols[i]);
         free(text);
     }
-    REJECT(1, "no function missing_symbol", tool, packet, "--fn", "missing_symbol");
-    REJECT(2, "--fn requires a name", tool, packet, "--fn");
+    REJECT(1, "no function missing_symbol", tool, "--dump", packet, "--fn", "missing_symbol");
+    REJECT(2, "--fn requires a name", tool, "--dump", packet, "--fn");
 }
 
 int main(int argc, char **argv) {
@@ -314,7 +293,7 @@ int main(int argc, char **argv) {
     check_diff();
     check_packet();
     char assembly[PATH_MAX];
-    path(assembly, out, "asm.marshal", "");
+    path(assembly, out, "asm.mcidx", "");
     REJECT(1, "-CALL start 4 start", self, "--wrong-edge", assembly);
     puts("Graph fixtures and structural diffs passed");
     return 0;

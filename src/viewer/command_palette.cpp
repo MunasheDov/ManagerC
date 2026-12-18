@@ -319,7 +319,7 @@ static void execute_pal_action(ViewerState &st, PalAction act, int arg, float ca
             break;
         case PACT_SAVE_PINS: {
             bool ok = viewer_save_pins(st, viewer_pins_path(st));
-            st.status_msg = ok ? "Saved pins.marshal" : "Failed to save pins.marshal";
+            st.status_msg = ok ? "Saved pins.mcpin" : "Failed to save pins.mcpin";
             st.status_time = ImGui::GetTime();
             break;
         }
@@ -485,7 +485,7 @@ void viewer_draw_command_palette(ViewerState &st, float canvas_w, float canvas_h
     add_cmd("Codepath: Increase Depth (+)", "Expand call graph one level deeper", "", 65, PACT_CP_DEPTH_DELTA, +1);
     add_cmd("Codepath: Decrease Depth (-)", "Shrink call graph one level", "", 64, PACT_CP_DEPTH_DELTA, -1);
     add_cmd("Codepath: Toggle Static Functions", st.codepath_show_static ? "Currently ON" : "Currently OFF", "", 63, PACT_CP_TOGGLE_STATIC);
-    add_cmd("Pins: Save Pins (pins.marshal)", "Persist pinned nodes & positions", "", 62, PACT_SAVE_PINS);
+    add_cmd("Pins: Save Pins (pins.mcpin)", "Persist pinned nodes & positions", "", 62, PACT_SAVE_PINS);
     add_cmd("Selection: Clear Selection", "Deselect current node or edge", "Esc", 60, PACT_CLEAR_SEL);
 
     /* Build Targets */

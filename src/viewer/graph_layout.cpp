@@ -2923,8 +2923,7 @@ static inline bool is_io_sink_name(const char *name) {
         case 'c': return !strcmp(name, "connect");
         case 'f': return !strcmp(name, "fopen") || !strcmp(name, "fread") || !strcmp(name, "fwrite") ||
                          !strcmp(name, "fclose") || !strcmp(name, "fdopen");
-        case 'm': return !strcmp(name, "mkstemp") || !strcmp(name, "mmap") ||
-                         !strcmp(name, "marshal_handle_read_file") || !strcmp(name, "marshal_handle_write_to_file");
+        case 'm': return !strcmp(name, "mkstemp") || !strcmp(name, "mmap");
         case 'o': return !strcmp(name, "open");
         case 'p': return !strcmp(name, "pipe") || !strcmp(name, "popen");
         case 'r': return !strcmp(name, "read") || !strcmp(name, "recv") || !strcmp(name, "recvfrom");

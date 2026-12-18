@@ -193,11 +193,11 @@ static int measure(Run *r, const char *phase, const char **args) {
     return end ? hits : 0;
 }
 
-static void profile(Run *r, const char *dump) {
+static void profile(Run *r, const char *viewer) {
     sample(r, "headless", "decode_ms", -1);
     sample(r, "headless", "FileTU.layout_ms", -1);
-    if (access(dump, X_OK) || access("bench.spall", F_OK)) return;
-    OsProcResult p = run((const char *[]){dump,"bench.spall",NULL});
+    if (access(viewer, X_OK) || access("bench.spall", F_OK)) return;
+    OsProcResult p = run((const char *[]){viewer,"--prof-dump","bench.spall",NULL});
     char *text = p.out, *line;
     while (!p.exit_code && (line = strsep(&text, "\n"))) {
         char zone[64], extra;
@@ -254,7 +254,7 @@ static void discard(const char *path) {
 static void benchmark(char *root, char *repo, int trials, int gui) {
     int manager = root == repo;
     const char *label = manager ? "ManagerC" : "Ramshackle";
-    char work[PATH_MAX], edit[PATH_MAX], index[PATH_MAX], viewer[PATH_MAX], dump[PATH_MAX], data[PATH_MAX];
+    char work[PATH_MAX], edit[PATH_MAX], viewer[PATH_MAX], data[PATH_MAX];
     join(work,scratch,label);
     size_t n = strlen(root);
     if (n == 1 || (!strncmp(work,root,n) && (!work[n] || work[n] == '/')))
@@ -271,13 +271,11 @@ static void benchmark(char *root, char *repo, int trials, int gui) {
     if (tus) { printf(", edit=%s",edit); copy(edit,"original"); }
     puts("");
     fflush(stdout);
-    join(index,repo,"bin/introspect");
     join(viewer,repo,"bin/ManagerC");
-    join(dump,repo,"bin/mc_prof_dump");
-    join(data,work,"index.marshal");
-    const char *args[] = {index,"--files-from","files.txt","--out","index.marshal","--src-root",".",
+    join(data,work,"index.mcidx");
+    const char *args[] = {viewer,"--introspect","--files-from","files.txt","--out","index.mcidx","--src-root",".",
         "-I.","-Iinclude","-Isrc","-Ithird_party","-Ithird_party/imgui","-Ithird_party/imgui/backends",
-        "-Ithird_party/marshal","-Ithird_party/stb","-I/usr/include/SDL2",NULL};
+        "-Ithird_party/imgui/misc/freetype","-Ithird_party/stb","-I/usr/include/SDL2",NULL};
     FILE *script = open_file("bench.script","w");
     fputs("bench_views views.csv\nquit\n",script);
     finish(script);
@@ -301,7 +299,7 @@ static void benchmark(char *root, char *repo, int trials, int gui) {
                 fputs("\n\n",f); // change size even on coarse clocks
                 finish(f);
             }
-            discard("index.marshal");
+            discard("index.mcidx");
             int hits = measure(&r,phases[i],args);
             if (tus) sample(&r,phases[i],"TU_hits",hits);
             if ((i == 1 && hits != tus) || (i == 2 && hits == tus))
@@ -309,7 +307,7 @@ static void benchmark(char *root, char *repo, int trials, int gui) {
         }
         discard("bench.spall");
         measure(&r,"headless",(const char *[]){viewer,data,"--prof-out","bench.spall","--headless-check",NULL});
-        profile(&r,dump);
+        profile(&r,viewer);
         if (gui) {
             discard("views.csv");
             measure(&r,"gui",(const char *[]){viewer,data,"--prof-out","bench.spall","--script","bench.script",NULL});
@@ -347,12 +345,19 @@ int main(int argc, char **argv) {
     struct stat st;
     int found = realpath(ram ? ram : "Ramshackle",project) && !stat(project,&st) && S_ISDIR(st.st_mode);
     if (!realpath(enabled("TMPDIR") ? getenv("TMPDIR") : "/tmp",tmp)) err(1,"TMPDIR");
-    // Installed in bin/; allow standalone builds run from the repository root.
+    // Installed in build/test/ or bin/; allow standalone builds run from the repository root.
     if (!realpath("/proc/self/exe",repo)) err(1,"executable");
     *strrchr(repo,'/') = 0;
     char *slash = strrchr(repo,'/');
-    if (slash && !strcmp(slash,"/bin")) *slash = 0;
-    else if (!getcwd(repo,sizeof repo)) err(1,"getcwd");
+    if (slash && !strcmp(slash,"/test")) {
+        *slash = 0;
+        slash = strrchr(repo,'/');
+        if (slash && !strcmp(slash,"/build")) *slash = 0;
+    } else if (slash && !strcmp(slash,"/bin")) {
+        *slash = 0;
+    } else if (!getcwd(repo,sizeof repo)) {
+        err(1,"getcwd");
+    }
     if (chdir(repo)) err(1,"%s",repo);
     OsProcResult rev = run((const char *[]){"git","rev-parse","--short","HEAD",NULL});
     rev.out[strcspn(rev.out,"\n")] = 0;

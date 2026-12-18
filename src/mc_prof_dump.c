@@ -5,6 +5,7 @@
  *   bin/mc_prof_dump <trace.spall> [--spikes <ms>] [--zone <substr>]
  */
 #include "spall.h"
+#include "mc_cli.h"
 
 #include <stdint.h>
 #include <stdio.h>
@@ -82,7 +83,10 @@ static int cmp_zone_total(const void *a, const void *b) {
     return 0;
 }
 
-int main(int argc, char **argv) {
+int mc_prof_dump_main(int argc, char **argv) {
+    g_threads = NULL;
+    g_nthreads = 0;
+    g_thread_cap = 0;
     if (argc < 2) {
         fprintf(stderr, "Usage: %s <trace.spall> [--spikes <ms>] [--zone <substr>]\n", argv[0]);
         return 1;

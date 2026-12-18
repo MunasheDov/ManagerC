@@ -499,7 +499,7 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
     if (ImGui::SmallButton("Open...")) {
         viewer_request_open_dialog(st);
     }
-    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Open project directory or .marshal index (Ctrl+O)");
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Open project directory or .mcidx index (Ctrl+O)");
     if (!st.recent_paths.empty()) {
         flow_item(btn_w("Recent"));
         if (ImGui::SmallButton("Recent")) ImGui::OpenPopup("##recent_popup");
@@ -762,7 +762,7 @@ void viewer_draw_toolbar(ViewerState &st, float canvas_w, float canvas_h) {
     flow_item(btn_w("Save Pins"));
     if (ImGui::SmallButton("Save Pins")) {
         bool ok = viewer_save_pins(st, viewer_pins_path(st));
-        st.status_msg = ok ? "Saved pins.marshal" : "Failed to save pins.marshal";
+        st.status_msg = ok ? "Saved pins.mcpin" : "Failed to save pins.mcpin";
         st.status_time = ImGui::GetTime();
     }
 

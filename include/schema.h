@@ -1,23 +1,20 @@
 #ifndef MANAGERC_SCHEMA_H
 #define MANAGERC_SCHEMA_H
 
+#include <stdint.h>
+
 /*
- * codebase_index.marshal schema — the contract between `introspect`
- * (writer) and `viewer` / `diff_contracts` (readers).
+ * Native codebase index schema — contract between the indexer (`--introspect`)
+ * and readers (`ManagerC`, `--dump`, `--diff-contracts`).
  *
- * The on-disk Marshall schema is constructed programmatically in
- * src/core.c (core_write_index) to match these C-side row structs.
- *
- * Conventions:
- * - Strings are fixed TEXT buffers in Marshall (currently capped at 256
- *   bytes in the Marshall build; C-side structs keep room for more).
- * - Counts are explicit uint32 fields; arrays are allocated with
- *   marshal_allocation_allocate() and indexed with marshal_*_index_*.
- * - v2 adds Louvain subsystems: `clusters` rows and a `cluster` field on
- *   every FileRow (INDEX_INVALID_IDX when unclustered / v1 files).
- * - Stable Symbol IDs (design doc §3) are stored as text `sid` on each
- *   row: `file:<path>`, `struct:<Name>`, `field:<Struct>.<field>`,
- *   `fn:<name>`, `edge:<srcSid>-><dstSid>:<kind>`.
+ * On-disk format (MCIDX v3, implemented in src/core.c):
+ * - Fixed little-endian header with magic "MCIDX\0\0\0", version, timestamp,
+ *   row counts, and 9 section descriptors (7 row tables + graph string pool +
+ *   source string pool).
+ * - Selective loading (`core_load_graph`) reads only sections 0..4, 6, and 7,
+ *   never touching the source table or source strings.
+ * - Stable Symbol IDs: `file:<path>`, `struct:<Name>`,
+ *   `field:<Struct>.<field>`, `fn:<name>`, `edge:<srcSid>-><dstSid>:<kind>`.
  *
  * Enum slot values:
  *   EdgeKind:   CALL=0 READ=1 MUTATE=2 INIT=3 DESTROY=4 OUT=5
@@ -26,14 +23,12 @@
  *               BRANCH=6 LOOP=7 OTHER=8 FIELDWRITE=9
  */
 
-/* ---- C-side row structs (must match core.c Marshall layout) ---- */
-
 typedef struct {
     char sid[256];
     char path[512];
     uint32_t is_header;
     uint32_t tu_count;
-    uint32_t cluster; /* v2: Louvain cluster id, or INDEX_INVALID_IDX */
+    uint32_t cluster; /* Louvain cluster id, or INDEX_INVALID_IDX */
 } FileRow;
 
 typedef struct {
@@ -111,6 +106,21 @@ typedef struct {
     char text[1024];
 } SourceRow;
 
+typedef struct {
+    uint32_t kind;
+    char sid[256];
+    char detail[256];
+} DiffEvent;
+
+typedef struct {
+    char sid[256];
+    uint32_t x_bits;
+    uint32_t y_bits;
+    uint32_t pos_pinned;
+    uint32_t tray_pinned;
+    uint32_t is_sync;
+} PinRow;
+
 /* EdgeRow.kind values */
 enum {
     EDGE_CALL = 0,
@@ -137,8 +147,7 @@ enum {
     SRC_FIELDWRITE = 9
 };
 
-#define INDEX_VERSION 2u
-#define INDEX_VERSION_MIN 1u
+#define INDEX_VERSION 3u
 #define INDEX_INVALID_IDX 0xFFFFFFFFu
 
 #endif /* MANAGERC_SCHEMA_H */

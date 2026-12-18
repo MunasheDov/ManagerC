@@ -4,25 +4,33 @@ Run `make help` for the full target list.
 
 ## Linux (native)
 
-Requirements: `clang`/`gcc`, `make`, `libsdl2-dev`, `libfreetype-dev`, OpenGL dev headers, and `libclang` runtime (`libclang-14` or override `LIBCLANG_PATH=...`).
+Requirements: `clang`/`gcc`, `make`, `libsdl2-dev`, `libfreetype-dev`, OpenGL dev headers.
+For C/C++ indexing, `libclang` (`libclang1-14` or newer) is loaded dynamically at runtime via `dlopen` (not required to build or to index Python/Java/C#/ASM repos; set `LIBCLANG_PATH` to override).
 
 ```bash
-make -j$(nproc)          # Build bin/{ManagerC,introspect,mc_dump,diff_contracts,mc_prof_dump}
+make -j$(nproc)          # Build single executable: bin/ManagerC
 make -j$(nproc) test     # Full gate: fixtures, contracts, profiler, ASan/UBSan stress & controls
 make bench               # Benchmark ManagerC (set RAMSHACKLE=/path to include a second repo)
 ```
+
+CLI subcommands built into `ManagerC`:
+- `ManagerC [project_dir | index.mcidx]` — launch GUI viewer
+- `ManagerC --introspect --dir <repo> --out <out.mcidx>` — index a repository
+- `ManagerC --dump <index.mcidx> [--fn NAME]` — inspect an index
+- `ManagerC --diff-contracts <prev.mcidx> <curr.mcidx> <out.mcdiff>` — structural diff
+- `ManagerC --prof-dump <trace.spall> [--spikes MS]` — inspect profiler traces
 
 ## Windows 64-bit (cross-compiled from Linux)
 
 Requirements: `x86_64-w64-mingw32-gcc-posix` / `g++-posix` (`g++-mingw-w64-x86-64-posix`), `curl`, `tar`, `7z` (`p7zip-full`), and optionally `wine64` for `make win-test`.
 
 ```bash
-make -j$(nproc) win      # Auto-fetches SDL2 + LLVM 14 libclang into build/win64/deps/
+make -j$(nproc) win      # Auto-fetches SDL2 + FreeType + LLVM 14 libclang into build/win64/deps/
                          # Produces self-contained portable bundle in bin/win64/
-make win-test            # Smoke-tests ManagerC, introspect, mc_dump, diff_contracts under wine64
+make win-test            # Smoke-tests ManagerC.exe under wine64
 ```
 
-`bin/win64/` is self-contained (static `libgcc`, `libstdc++`, `libwinpthread`, and `libfreetype`, with `SDL2.dll`, `libclang.dll`, and Clang's built-in headers bundled alongside the `.exe`s).
+`bin/win64/` contains a single executable (`ManagerC.exe`, statically linked against `libgcc`, `libstdc++`, `libwinpthread`, and `libfreetype`) alongside third-party runtime files (`SDL2.dll`, `libclang.dll`, and Clang's built-in headers).
 
 ## Windows 64-bit (native MSYS2 MinGW64)
 
@@ -30,7 +38,7 @@ In an **MSYS2 MinGW64** shell (not `cmd.exe` or PowerShell):
 
 ```bash
 pacman -S mingw-w64-x86_64-gcc make curl p7zip
-make -j$(nproc) win      # Auto-fetches SDL2 + LLVM 14 libclang and builds bin/win64/*.exe
+make -j$(nproc) win      # Auto-fetches SDL2 + FreeType + LLVM 14 libclang and builds bin/win64/ManagerC.exe
 make win-test            # Runs smoke tests natively
 ```
 
