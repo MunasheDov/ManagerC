@@ -112,22 +112,28 @@ jobs:
           $bin = (Get-ChildItem dist\unpacked -Directory | Select-Object -First 1).FullName
           New-Item -ItemType Directory -Force -Path test_out | Out-Null
 
-          $env:MC_NO_CACHE = "1"
-          & "$bin\ManagerC.exe" --version | Out-Host
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "$bin\ManagerC.exe" --introspect --dir samples/packet_demo --out test_out/packet_demo.mcidx
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "$bin\ManagerC.exe" --dump test_out/packet_demo.mcidx | Select-Object -First 25
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "$bin\ManagerC.exe" --diff-contracts test_out/packet_demo.mcidx test_out/packet_demo.mcidx test_out/diff.mcdiff
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "$bin\ManagerC.exe" test_out/packet_demo.mcidx --headless-check | Out-Host
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # ManagerC.exe uses the Win32 GUI subsystem (-mwindows), so PowerShell only waits
+          # for exit when stdout is redirected (e.g. piped to Out-Host or captured).
+          function Invoke-MC([string[]]$mcArgs) {
+            & "$bin\ManagerC.exe" @mcArgs | Out-Host
+            if ($null -eq $LASTEXITCODE -or $LASTEXITCODE -ne 0) {
+              throw "ManagerC $($mcArgs -join ' ') failed with exit code $LASTEXITCODE"
+            }
+          }
 
-          & "$bin\ManagerC.exe" --introspect --dir tests/fixtures/java --out test_out/java.mcidx
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "$bin\ManagerC.exe" test_out/java.mcidx --headless-check | Out-Host
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:MC_NO_CACHE = "1"
+          Invoke-MC @("--version")
+          Invoke-MC @("--introspect", "--dir", "samples/packet_demo", "--out", "test_out/packet_demo.mcidx")
+          $dump = & "$bin\ManagerC.exe" --dump test_out/packet_demo.mcidx
+          if ($null -eq $LASTEXITCODE -or $LASTEXITCODE -ne 0) {
+            throw "ManagerC --dump failed with exit code $LASTEXITCODE"
+          }
+          $dump | Select-Object -First 25 | Out-Host
+          Invoke-MC @("--diff-contracts", "test_out/packet_demo.mcidx", "test_out/packet_demo.mcidx", "test_out/diff.mcdiff")
+          Invoke-MC @("test_out/packet_demo.mcidx", "--headless-check")
+
+          Invoke-MC @("--introspect", "--dir", "tests/fixtures/java", "--out", "test_out/java.mcidx")
+          Invoke-MC @("test_out/java.mcidx", "--headless-check")
 
   publish:
     needs: [build-linux, test-win64]

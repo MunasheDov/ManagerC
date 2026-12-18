@@ -808,6 +808,7 @@ int main(int argc, char **argv) {
         }
         if (!strcmp(argv[1], "--version") || !strcmp(argv[1], "-v")) {
             printf("ManagerC %s\n", viewer_app_version());
+            fflush(stdout);
             return 0;
         }
     }
